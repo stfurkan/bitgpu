@@ -82,6 +82,19 @@ interface EngineInternal extends Engine {
 
 type TypedArrayCtor = Float32ArrayConstructor | Uint8ArrayConstructor | Uint16ArrayConstructor
 const VIEW: Record<string, TypedArrayCtor> = { FLOAT: Float32Array, UINT8: Uint8Array, FLOAT16: Uint16Array }
+// The weight-scale kernels are written in core WGSL: scales bound as packed u32, read through
+// scale_at(). Where the device has shader-f16 this rewrites that one binding and helper to a
+// native f16 array (same buffer bytes, same f32 value, no unpack per read: measured 6-16% of
+// decode time on Apple silicon, the scale being read once per inner-loop step).
+const SCALE_DECL = /^(@group\(0\) @binding\(\d+\) var<storage, read> (scales|embScales): array<)u32(>;.*packed f16.*)$/m
+const SCALE_READ = /^fn scale_at\(i: u32\) -> f32 \{ let v = unpack2x16float\((scales|embScales)\[i >> 1u\]\); return select\(v\.x, v\.y, \(i & 1u\) == 1u\); \}$/m
+function nativeF16Scales(code: string, name: string): string {
+  if (!SCALE_DECL.test(code)) return code // not a weight-scale kernel
+  if (!SCALE_READ.test(code)) throw new Error(`bitgpu: internal - ${name} binds packed f16 scales without the standard scale_at() reader`)
+  const out = code.replace(SCALE_DECL, '$1f16$3').replace(SCALE_READ, 'fn scale_at(i: u32) -> f32 { return f32($1[i]); }')
+  return /^enable f16;/m.test(out) ? out : `enable f16;\n${out}`
+}
+
 const WGSLS = ['matmul_split', 'matmul_resid', 'matmul_b1', 'rope', 'swiglu', 'copy']
 const DEFAULT_MAX_SEQ = 2048
 const PREFILL_SEG = 256 // prefill segment length; see runPrefill for why prefills are segmented
@@ -278,7 +291,7 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
       throw new Error(`bitgpu: tensor ${name}: q1_0 region is ${r?.len} bytes in '${r?.src}', expected ${N * (K / 128) * 18} in the data file`)
     t.q1_0 = r
     t.weight = { dtype: 'UINT8', src: r.src, off: r.off, len: N * (K / 8) }
-    t.scales = { dtype: 'FLOAT', src: r.src, off: r.off, len: N * (K / 128) * 4 }
+    t.scales = { dtype: 'FLOAT16', src: r.src, off: r.off, len: N * (K / 128) * 2 } // kept as f16 on the GPU
   }
 
   const readRef = (ref: Ref): Float32Array | Uint8Array | Uint16Array => {
@@ -336,7 +349,11 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
   const actF16 = opts.activation === 'f16' && useSG && adapter.features.has('shader-f16' as GPUFeatureName)
   const features: GPUFeatureName[] = []
   if (useSG) features.push('subgroups' as GPUFeatureName)
-  if (kv16 || actF16) features.push('shader-f16' as GPUFeatureName)
+  // Weight scales are f16 on the GPU. With shader-f16 the kernels read them as a native f16
+  // array; without it the same bytes are read as packed u32 and unpacked in core WGSL (see
+  // nativeF16Scales). Both readers produce the same f32 value, so outputs do not depend on it.
+  const scaleF16 = opts.nativeF16Scales !== false && adapter.features.has('shader-f16' as GPUFeatureName)
+  if (kv16 || actF16 || scaleF16) features.push('shader-f16' as GPUFeatureName)
   // timestamp-query: purely diagnostic (true GPU-side kernel timing for the dev profiler). Requested
   // whenever the adapter offers it; it never changes decode behavior and shipping paths never use it.
   const hasTS = adapter.features.has('timestamp-query' as GPUFeatureName)
@@ -463,8 +480,9 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
   const pipelines: Record<string, GPUComputePipeline> = {}
   // async pipeline creation: compile in parallel, non-blocking -> faster, stall-free cold start (MDN-recommended)
   const mkPipe = async (name: string, constants?: Record<string, number>): Promise<void> => {
-    const code = SHADERS[name]
+    let code = SHADERS[name]
     if (code === undefined) throw new Error(`shader not found: ${name}`)
+    if (scaleF16) code = nativeF16Scales(code, name)
     const module = device.createShaderModule({ code, label: name }) // label so errors name the shader
     const info = await module.getCompilationInfo()
     const err = info.messages.find((m) => m.type === 'error')
@@ -735,41 +753,25 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
       for (let i = 0; i < b.length; i++) o[i] = signTable[b[i]]
       push(o)
     }
-  // f16 -> f32, exact (every f16 value is exactly representable in f32)
-  const f16f32 = (h: number): number => {
-    const s = h & 0x8000 ? -1 : 1
-    const e = (h >> 10) & 31
-    const m = h & 1023
-    if (e === 0) return s * m * 2 ** -24
-    if (e === 31) return m ? NaN : s * Infinity
-    return s * (1024 + m) * 2 ** (e - 25)
-  }
   // container 'q1_0' (GGUF): ONE region streams BOTH GPU buffers. Each 18-byte block is
-  // [f16 scale][16 sign bytes]; the scale converts to f32 into the scales sink, the sign
-  // bytes feed the weight sink. Block
-  // phase carries across pushed chunks, which split anywhere - including mid-scale.
+  // [f16 scale][16 sign bytes]; the two scale bytes go to the scales sink UNCHANGED (the
+  // kernels read the scales as packed f16, see scale_at in the matmul shaders) and the sign
+  // bytes feed the weight sink. Block phase carries across pushed chunks, which split
+  // anywhere - including mid-scale.
   const wireQ10 = (region: Ref, signPush: (b: Uint8Array) => void, signFinish: () => void, scalePush: (b: Uint8Array) => void, scaleFinish: () => void): void => {
     let phase = 0 // byte position inside the current 18-byte block
-    let scaleLo = 0 // pending low byte of a scale straddling a chunk boundary
     const push = (b: Uint8Array): void => {
       const signs = new Uint8Array(b.length)
-      const scales = new Float32Array((b.length >> 4) + 2)
+      const scales = new Uint8Array((b.length >> 3) + 4)
       let sn = 0
       let cn = 0
       for (let i = 0; i < b.length; i++) {
-        if (phase === 0) {
-          scaleLo = b[i]
-          phase = 1
-        } else if (phase === 1) {
-          scales[cn++] = f16f32(scaleLo | (b[i] << 8))
-          phase = 2
-        } else {
-          signs[sn++] = b[i]
-          phase = phase === 17 ? 0 : phase + 1
-        }
+        if (phase < 2) scales[cn++] = b[i]
+        else signs[sn++] = b[i]
+        phase = phase === 17 ? 0 : phase + 1
       }
       if (sn) signPush(signs.subarray(0, sn))
-      if (cn) scalePush(new Uint8Array(scales.buffer, 0, cn * 4))
+      if (cn) scalePush(scales.subarray(0, cn))
     }
     routes.push({ off: region.off, len: region.len, push, finish: () => { signFinish(); scaleFinish() } })
   }
@@ -811,6 +813,12 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
     let so = 0
     let co = 0
     for (const p of parts) {
+      // Each part streams into its own slice, and GPU writes start on 4-byte boundaries. Sign
+      // slices are N*K/8 bytes (K is a multiple of 128) and scale slices 2 bytes per block, so
+      // this only fails for a tensor with an odd number of scale blocks (odd N and odd K/128)
+      // placed before another part - no known model has one.
+      if ((so & 3) !== 0 || (co & 3) !== 0)
+        throw new Error('bitgpu: a fused weight slice does not start on a 4-byte boundary (a fused tensor has an odd number of scale blocks); this layout is not supported')
       const ws = gpuSink(sign, so)
       const ss = gpuSink(scales, co)
       wireQ10(p.q1_0!, xfSign(ws.push), ws.finish, ss.push, ss.finish)
@@ -2530,6 +2538,7 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
     subgroupSize: sgMax,
     kvCache: kv16 ? 'f16' : kv8 ? 'q8' : 'f32',
     activation: actF16 ? 'f16' : 'f32',
+    nativeF16Scales: scaleF16,
     overflow: roll ? 'sinks' : 'error',
     maxSeqLen,
     adapter: { vendor: info.vendor, architecture: info.architecture, device: info.device, description: info.description },

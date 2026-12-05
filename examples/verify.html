@@ -59,7 +59,7 @@
         throw e;
       }
       const cap = engine.capabilities;
-      log(`path: ${cap.useSubgroups ? 'subgroups (SG=' + cap.subgroupSize + ')' : 'no-subgroup fallback'}  adapter: ${cap.adapter.vendor || '?'}/${cap.adapter.architecture || '?'}`);
+      log(`path: ${cap.useSubgroups ? 'subgroups (SG=' + cap.subgroupSize + ')' : 'no-subgroup fallback'}  adapter: ${cap.adapter.vendor || '?'}/${cap.adapter.architecture || '?'}  scales: ${cap.nativeF16Scales ? 'native f16' : 'f16 unpacked in core WGSL'}`);
 
       // 1) forward correctness vs reference fixtures
       log('\nchecking correctness vs reference...');
@@ -727,6 +727,21 @@
         ok = ok && feOk;
         log(`  ${feOk ? '[PASS]' : '[FAIL]'} restore into FRESH engine: continuation bit-exact (survives disposal/reload)`);
         eF.dispose();
+        // f16 weight scales have two readers: a native f16 array (shader-f16) and a core-WGSL
+        // unpack for devices without that feature. Force the core reader and require the same
+        // logits bit for bit, and the known-good greedy ids, as the engine under test.
+        {
+          const eC = await createEngine({ modelUrl: MODEL_DIR, nativeF16Scales: false, forceNoSubgroups: new URLSearchParams(location.search).get('nosg') === '1' });
+          const rC = await eC.forward(ids);
+          const la = new Uint32Array(r.logits.buffer, r.logits.byteOffset, r.logits.length), lb = new Uint32Array(rC.logits.buffer, rC.logits.byteOffset, rC.logits.length);
+          let diff = la.length === lb.length ? 0 : -1;
+          for (let i = 0; diff === 0 && i < la.length; i++) if (la[i] !== lb[i]) diff = i + 1;
+          const gC = await eC.generate(ids, { maxTokens: 32 });
+          const crOk = !eC.capabilities.nativeF16Scales && diff === 0 && gC.tokens.length === KNOWN_GOOD.length && gC.tokens.every((t, i) => t === KNOWN_GOOD[i]);
+          ok = ok && crOk;
+          log(`  ${crOk ? '[PASS]' : '[FAIL]'} core-WGSL f16 scale reader == ${cap.nativeF16Scales ? 'native f16' : 'default'} reader: logits bit-identical, known-good ids`);
+          eC.dispose();
+        }
         let rej = 0;
         for (const bad of [
           { ...sn, kvCache: 'q8' },                                        // mode mismatch

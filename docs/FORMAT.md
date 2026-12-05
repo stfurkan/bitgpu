@@ -51,7 +51,8 @@ Every 1-bit tensor carries `"container": "q1_0"`: its `weight` ref covers the te
 **interleaved GGUF Q1_0 region** - `N * K/128` blocks of 18 bytes, each block a little-endian
 f16 scale followed by 16 sign bytes (LSB-first within a byte, bit 1 = +1). There are no separate
 scale or zero-point refs. The loader splits the region while it streams: sign bytes go to the
-weight buffer, scales to the scales buffer, and the zero-points are the 1-bit recipe's constant
+weight buffer, the f16 scales go to the scales buffer unchanged (the kernels read them as f16,
+so they cost 2 bytes per block on the GPU), and the zero-points are the 1-bit recipe's constant
 midpoints (2 for 2-bit codes, 8 for the 4-bit embedding).
 
 - `binary` - a 1-bit linear layer. `{ kind, N, K, block: 128, bits: 2, lut: "tgt2", container:

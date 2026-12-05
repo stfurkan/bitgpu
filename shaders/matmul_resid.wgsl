@@ -5,9 +5,13 @@ struct Params { M: u32, N: u32, K: u32, nb: u32, block: u32, _pad: u32 };
 @group(0) @binding(0) var<uniform> p: Params;
 @group(0) @binding(1) var<storage, read> x: array<vec4<f32>>;   // [M, K/4]
 @group(0) @binding(2) var<storage, read> signbits: array<u32>;  // [N, K/32]
-@group(0) @binding(3) var<storage, read> scales: array<f32>;    // [N, nb]
+@group(0) @binding(3) var<storage, read> scales: array<u32>;    // [N, nb] packed f16
 @group(0) @binding(4) var<storage, read> resid: array<f32>;     // [M, N]
 @group(0) @binding(5) var<storage, read_write> y: array<f32>;   // [M, N]
+
+// Scales are the model's own f16 values (GGUF Q1_0 stores them as f16), two per u32. This is the
+// core-WGSL reader; with shader-f16 the engine rewrites the binding to a native f16 array.
+fn scale_at(i: u32) -> f32 { let v = unpack2x16float(scales[i >> 1u]); return select(v.x, v.y, (i & 1u) == 1u); }
 
 @compute @workgroup_size(64)
 fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
@@ -31,7 +35,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
         bsum = bsum + dot(x[xb + g], sv);
       }
     }
-    acc = acc + bsum * scales[sbase + b];
+    acc = acc + bsum * scale_at(sbase + b);
   }
   y[idx] = acc + resid[idx];
 }

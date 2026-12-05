@@ -122,6 +122,11 @@ export interface EngineOptions {
   /** GPU power preference. Default `'high-performance'` (picks the discrete GPU on multi-GPU machines).
    *  (Spelled out rather than `GPUPowerPreference` so the published d.ts resolves without @webgpu/types.) */
   powerPreference?: 'low-power' | 'high-performance'
+  /** Weight scales are stored as f16 on the GPU. Where the adapter has `shader-f16` the kernels
+   *  read them as a native f16 array; elsewhere they unpack the same bytes in core WGSL. Set
+   *  `false` to force the core-WGSL reader (for testing that fallback). Outputs are identical
+   *  either way. Default `true`. */
+  nativeF16Scales?: boolean
   /** Force the no-subgroup reduction path (for testing the fallback). Default `false`. */
   forceNoSubgroups?: boolean
   /** Workgroup size for the no-subgroup reduction kernels. Default `64`. */
@@ -340,6 +345,9 @@ export interface EngineCapabilities {
   /** Active activation-compute precision ('f16' only when requested AND the adapter has shader-f16
    *  AND the subgroup path is in use; else 'f32'). */
   activation: 'f32' | 'f16'
+  /** How the kernels read the f16 weight scales: `true` = as a native f16 array (adapter has
+   *  `shader-f16`), `false` = unpacked in core WGSL. Same values either way. */
+  nativeF16Scales: boolean
   /** Active overflow policy ('sinks' = rolling window with attention sinks). */
   overflow: 'error' | 'sinks'
   /** The engine's KV window in positions (the resolved maxSeqLen option). Under

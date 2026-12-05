@@ -11,9 +11,13 @@ struct Params { N: u32, K: u32, nb: u32, gridX: u32, _p0: u32, _p1: u32 };
 @group(0) @binding(0) var<uniform> p: Params;
 @group(0) @binding(1) var<storage, read> x: array<vec4<f32>>;   // [K/4]
 @group(0) @binding(2) var<storage, read> signbits: array<u32>;  // [N, K/32]
-@group(0) @binding(3) var<storage, read> scales: array<f32>;    // [N, nb]
+@group(0) @binding(3) var<storage, read> scales: array<u32>;    // [N, nb] packed f16
 @group(0) @binding(4) var<storage, read> resid: array<f32>;     // [N]
 @group(0) @binding(5) var<storage, read_write> y: array<f32>;   // [N]
+
+// Scales are the model's own f16 values (GGUF Q1_0 stores them as f16), two per u32. This is the
+// core-WGSL reader; with shader-f16 the engine rewrites the binding to a native f16 array.
+fn scale_at(i: u32) -> f32 { let v = unpack2x16float(scales[i >> 1u]); return select(v.x, v.y, (i & 1u) == 1u); }
 
 @compute @workgroup_size(SG)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(subgroup_invocation_id) lane: u32) {
@@ -35,7 +39,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(subgroup_invocation_id) l
         let w = (signbits[n * wStride + widx] >> sh) & 0xfu;
         let sv = vec4<f32>(select(-1.0, 1.0, (w & 1u) != 0u), select(-1.0, 1.0, (w & 2u) != 0u),
                            select(-1.0, 1.0, (w & 4u) != 0u), select(-1.0, 1.0, (w & 8u) != 0u));
-        acc[r] = acc[r] + dot(xv, sv) * scales[n * p.nb + sc];
+        acc[r] = acc[r] + dot(xv, sv) * scale_at(n * p.nb + sc);
       }
     }
   }

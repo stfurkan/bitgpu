@@ -10,10 +10,13 @@ struct Params { N: u32, K: u32, nb: u32, gridX: u32, lo: f32, hi: f32, M: u32, _
 @group(0) @binding(0) var<uniform> p: Params;
 @group(0) @binding(1) var<storage, read> x: array<vec4<f32>>;   // [M, K/4] row-major
 @group(0) @binding(2) var<storage, read> bits: array<u32>;      // [N, K/8] bytes packed as u32
-@group(0) @binding(3) var<storage, read> scales: array<f32>;    // [N, nb]
+@group(0) @binding(3) var<storage, read> scales: array<u32>;    // [N, nb] packed f16
 @group(0) @binding(4) var<storage, read_write> y: array<f32>;   // [M, N]
 
-fn scale_at(i: u32) -> f32 { return scales[i]; }
+// Scales are the model's own f16 values (GGUF Q1_0 stores them as f16), two per u32. This is the
+// core-WGSL reader; with shader-f16 the engine rewrites the binding to a native f16 array.
+fn scale_at(i: u32) -> f32 { let v = unpack2x16float(scales[i >> 1u]); return select(v.x, v.y, (i & 1u) == 1u); }
+
 
 fn w4(bbase: u32, gi: u32) -> vec4<f32> {
   let byteIdx = bbase + (gi >> 1u);
