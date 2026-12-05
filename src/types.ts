@@ -80,7 +80,10 @@ export interface Manifest {
   tensors: Record<string, ManifestTensor>
 }
 
-/** Progress event emitted while a model loads. */
+/** Progress event emitted while a model loads. The phases overlap: the weights download and the pipeline compilation run
+ *  at the same time, so `'pipelines'` is reported when compilation starts, `'weights'` events
+ *  (with byte counts) follow while the file streams, and `'pipelines'` is reported once more if
+ *  the weights finish first. Treat the latest event as the current status. */
 export interface LoadProgress {
   phase: 'manifest' | 'weights' | 'pipelines'
   /** Bytes fetched so far (weights phase only). */

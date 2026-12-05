@@ -92,15 +92,21 @@ export async function createEngine(options: EngineOptions | string): Promise<Eng
   // download, allocation OOM) must destroy the device, or the partially-loaded weights stay
   // resident until GC collects the GPUDevice - undermining the catch-OOM-and-retry-smaller advice
   // in errors.ts, since the retry contends with the dead engine's VRAM.
-  const holder: { device?: GPUDevice } = {}
+  const holder: LoadHolder = {}
   try {
     return await createEngineInner(options, holder)
   } catch (e) {
+    holder.cancelData?.() // the weights request starts early (see createEngineInner): stop the download
     holder.device?.destroy()
     throw e
   }
 }
-async function createEngineInner(options: EngineOptions | string, holder: { device?: GPUDevice }): Promise<Engine> {
+/** What a failed load has to release. */
+interface LoadHolder {
+  device?: GPUDevice
+  cancelData?: () => void
+}
+async function createEngineInner(options: EngineOptions | string, holder: LoadHolder): Promise<Engine> {
   const opts: EngineOptions = typeof options === 'string' ? { modelUrl: options } : options
   const modelDir = opts.modelUrl ? opts.modelUrl.replace(/\/$/, '') : null
   if (!modelDir && !opts.manifestUrl && !opts.manifest)
@@ -152,6 +158,18 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
   const manifest = opts.manifest ?? ((await fetchJson(opts.manifestUrl ?? `${modelDir}/manifest.json`)) as Manifest)
   opts.onProgress?.({ phase: 'weights' })
   const dataUrl = opts.dataUrl ?? `${modelDir}/${manifest.data_file}`
+  // Cold-start overlap, part 1: the weights are the long pole of a first load, so their request
+  // goes out as soon as the manifest names the file - while the aux file is fetched, the adapter
+  // and device are negotiated and the pipelines compile - instead of after all of that. Nothing
+  // reads the body until the weight buffers exist (the stream's own backpressure holds it), and
+  // a load that fails before then cancels it (holder.cancelData).
+  const dataStreamP = openDataStream(opts, dataUrl)
+  dataStreamP.catch(() => {}) // reported where the stream is awaited, not as an unhandled rejection
+  let cancelRead: (() => void) | null = null
+  holder.cancelData = (): void => {
+    cancelRead?.() // a stream already being read is locked: cancel through its reader
+    void dataStreamP.then((s) => s.cancel()).catch(() => {})
+  }
   // Only the SMALL aux file (LUTs, ~160KB) is buffered; the ~290MB data file STREAMS through
   // per-tensor routes straight into GPU buffers further down (see the streaming weight loader).
   let aux: ArrayBuffer
@@ -276,13 +294,18 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
   opts.onProgress?.({ phase: 'pipelines' })
   const kernels = planKernels({ A, useSG, sgMax, WG_NS, kv16, kv8, actF16, roll })
   const { ROWS_MR, ATT, ROPE_K, COPY_KV } = kernels
-  const pipelines = await compilePipelines(device, kernels.specs, scaleF16)
+  // Cold-start overlap, part 2: compilation is not awaited here. It runs while the weights
+  // stream into their buffers below, and both are awaited together.
+  let compiled = false
+  const pipelinesP = compilePipelines(device, kernels.specs, scaleF16).then((p) => {
+    compiled = true
+    return p
+  })
+  pipelinesP.catch(() => {}) // reported by the joint await below
 
   const S_ = GPUBufferUsage.STORAGE,
     CD = GPUBufferUsage.COPY_DST,
     CS = GPUBufferUsage.COPY_SRC
-  const rt = createRuntime(device, pipelines)
-  const { upload, flushTransients, arenaFree, poolUse, poolInvalidate, actBuf, setup, run, runN, tsQ, tsResolveBuf, tsReadBuf } = rt
   const dummy = device.createBuffer({ size: 16, usage: S_ })
   // second unused-output sink for hybrid single-output matmuls: fusedMM binds 3 outputs, and two
   // writable storage bindings may not alias the same buffer, so slots 1 and 2 need distinct sinks.
@@ -318,7 +341,16 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
   if (maxSeqLen > ropeCap) throw new Error(`bitgpu: maxSeqLen ${maxSeqLen} exceeds the model's max_positions (${ropeCap})`)
   const [cosCache, sinCache] = synthRope(A, maxSeqLen, ROPE_D)
 
-  await loader.stream(await openDataStream(opts, dataUrl), (loaded, total) => opts.onProgress?.({ phase: 'weights', loaded, total }))
+  cancelRead = loader.cancel
+  const [pipelines] = await Promise.all([
+    pipelinesP,
+    loader
+      .stream(await dataStreamP, (loaded, total) => opts.onProgress?.({ phase: 'weights', loaded, total }))
+      // weights in, pipelines still compiling: say so, instead of leaving the UI at "weights 100%"
+      .then(() => void (compiled || opts.onProgress?.({ phase: 'pipelines' }))),
+  ])
+  const rt = createRuntime(device, pipelines)
+  const { upload, flushTransients, arenaFree, poolUse, poolInvalidate, actBuf, setup, run, runN, tsQ, tsResolveBuf, tsReadBuf } = rt
   auxReader.release()
   aux = null as unknown as ArrayBuffer
 

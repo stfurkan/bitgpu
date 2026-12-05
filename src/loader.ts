@@ -414,6 +414,9 @@ export function createWeightLoader(device: GPUDevice, manifest: Manifest, readRe
   }
 
   /** Stream the data file through the routes; `onProgress(loaded, total)` in bytes. */
+  let reading: ReadableStreamDefaultReader<Uint8Array> | null = null
+  /** Stop a stream() in flight (a failed load must not keep downloading the weights). */
+  const cancel = (): void => void reading?.cancel().catch(() => {})
   async function stream(dataStream: ReadableStream<Uint8Array>, onProgress?: (loaded: number, total: number) => void): Promise<void> {
     // ONE sequential pass of the data file through the routes. Tied tensors (e.g. lm_head sharing
     // the embedding bytes) produce EXACT-duplicate ranges: those fan out to every consumer; partial
@@ -439,6 +442,7 @@ export function createWeightLoader(device: GPUDevice, manifest: Manifest, readRe
     }
     const needed = merged.length ? merged[merged.length - 1].off + merged[merged.length - 1].len : 0
     const reader = dataStream.getReader()
+    reading = reader
     let cursor = 0
     let ri = 0
     for (;;) {
@@ -472,5 +476,5 @@ export function createWeightLoader(device: GPUDevice, manifest: Manifest, readRe
     if (cursor < needed)
       throw new Error(`bitgpu: the data file ended at ${cursor} bytes but tensors extend to ${needed}; the download is truncated or the manifest does not match it`)
   }
-  return { W, embWqG, embScalesG, embZpG, tgt4G, stream }
+  return { W, embWqG, embScalesG, embZpG, tgt4G, stream, cancel }
 }
