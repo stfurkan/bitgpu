@@ -764,6 +764,44 @@
           log(`  ${mrOk ? '[PASS]' : '[FAIL]'} multi-row prefill kernels: logits bit-identical to the one-row kernel (4..63 rows); 64 + 36 rows max|d|=${mrMad.toExponential(2)}, same greedy ids`);
           eC.dispose();
         }
+        // The weights arrive as a byte stream cut into chunks of any size, and the loader splits
+        // every 18-byte Q1_0 block into its scale and its sign bytes across those cuts. Load the
+        // model again with the stream re-cut into awkward sizes (1 byte, one under / exactly /
+        // one over a block, primes up to 1 MiB) and require the same logits bit for bit: a wrong
+        // carry at any boundary shifts every later weight.
+        {
+          const SIZES = [1, 2, 17, 18, 19, 35, 37, 131, 65521, 262147, 1048573];
+          const recut = async (url) => {
+            const res = await fetch(url);
+            if (!res.ok || !res.body) throw new Error(`fetch ${url} failed: HTTP ${res.status}`);
+            const reader = res.body.getReader();
+            let buf = new Uint8Array(0), k = 0, ended = false;
+            return new ReadableStream({
+              async pull(ctrl) {
+                const want = SIZES[k++ % SIZES.length];
+                while (buf.length < want && !ended) {
+                  const { done, value } = await reader.read();
+                  if (done) { ended = true; break; }
+                  const grown = new Uint8Array(buf.length + value.length);
+                  grown.set(buf); grown.set(value, buf.length); buf = grown;
+                }
+                if (buf.length === 0) return ctrl.close();
+                ctrl.enqueue(buf.slice(0, want)); // a short last piece is fine
+                buf = buf.subarray(Math.min(want, buf.length));
+              },
+              cancel() { return reader.cancel(); },
+            });
+          };
+          const eS = await createEngine({ modelUrl: MODEL_DIR, fetchStream: recut, forceNoSubgroups: new URLSearchParams(location.search).get('nosg') === '1' });
+          const rS = await eS.forward(ids);
+          const la = new Uint32Array(r.logits.buffer, r.logits.byteOffset, r.logits.length), lb = new Uint32Array(rS.logits.buffer, rS.logits.byteOffset, rS.logits.length);
+          let diff = la.length === lb.length ? 0 : -1;
+          for (let i = 0; diff === 0 && i < la.length; i++) if (la[i] !== lb[i]) diff = i + 1;
+          const scOk = diff === 0;
+          ok = ok && scOk;
+          log(`  ${scOk ? '[PASS]' : '[FAIL]'} weights streamed in awkward chunk sizes == default load: logits bit-identical`);
+          eS.dispose();
+        }
         let rej = 0;
         for (const bad of [
           { ...sn, kvCache: 'q8' },                                        // mode mismatch
