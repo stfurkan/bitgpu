@@ -8,9 +8,19 @@
 // This is a faithful port of the validated engine.js: the kernel sequence and numerics are
 // unchanged (bit-exact). Only the shader source (now inlined, not fetched), the configuration
 // (now typed options, not URL params), and the public surface differ.
-import { SHADERS } from './shaders.generated'
+//
+// This file is the orchestration: options, device negotiation, the KV cache, prefill, the
+// decode loops and snapshots. Loading lives in src/loader.ts, the kernel set in
+// src/pipelines.ts, dispatch in src/runtime.ts, the kernel choice per op in src/ops.ts, and
+// the per-architecture layer runners in src/layers/.
 import { GpuOutOfMemoryError, WebGPUUnavailableError } from './errors'
+import { createDenseLayer } from './layers/dense'
+import { createHybridLayer, hybridScratchPerTok as hybridScratchBytesPerTok, RECUR_FLUSH } from './layers/hybrid'
+import { checkManifest, createAuxReader, createWeightLoader, finalNormName, isHeadShared, openDataStream, planWeights, signTables, synthRope } from './loader'
+import { createOps, type KvCache, type LayerEnv } from './ops'
+import { compilePipelines, planKernels } from './pipelines'
 import { draftNgram, pldWorthIt, PLD_PROBATION } from './pld'
+import { createRuntime, isWebKit } from './runtime'
 import { MT19937, affectedIds, applyDry, ngramBans, sampleFromCandidates } from './sampler'
 import type {
   DeviceLostInfo,
@@ -22,29 +32,9 @@ import type {
   GenerateResult,
   KvSnapshot,
   Manifest,
-  ManifestRef as Ref,
-  ManifestTensor,
   TokenLogprobs,
 } from './types'
 
-type Field = ['f' | 'u', number]
-// Manifest / ManifestTensor / ManifestArch / ManifestRef are public types now (src/types.ts):
-// bitgpu/gguf builds manifests in memory, so callers can hold and pass them.
-
-interface GpuWeight {
-  buf?: GPUBuffer
-  sign?: GPUBuffer
-  scales?: GPUBuffer
-  N?: number
-  K?: number
-  nb?: number
-  N0?: number
-  N1?: number
-  N2?: number
-  /** 1-bit head dequant: a 0 bit is `lo`, a 1 bit is `hi` (see matmul_b1_sg.wgsl) */
-  lo?: number
-  hi?: number
-}
 
 interface RawGenResult {
   prefillMs: number
@@ -80,33 +70,8 @@ interface EngineInternal extends Engine {
   debugSampler(ids: number[], genOpts: GenerateOptions): Promise<{ base: Float32Array; penalized: Float32Array; candIds: Uint32Array; candVals: Float32Array }>
 }
 
-type TypedArrayCtor = Float32ArrayConstructor | Uint8ArrayConstructor | Uint16ArrayConstructor
-const VIEW: Record<string, TypedArrayCtor> = { FLOAT: Float32Array, UINT8: Uint8Array, FLOAT16: Uint16Array }
-// The weight-scale kernels are written in core WGSL: scales bound as packed u32, read through
-// scale_at(). Where the device has shader-f16 this rewrites that one binding and helper to a
-// native f16 array (same buffer bytes, same f32 value, no unpack per read: measured 6-16% of
-// decode time on Apple silicon, the scale being read once per inner-loop step).
-const SCALE_DECL = /^(@group\(0\) @binding\(\d+\) var<storage, read> (scales|embScales): array<)u32(>;.*packed f16.*)$/m
-const SCALE_READ = /^fn scale_at\(i: u32\) -> f32 \{ let v = unpack2x16float\((scales|embScales)\[i >> 1u\]\); return select\(v\.x, v\.y, \(i & 1u\) == 1u\); \}$/m
-function nativeF16Scales(code: string, name: string): string {
-  if (!SCALE_DECL.test(code)) return code // not a weight-scale kernel
-  if (!SCALE_READ.test(code)) throw new Error(`bitgpu: internal - ${name} binds packed f16 scales without the standard scale_at() reader`)
-  const out = code.replace(SCALE_DECL, '$1f16$3').replace(SCALE_READ, 'fn scale_at(i: u32) -> f32 { return f32($1[i]); }')
-  return /^enable f16;/m.test(out) ? out : `enable f16;\n${out}`
-}
-
-const WGSLS = ['matmul_split', 'matmul_resid', 'matmul_b1', 'rope', 'swiglu', 'copy']
 const DEFAULT_MAX_SEQ = 2048
 const PREFILL_SEG = 256 // prefill segment length; see runPrefill for why prefills are segmented
-// The hybrid recurrence scan is sub-chunked so its running state flushes through the f32 state
-// buffers every <=RECUR_FLUSH tokens regardless of the prefill segment size. History: 0.17
-// attributed the 27B's ">50-token gibberish" to scan precision and shrank the WHOLE hybrid
-// segment to 16 tokens; the real-27B segment sweep (2026-07-21) showed the actual culprit was
-// transient-scratch VRAM (see HYBRID_SCRATCH_BUDGET) - but the flush cadence is kept: it is
-// proven equivalent (verify-hybrid gates sub-chunked == 16-token cadence, logits cos 1.000000)
-// and it removes any long-segment scan-precision concern on devices where the memory budget
-// allows large segments.
-const RECUR_FLUSH = 16
 // WebKit (Safari, and every browser on iOS) loses the GPU device when ONE submission runs for
 // about 3 seconds: measured on Safari 27.2 / M1, a 1.7B prefill segment passes at 128 tokens
 // (2.7 s) and dies at 144 (3.0 s); the 4B passes at 40 (2.5 s) and dies at 56 (3.5 s). The failure
@@ -116,66 +81,11 @@ const RECUR_FLUSH = 16
 // longer without trouble and gets real throughput from large ones, so it keeps the full segment.
 const WEBKIT_SEG_BUDGET_MS = 1000 // target GPU time per prefill segment (3x under the observed limit)
 const SEG_PROBE = 4 // first segment under a time budget: small, so even a slow device's probe stays far under the limit
-const isWebKit = (): boolean => {
-  const ua = typeof navigator !== 'undefined' ? (navigator.userAgent ?? '') : ''
-  return /AppleWebKit/.test(ua) && !/Chrome|Chromium|Edg\//.test(ua) // iOS Chrome/Firefox say CriOS/FxiOS: WebKit too
-}
 // Target GPU time for ONE submission, 0 = no limit. Prefill segments, chained decode steps and
 // prompt-lookup verify rows are all sized against it. __SEG_BUDGET_MS forces it on any browser
 // (the gates use it to run the WebKit sizing in Chrome).
 const submitBudgetMs = (): number => (globalThis as { __SEG_BUDGET_MS?: number }).__SEG_BUDGET_MS ?? (isWebKit() ? WEBKIT_SEG_BUDGET_MS : 0)
 
-const PARAM_AB = new ArrayBuffer(64)
-const PARAM_DV = new DataView(PARAM_AB)
-const PARAM_U8 = new Uint8Array(PARAM_AB)
-function makeParams(fields: Field[]): Uint8Array {
-  // fills a reused buffer (no per-dispatch alloc)
-  for (let i = 0; i < fields.length; i++) {
-    const f = fields[i]
-    if (f[0] === 'f') PARAM_DV.setFloat32(i * 4, f[1], true)
-    else PARAM_DV.setUint32(i * 4, f[1] >>> 0, true)
-  }
-  return PARAM_U8.subarray(0, Math.ceil(fields.length / 4) * 16)
-}
-const eqBytes = (a: Uint8Array, b: Uint8Array): boolean => {
-  for (let i = 0; i < b.length; i++) if (a[i] !== b[i]) return false
-  return true
-}
-/** Synthesize f32 rope tables ([positions, head_dim/2]) from arch.rope for manifests without
- *  baked caches (v2/GGUF). Plain rope or YaRN (transformers formula: beta_fast 32, beta_slow 1,
- *  mscale = 0.1*ln(factor)+1). Angles accumulate in f64 and round once to f32 per entry -
- *  tools/reference.py implements the identical recipe for fixture generation. */
-function synthRope(A: { head_dim: number; rope?: { rope_theta: number; rope_type?: string; factor?: number; original_max_position_embeddings?: number } }, positions: number, rotaryDim = A.head_dim): [Float32Array, Float32Array] {
-  const half = rotaryDim / 2
-  const rope = A.rope!
-  const base = rope.rope_theta
-  const factor = rope.rope_type === 'yarn' ? (rope.factor ?? 1) : 1
-  const inv = new Float64Array(half)
-  // YaRN ramp bounds (only used when factor > 1): dims below lo keep the original
-  // frequencies (extrapolation), dims above hi interpolate by 1/factor, between them blends.
-  const orig = rope.original_max_position_embeddings ?? 0
-  const lo = factor === 1 ? 0 : Math.max(0, Math.floor((rotaryDim * Math.log(orig / (32 * 2 * Math.PI))) / (2 * Math.log(base))))
-  const hi = factor === 1 ? 0 : Math.min(half - 1, Math.ceil((rotaryDim * Math.log(orig / (2 * Math.PI))) / (2 * Math.log(base))))
-  for (let j = 0; j < half; j++) {
-    const pf = base ** ((2 * j) / rotaryDim)
-    if (factor === 1) {
-      inv[j] = 1 / pf
-      continue
-    }
-    const ramp = Math.min(1, Math.max(0, (j - lo) / (hi - lo)))
-    inv[j] = (1 / (factor * pf)) * ramp + (1 / pf) * (1 - ramp)
-  }
-  const mscale = factor === 1 ? 1 : Math.fround(0.1 * Math.log(factor) + 1)
-  const cos = new Float32Array(positions * half)
-  const sin = new Float32Array(positions * half)
-  for (let p = 0; p < positions; p++)
-    for (let j = 0; j < half; j++) {
-      const a = p * inv[j]
-      cos[p * half + j] = Math.fround(Math.cos(a) * mscale)
-      sin[p * half + j] = Math.fround(Math.sin(a) * mscale)
-    }
-  return [cos, sin]
-}
 /** Load a 1-bit model and return an {@link Engine}. Pass a model URL string for defaults. */
 export async function createEngine(options: EngineOptions | string): Promise<Engine> {
   // Any load failure after the device exists (WGSL compile error, manifest validation, truncated
@@ -254,57 +164,12 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
   }
   const A = manifest.arch
   const T = manifest.tensors
-  // Fail loud on manifests the kernels cannot run, instead of producing silent garbage: the WGSL
-  // assumes silu activation, head_dim <= 128 (per-thread register arrays), and 128-wide scale blocks.
-  const FINAL_NORM = `layers.${A.layers}.final_norm_layernorm`
-  if (A.act !== 'silu') throw new Error(`bitgpu: unsupported activation '${A.act}' (kernels implement silu/SwiGLU)`)
-  // Dense models use the register-array attention kernels (head_dim <= 128); the qwen3_5 hybrid
-  // uses the online-softmax attention kernel, which streams keys and allows head_dim up to 256.
-  if (A.head_dim > (A.hybrid ? 256 : 128)) throw new Error(`bitgpu: unsupported head_dim ${A.head_dim}`)
+  const FINAL_NORM = finalNormName(A)
+  checkManifest(manifest)
   // Rotary dims actually rotated: full head_dim for dense qwen3, the partial rotary_dim for hybrid.
   const ROPE_D = A.hybrid?.rotary_dim ?? A.head_dim
-  if (A.heads % A.kv_heads !== 0) throw new Error(`bitgpu: heads ${A.heads} not divisible by kv_heads ${A.kv_heads} (GQA kernels assume an integer group size)`)
-  if (!T[FINAL_NORM]) throw new Error(`bitgpu: manifest is missing the final norm tensor '${FINAL_NORM}'`)
-  // Version 2 is the GGUF-derived manifest (bitgpu/gguf, tools/convert-gguf.py). Version 1 was
-  // the ONNX-derived planar layout, removed in 0.20.0.
-  if (manifest.version !== 2)
-    throw new Error(
-      manifest.version === 1 || manifest.version === undefined
-        ? 'bitgpu: this is an ONNX-derived (version 1) manifest, which bitgpu no longer reads (removed in 0.20.0). Load the GGUF instead: fromGguf() from bitgpu/gguf, or a manifest written by tools/convert-gguf.py'
-        : `bitgpu: unsupported manifest version ${manifest.version} (this engine reads version 2)`,
-    )
-  // RoPE tables are synthesized at load from arch.rope; manifests bake none.
-  if (!(A.rope && A.rope.rope_theta)) throw new Error('bitgpu: manifest is missing the arch.rope parameters')
-  for (const [name, t] of Object.entries(T)) {
-    if (t.block !== undefined && t.block !== 128) throw new Error(`bitgpu: tensor ${name} has block ${t.block} (kernels assume 128)`)
-    if (t.kind === 'f32') continue
-    // Every 1-bit tensor is a GGUF Q1_0 region. Keep the raw interleaved region aside (q1_0)
-    // and synthesize weight/scales refs carrying the byte lengths of the two GPU buffers it
-    // demuxes into, so the size computations below (limits, buffer creation, fusion) work on
-    // buffer sizes. The streaming loader splits the region into both sinks in-flight (wireQ10).
-    if (t.container !== 'q1_0') throw new Error(`bitgpu: tensor ${name} has ${t.container === undefined ? 'no container' : `unknown container '${t.container}'`} (1-bit tensors must be GGUF 'q1_0' regions)`)
-    const N = t.N ?? t.rows
-    const K = t.K ?? t.cols
-    if (!N || !K || K % 128 !== 0) throw new Error(`bitgpu: tensor ${name}: q1_0 container needs N/K (or rows/cols) with K a multiple of 128`)
-    const r = t.weight
-    if (!r || r.src !== 'data' || r.len !== N * (K / 128) * 18)
-      throw new Error(`bitgpu: tensor ${name}: q1_0 region is ${r?.len} bytes in '${r?.src}', expected ${N * (K / 128) * 18} in the data file`)
-    t.q1_0 = r
-    t.weight = { dtype: 'UINT8', src: r.src, off: r.off, len: N * (K / 8) }
-    t.scales = { dtype: 'FLOAT16', src: r.src, off: r.off, len: N * (K / 128) * 2 } // kept as f16 on the GPU
-  }
 
-  const readRef = (ref: Ref): Float32Array | Uint8Array | Uint16Array => {
-    if (ref.src !== 'aux') throw new Error('bitgpu: internal - readRef reads aux-file refs; data-file tensors stream through routes')
-    if (ref.off + ref.len > aux.byteLength)
-      throw new Error(`bitgpu: tensor range ${ref.off}+${ref.len} exceeds the aux file (${aux.byteLength} bytes); the download is truncated or the manifest does not match it`)
-    const V = VIEW[ref.dtype]!
-    if (V === Uint8Array) return new Uint8Array(aux, ref.off, ref.len)
-    const bpe = V.BYTES_PER_ELEMENT
-    if (ref.off % bpe === 0) return new V(aux, ref.off, ref.len / bpe)
-    return new V(aux.slice(ref.off, ref.off + ref.len))
-  }
-  const readU8 = (ref: Ref): Uint8Array => readRef(ref) as Uint8Array
+  const auxReader = createAuxReader(aux)
 
   const adapter = await navigator.gpu.requestAdapter({ powerPreference }) // pick the discrete GPU on multi-GPU machines, not the weak iGPU
   if (!adapter) throw new WebGPUUnavailableError('No suitable WebGPU adapter was found.')
@@ -316,27 +181,6 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
   // No-subgroup reduction workgroup size. Snapped to a power of two in [32, 256]: the _wg kernels'
   // tree reductions halve the stride each step, so any other size silently drops partial sums.
   const WG_NS = Math.min(256, Math.max(32, 1 << Math.round(Math.log2(opts.noSubgroupWorkgroupSize ?? 64))))
-  const NOTILE = opts.prefillTiling === 'never' // force the scalar prefill GEMM (A/B)
-  const FORCETILE = opts.prefillTiling === 'always' // use tiled even for short prompts (validation)
-  // The tiled GEMM wins only once it fills its 64-row tiles, and not on WebKit: measured on
-  // Safari 27.2 / M1 it costs about 21 ms per token on the 1.7B against 6.5 for the multi-row
-  // kernels (Chrome on the same machine: 5.4 tiled, 6.4 multi-row without subgroups), so 'auto'
-  // keeps WebKit on the multi-row kernels at every segment size.
-  const NOTILE_AUTO = isWebKit()
-  const tiledPrefill = (S: number): boolean => FORCETILE || (!NOTILE && !NOTILE_AUTO && S >= 64)
-  // Segments too short for the tiled GEMM use the multi-row scalar kernels: rows per thread for
-  // an S-row pass, 0 = the one-row scalar kernel. Measured on Apple silicon (1.7B and 4B, with
-  // and without subgroups): 8 rows wins from S=8, 4 rows for S=4..7, and below 4 the padded
-  // rows cost more than the shared weight decode saves. All three are bit-identical.
-  const mrRows = (S: number): number => (tiledPrefill(S) || (globalThis as { __PREFILL_MR?: boolean }).__PREFILL_MR === false ? 0 : S >= 8 ? 8 : S >= 4 ? 4 : 0)
-  // A tiled pass of S rows: [rows in full 64-row tiles, leftover rows, rows per thread for the
-  // leftover]. With the multi-row kernels off (test hook, or prefillTiling 'always' on a short
-  // segment) the tiled kernel takes every row, padding its last tile as it did before 0.20.
-  const tileSplit = (S: number): [number, number, number] => {
-    const rest = S % 64
-    if (rest === 0 || S < 64 || (globalThis as { __PREFILL_MR?: boolean }).__PREFILL_MR === false) return [S, 0, 0]
-    return [S - rest, rest, rest >= 8 ? 8 : 4]
-  }
   const SYNC_N = Math.max(1, opts.syncSteps ?? 4) // decode: chain N steps per CPU sync
   const maxSeqLen = Math.max(1, opts.maxSeqLen ?? DEFAULT_MAX_SEQ) // KV-cache length cap (VRAM ~ maxSeqLen x layers x kv_heads x head_dim x KVB)
   // uniform 16/32/64 (16 = Arm Mali) -> head_dim/SG<=8. The subgroup attention kernel covers
@@ -385,76 +229,11 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
   // are deferred VALIDATION errors, which no out-of-memory scope ever catches).
   const DEFAULT_BINDING = 134217728 // maxStorageBufferBindingSize guaranteed minimum (128 MiB)
   const DEFAULT_BUFFER = 268435456 // maxBufferSize guaranteed minimum (256 MiB)
-  if (manifest.luts.tgt2.src !== 'aux')
-    throw new Error('bitgpu: luts.tgt2 must live in the aux file (the streaming loader needs it before the weights arrive)')
-  // tgt2 expands a weight byte to eight 2-bit codes. Every kernel consumes the weights as 1 bit
-  // each (the code's high bit), so the table must describe a 1-bit recipe: exactly one code value
-  // per bit value. Derive the byte -> 8-sign-bits table and the two code values, and refuse a
-  // table that carries more than one bit per weight instead of silently dropping the rest.
-  const signTable = new Uint8Array(256)
-  const codeOf = [-1, -1] // the 2-bit code a 0 bit / a 1 bit stands for
-  {
-    const tgt2 = readU8(manifest.luts.tgt2) // load-time only
-    for (let b = 0; b < 256; b++) {
-      let bits = 0
-      for (let j = 0; j < 8; j++) {
-        const code = (tgt2[2 * b + (j >> 2)] >> (2 * (j & 3))) & 3
-        const bit = code >> 1
-        if (codeOf[bit] < 0) codeOf[bit] = code
-        else if (codeOf[bit] !== code) throw new Error('bitgpu: luts.tgt2 is not a 1-bit table (more than two distinct 2-bit codes); this engine runs 1-bit weights only')
-        bits |= bit << j
-      }
-      signTable[b] = bits
-    }
-  }
-  // Q1_0 weight bytes are already LSB-first sign bits with the standard table; then a stored
-  // byte IS its sign byte and tables can be shared.
-  const signIdentity = signTable.every((v, b) => v === b)
-  const sameRef = (a?: Ref, b?: Ref): boolean => !!a && !!b && a.src === b.src && a.off === b.off && a.len === b.len
-  // Tied lm_head: its weight and scale bytes are the embedding's. With identity sign bytes the
-  // embedding's GPU buffers already hold exactly what the head kernel reads, so the head binds
-  // them and owns no memory. (Tied tensors carry the same synthesized refs for the same region.)
-  const headShared = signIdentity && sameRef(T.lm_head?.weight, T.embed_tokens.weight) && sameRef(T.lm_head?.scales, T.embed_tokens.scales)
-  let needBind = 0 // largest single storage buffer/binding the loader will create
-  let weightBytes = 0 // total weight VRAM, for the OOM message
-  const track = (bytes: number): void => {
-    const b = (bytes + 3) & ~3 // gbuf pads to 4
-    needBind = Math.max(needBind, b)
-    weightBytes += b
-  }
-  for (const t of Object.values(T)) {
-    if (t.kind === 'q2') {
-      if (headShared) continue // bound to the embedding's buffers (tracked below)
-      track(t.weight!.len) // 1 bit per weight
-      track(t.scales!.len)
-    } else if (t.kind === 'f32' && t.weight) track(t.weight.len)
-  }
-  const fusedLen = (names: string[], f: 'weight' | 'scales'): number => names.reduce((n, nm) => n + T[nm][f]!.len, 0)
-  for (let li = 0; li < A.layers; li++) {
-    let groups: string[][]
-    if (A.hybrid) {
-      // hybrid: no fusion; each projection is its own binding. Roles differ per layer type.
-      const roles = A.hybrid.layer_types[li] === 'full'
-        ? ['attn.q_proj', 'attn.k_proj', 'attn.v_proj', 'attn.o_proj']
-        : ['linear.in_qkv', 'linear.z', 'linear.a', 'linear.b', 'linear.out_proj']
-      groups = [...roles, 'mlp.gate_proj', 'mlp.up_proj', 'mlp.down_proj'].map((s) => [`layers.${li}.${s}`])
-    } else {
-      groups = [
-        [`layers.${li}.attn.q_proj`, `layers.${li}.attn.k_proj`, `layers.${li}.attn.v_proj`],
-        [`layers.${li}.mlp.gate_proj`, `layers.${li}.mlp.up_proj`],
-        [`layers.${li}.attn.o_proj`],
-        [`layers.${li}.mlp.down_proj`],
-      ]
-    }
-    for (const g of groups) {
-      track(fusedLen(g, 'weight'))
-      track(fusedLen(g, 'scales'))
-    }
-  }
-  // embed zero-points: a synthesized constant table, one 4-bit value per block (2 blocks/byte)
-  const embZpLen = (T.embed_tokens.rows! * (T.embed_tokens.cols! / 128)) / 2
-  for (const r of [T.embed_tokens.weight!, T.embed_tokens.scales!, manifest.luts.tgt4]) track(r.len)
-  track(embZpLen)
+  const tables = signTables(manifest, auxReader.readU8)
+  const headShared = isHeadShared(T, tables.signIdentity)
+  const plan = planWeights(manifest, headShared)
+  let needBind = plan.needBind // largest single storage buffer/binding the loader will create
+  const weightBytes = plan.weightBytes // total weight VRAM, for the OOM message
   if (kv8 && A.head_dim % 32 !== 0)
     throw new Error(`bitgpu: kvCache 'q8' needs head_dim divisible by 32 (got ${A.head_dim}); use 'f16' or 'f32' for this model`)
   // Non-weight bindings that also count against the limit: a per-layer KV buffer at full
@@ -495,211 +274,15 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
   })
 
   opts.onProgress?.({ phase: 'pipelines' })
-  const pipelines: Record<string, GPUComputePipeline> = {}
-  // async pipeline creation: compile in parallel, non-blocking -> faster, stall-free cold start (MDN-recommended)
-  const mkPipe = async (name: string, constants?: Record<string, number>, as = name): Promise<void> => {
-    let code = SHADERS[name]
-    if (code === undefined) throw new Error(`shader not found: ${name}`)
-    if (scaleF16) code = nativeF16Scales(code, name)
-    const module = device.createShaderModule({ code, label: name }) // label so errors name the shader
-    const info = await module.getCompilationInfo()
-    const err = info.messages.find((m) => m.type === 'error')
-    if (err) throw new Error(`WGSL compile error in ${name} (L${err.lineNum}:${err.linePos}): ${err.message}`)
-    pipelines[as] = await device.createComputePipelineAsync({ layout: 'auto', compute: { module, entryPoint: 'main', constants } })
-  }
-  const ROWS_MR = 4 // output rows per workgroup in the multi-row GEMV
-  const specs: Array<[string, Record<string, number>?]> = [...WGSLS.map((n): [string] => [n]), ['matmul_split_tiled'], ['matmul_resid_tiled'], ['argmax'], ['embed_gather'], ['embed_gather_batch'], ['sampler_penalty'], ['argmax_masked'], ['logsumexp'], ['sampler_sigma']]
-  if (useSG) {
-    for (const n of ['rmsnorm_sg', 'attention_sg', 'matmul_split_sg', 'rmsnorm_rope_sg']) specs.push([n, { SG: sgMax }])
-    specs.push(['matmul_b1_sg', { SG: sgMax, ROWS: ROWS_MR }])
-    for (const n of ['matmul_split_sm', 'matmul_resid_sm', 'matmul_b1_sm']) specs.push([n, { SG: sgMax }]) // small-batch (M=2..9) verify-pass GEMVs
-    for (const n of ['matmul_resid_mr_sg', 'matmul_swiglu_mr_sg']) specs.push([n, { SG: sgMax, ROWS: ROWS_MR }])
-  } else {
-    for (const n of ['matmul_split_wg', 'matmul_resid_wg', 'matmul_b1_wg', 'rmsnorm_wg']) specs.push([n, { WG: WG_NS }])
-    specs.push(['attention_wg']) // fixed 64-thread workgroup (per-thread acc covers head_dim <= 128)
-  }
-  if (kv16) {
-    // f16-KV variants (compiled only when the device has shader-f16; `enable f16;` fails otherwise)
-    specs.push(['copy_kv16'])
-    if (useSG) for (const n of ['attention_sg_kv16', 'rmsnorm_rope_sg_kv16']) specs.push([n, { SG: sgMax }])
-    else specs.push(['attention_wg_kv16'])
-  }
-  if (kv8) {
-    // q8-KV variants (pure core WGSL: pack4x8snorm; no adapter feature needed)
-    specs.push(['copy_kv8'])
-    if (useSG) for (const n of ['attention_sg_kv8', 'rmsnorm_rope_sg_kv8']) specs.push([n, { SG: sgMax }])
-    else specs.push(['attention_wg_kv8'])
-  }
-  if (actF16) {
-    // f16-activation decode matmuls (shader-f16; subgroup path only) - the input-side f16 variants
-    // of the 1-bit layer GEMVs, plus the rmsnorm that feeds them an f16 activation.
-    for (const n of ['rmsnorm_sg_af16', 'matmul_split_sg_af16']) specs.push([n, { SG: sgMax }])
-    for (const n of ['matmul_swiglu_mr_sg_af16', 'matmul_resid_mr_sg_af16']) specs.push([n, { SG: sgMax, ROWS: ROWS_MR }])
-  }
-  // Rolling-window (sinks) attention reads rotate K at read time, so it has its own kernel per
-  // mode+path. The sg roll kernels keep the rotate partner in-lane only when SG <= head_dim/2;
-  // outside that geometry the wg roll kernel takes over (attention only - everything else
-  // keeps the sg path).
-  const rollSG = useSG && sgMax <= A.head_dim / 2
-  if (roll) {
-    const rollAtt = kv16 ? 'attention_sg_kv16_roll' : kv8 ? 'attention_sg_kv8_roll' : 'attention_sg_roll'
-    const rollAttWg = kv16 ? 'attention_wg_kv16_roll' : kv8 ? 'attention_wg_kv8_roll' : 'attention_wg_roll'
-    if (rollSG) specs.push([rollAtt, { SG: sgMax }])
-    else specs.push([rollAttWg])
-  }
-  // Cache-touching kernel names resolve once by KV storage mode. q8's writers need extra
-  // bindings (the block-scale buffers), so its call sites branch instead of renaming.
-  const ATT =
-    roll ?
-      kv16 ? (rollSG ? 'attention_sg_kv16_roll' : 'attention_wg_kv16_roll')
-      : kv8 ? (rollSG ? 'attention_sg_kv8_roll' : 'attention_wg_kv8_roll')
-      : rollSG ? 'attention_sg_roll' : 'attention_wg_roll'
-    : kv16 ? (useSG ? 'attention_sg_kv16' : 'attention_wg_kv16')
-    : kv8 ? (useSG ? 'attention_sg_kv8' : 'attention_wg_kv8')
-    : useSG ? 'attention_sg' : 'attention_wg'
-  const ROPE_K = kv16 ? 'rmsnorm_rope_sg_kv16' : 'rmsnorm_rope_sg' // fused-path K write into the cache (f32/f16; q8 branches)
-  const COPY_KV = kv16 ? 'copy_kv16' : 'copy' //                      K/V append into the cache (f32/f16; q8 branches)
-  if (A.hybrid) {
-    // qwen3_5 hybrid backbone kernels (gated DeltaNet linear layers + gated full attention).
-    for (const n of ['conv1d_causal', 'deltanet_gbeta', 'rope_partial', 'slice_cols', 'split_head', 'gate_sigmoid']) specs.push([n])
-    specs.push(['deltanet_recur', { WGV: A.hybrid.linear_head_dim }])
-    specs.push(['deltanet_norm_gate', { WG: 64 }])
-    specs.push(['attention_online', { WGD: A.head_dim }])
-    specs.push([kv8 ? 'attention_online_cache_kv8' : 'attention_online_cache', { WGD: A.head_dim }])
-  }
-  await Promise.all([
-    ...specs.map(([n, c]) => mkPipe(n, c)), // parallel compile of all pipelines
-    // short-segment prefill GEMMs: the multi-row scalar kernels at 4 and 8 rows per thread
-    ...['matmul_split_mr', 'matmul_resid_mr'].flatMap((n) => [4, 8].map((rows) => mkPipe(n, { ROWS: rows }, `${n}${rows}`))),
-  ])
+  const kernels = planKernels({ A, useSG, sgMax, WG_NS, kv16, kv8, actF16, roll })
+  const { ROWS_MR, ATT, ROPE_K, COPY_KV } = kernels
+  const pipelines = await compilePipelines(device, kernels.specs, scaleF16)
 
   const S_ = GPUBufferUsage.STORAGE,
     CD = GPUBufferUsage.COPY_DST,
-    CS = GPUBufferUsage.COPY_SRC,
-    U = GPUBufferUsage.UNIFORM
-  // Per-call transient tracking: generate/prefill/forward set `transients = []` so every scratch
-  // buffer they create (activations, per-dispatch uniforms, prompt embeddings) is destroyed as soon
-  // as its submission completes, instead of lingering until GC. A long prefill otherwise holds
-  // ~S x 4.3 MB of dead VRAM (2+ GB for a 512-token prompt) - real memory pressure on 8 GB devices.
-  let transients: GPUBuffer[] | null = null
-  const flushTransients = (): void => {
-    if (!transients) return
-    for (const b of transients) b.destroy()
-    transients = []
-    arena = null // any pooled-for-reuse scratch was just destroyed
-  }
-  // ── Prefill scratch ARENA ──────────────────────────────────────────────────
-  // Without reuse, one prefill segment keeps EVERY layer's transient activations alive at once
-  // (they are all encoded into a single submission): sum-over-layers ~= 31.5 MB/token on the 27B,
-  // which is what forced the small memory-bounded segments (HYBRID_SCRATCH_BUDGET). But a layer's
-  // temporaries are dead the moment its own dispatches are encoded - only the hidden-state buffer
-  // flows forward - and WebGPU executes dispatches in a compute pass as-if serially (each dispatch
-  // observes prior dispatches' writes, and write-after-read hazards are ordered the same way), so
-  // a later layer may safely REUSE an earlier layer's buffers within the same pass. stack() frees
-  // each layer's allocations (minus its returned hidden) into size-keyed lists as it encodes the
-  // next, cutting live prefill scratch from sum-over-layers to ~2 layers' worth. Buffers stay
-  // owned by `transients` (the arena only recycles; flushTransients still destroys). Uniform
-  // buffers never enter the arena (poolless setup() uses upload(): queue.writeBuffer ordering
-  // would corrupt earlier dispatches if a uniform buffer were rewritten for a later one).
-  let arena: Map<number, GPUBuffer[]> | null = null
-  let arenaCur: GPUBuffer[] | null = null
-  const arenaFree = (b: GPUBuffer): void => {
-    if (!arena) return
-    const list = arena.get(b.size)
-    if (list) list.push(b)
-    else arena.set(b.size, [b])
-  }
-  const upload = (typed: ArrayBufferView, usage: number = S_ | CD): GPUBuffer => {
-    const b = device.createBuffer({ size: typed.byteLength, usage })
-    device.queue.writeBuffer(b, 0, typed as BufferSource)
-    transients?.push(b)
-    return b
-  }
-  // Decode resource pool: in the decode loop the dispatch sequence is identical every batch, so reuse
-  // the scratch + uniform buffers across batches (createBuffer is the dominant per-token record cost).
-  // Counters increment per call and reset per batch, so within a batch every dispatch still gets its
-  // own buffer (no aliasing of in-flight work); reuse happens only across batches (after the sync).
-  interface DispSlot {
-    uni: GPUBuffer
-    bg: GPUBindGroup | null
-    last: Uint8Array | null
-    /** The buffers the cached bind group was built against. Most buffers are stable within a call,
-     *  but the hybrid's recurrent/conv state PING-PONGS between two halves every stack() call - a
-     *  bind group cached at one parity would silently freeze the recurrence (state_in re-read from
-     *  the same half forever), so the cache must key on buffer identity, not just the slot. */
-    bufs: GPUBuffer[] | null
-  }
-  // NAMED pools: each distinct dispatch sequence gets its own slot array ('decode' = the fused
-  // token loop, 'pld1' / 'pldm' = speculative single-token and verify steps). Selecting a pool
-  // also resets the slot indices (the old per-batch poolReset).
-  interface Pool { buf: GPUBuffer[]; disp: DispSlot[] }
-  const pools: Record<string, Pool> = {}
-  let pool: Pool | null = null
-  let bufIdx = 0
-  let dispIdx = 0
-  // Verify-step rounding: buffer sizes are S x per-row elements, so rounding S up to a fixed row
-  // count gives every draft length identical buffer sizes - and therefore stable buffer
-  // identities, which the cached bind groups depend on. n / from * to is exact by construction.
-  let poolRoundFrom = 0
-  let poolRoundTo = 0
-  const poolUse = (name: string | null, roundFrom = 0, roundTo = 0): void => {
-    pool = name ? (pools[name] ??= { buf: [], disp: [] }) : null
-    poolRoundFrom = roundFrom
-    poolRoundTo = roundTo
-    bufIdx = 0
-    dispIdx = 0
-  }
-  // The cached bind groups reference this generate() call's buffers (tokBuf/lg/candIds/... are created
-  // per call). A later call creates new buffers, so the cache MUST be rebuilt at each decode entry or it
-  // would bind the previous call's (dead) buffers - or, across greedy<->sampled, a different pipeline's
-  // auto-layout bind group (a validation error). Buffers are stable within a call, so one rebuild suffices.
-  const poolInvalidate = (): void => {
-    for (const p of Object.values(pools)) {
-      for (const s of p.disp) {
-        s.bg = null
-        s.last = null
-      }
-    }
-  }
-  const actBuf = (n: number): GPUBuffer => {
-    if (!pool) {
-      const hit = arena?.get(n * 4)?.pop()
-      if (hit) {
-        arenaCur?.push(hit)
-        return hit
-      }
-      const b = device.createBuffer({ size: n * 4, usage: S_ | CS | CD })
-      transients?.push(b)
-      arenaCur?.push(b)
-      return b
-    }
-    const alloc = poolRoundFrom > 0 ? (n / poolRoundFrom) * poolRoundTo : n
-    let b = pool.buf[bufIdx]
-    if (!b || b.size !== alloc * 4) {
-      b = device.createBuffer({ size: alloc * 4, usage: S_ | CS | CD })
-      pool.buf[bufIdx] = b
-    }
-    bufIdx++
-    return b
-  }
-  // f16 activation scratch (activation:'f16' decode path): n f16 elements = n*2 bytes. Shares the
-  // decode pool by slot index like actBuf; the per-layer call sequence is fixed for a given mode,
-  // so each slot keeps a consistent size across tokens. Decode sizes are fixed (no poolRound).
-  const actBuf16 = (n: number): GPUBuffer => {
-    const bytes = n * 2
-    if (!pool) {
-      const b = device.createBuffer({ size: bytes, usage: S_ | CS | CD })
-      transients?.push(b)
-      return b
-    }
-    let b = pool.buf[bufIdx]
-    if (!b || b.size !== bytes) {
-      b = device.createBuffer({ size: bytes, usage: S_ | CS | CD })
-      pool.buf[bufIdx] = b
-    }
-    bufIdx++
-    return b
-  }
+    CS = GPUBufferUsage.COPY_SRC
+  const rt = createRuntime(device, pipelines)
+  const { upload, flushTransients, arenaFree, poolUse, poolInvalidate, actBuf, setup, run, runN, tsQ, tsResolveBuf, tsReadBuf } = rt
   const dummy = device.createBuffer({ size: 16, usage: S_ })
   // second unused-output sink for hybrid single-output matmuls: fusedMM binds 3 outputs, and two
   // writable storage bindings may not alias the same buffer, so slots 1 and 2 need distinct sinks.
@@ -720,191 +303,14 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
     cacheLen = 0
   }
 
-  // ---- streaming weight loader ----
-  // Every data-file tensor is wired as a ROUTE: a byte range of the file feeding a GPU buffer
-  // (optionally through a per-byte transform: the binary sign table) and/or a CPU array. The file then streams through the routes in ONE sequential
-  // pass, so the ~290MB download never exists in memory at once. (The old path materialized the
-  // whole file plus an expanded lm_head transient: a CPU peak that read as "loads fine, then the
-  // OS kills the tab at the first keyboard" on phones.) aux-file refs are tiny and feed the same
-  // sinks synchronously from the aux buffer at wiring time.
-  interface Route { off: number; len: number; push: (b: Uint8Array) => void; finish: () => void }
-  const routes: Route[] = []
-  const gbuf = (len: number): GPUBuffer => device.createBuffer({ size: (len + 3) & ~3, usage: S_ | CD })
-  const gpuSink = (buf: GPUBuffer, base: number): { push: (b: Uint8Array) => void; finish: () => void } => {
-    let written = 0
-    let carry = new Uint8Array(0) // writeBuffer needs 4-byte-aligned offsets/sizes; chunks split anywhere
-    return {
-      push(bytes: Uint8Array): void {
-        let all = bytes
-        if (carry.length) {
-          all = new Uint8Array(carry.length + bytes.length)
-          all.set(carry)
-          all.set(bytes, carry.length)
-        }
-        const n = all.length & ~3
-        if (n) device.queue.writeBuffer(buf, base + written, all, 0, n) // writeBuffer copies synchronously
-        carry = all.subarray(n).slice()
-        written += n
-      },
-      finish(): void {
-        if (!carry.length) return
-        const pad = new Uint8Array(4)
-        pad.set(carry)
-        device.queue.writeBuffer(buf, base + written, pad) // gbuf pads buffers to 4 bytes
-        written += 4
-        carry = new Uint8Array(0)
-      },
-    }
-  }
-  // Wire a ref to a sink: data-file refs register a stream route; aux refs feed the sink NOW.
-  const wire = (ref: Ref, push: (b: Uint8Array) => void, finish: () => void): void => {
-    if (ref.src === 'aux') {
-      push(new Uint8Array(readRef(ref).buffer, ref.off, ref.len))
-      finish()
-    } else routes.push({ off: ref.off, len: ref.len, push, finish })
-  }
-  const wireRaw = (ref: Ref, buf: GPUBuffer, base = 0): void => {
-    const s = gpuSink(buf, base)
-    wire(ref, s.push, s.finish)
-  }
-  // Per-byte weight transform: stored byte -> its eight sign bits (identity for the standard table).
-  const xfSign =
-    (push: (b: Uint8Array) => void) =>
-    (b: Uint8Array): void => {
-      const o = new Uint8Array(b.length)
-      for (let i = 0; i < b.length; i++) o[i] = signTable[b[i]]
-      push(o)
-    }
-  // container 'q1_0' (GGUF): ONE region streams BOTH GPU buffers. Each 18-byte block is
-  // [f16 scale][16 sign bytes]; the two scale bytes go to the scales sink UNCHANGED (the
-  // kernels read the scales as packed f16, see scale_at in the matmul shaders) and the sign
-  // bytes feed the weight sink. Block phase carries across pushed chunks, which split
-  // anywhere - including mid-scale.
-  const wireQ10 = (region: Ref, signPush: (b: Uint8Array) => void, signFinish: () => void, scalePush: (b: Uint8Array) => void, scaleFinish: () => void): void => {
-    let phase = 0 // byte position inside the current 18-byte block
-    const push = (b: Uint8Array): void => {
-      const signs = new Uint8Array(b.length)
-      const scales = new Uint8Array((b.length >> 3) + 4)
-      let sn = 0
-      let cn = 0
-      for (let i = 0; i < b.length; i++) {
-        if (phase < 2) scales[cn++] = b[i]
-        else signs[sn++] = b[i]
-        phase = phase === 17 ? 0 : phase + 1
-      }
-      if (sn) signPush(signs.subarray(0, sn))
-      if (cn) scalePush(scales.subarray(0, cn))
-    }
-    routes.push({ off: region.off, len: region.len, push, finish: () => { signFinish(); scaleFinish() } })
-  }
   // WebGPU allocation errors are DEFERRED: without an error scope the ~300 MB of weight buffers
   // "succeed" as invalid buffers on VRAM-poor devices and every later generate returns garbage.
   // The validation scope backstops the limits negotiation above: any load-time validation error
   // (e.g. a buffer over a granted limit) fails createEngine loudly instead of console noise.
   device.pushErrorScope('validation')
   device.pushErrorScope('out-of-memory')
-  const W: Record<string, GpuWeight> = {}
-  for (const [name, t] of Object.entries(T)) {
-    if (t.kind === 'q2') {
-      // The lm_head: 1 bit per weight on the GPU, in sign-byte layout (see matmul_b1_sg.wgsl).
-      // A tied head's buffers are the embedding's and are attached once those exist (below).
-      let sign: GPUBuffer | undefined
-      let scales: GPUBuffer | undefined
-      if (!headShared) {
-        sign = gbuf(t.weight!.len)
-        scales = gbuf(t.scales!.len)
-        const ws = gpuSink(sign, 0)
-        const ss = gpuSink(scales, 0)
-        wireQ10(t.q1_0!, xfSign(ws.push), ws.finish, ss.push, ss.finish)
-      }
-      // A weight is (code - midpoint) for the 2-bit code its bit stands for; the 1-bit recipe's
-      // midpoint is 2, so the two values are -1 and +1 with the standard table.
-      const w: GpuWeight = { N: t.N!, K: t.K!, nb: t.K! / 128, sign, scales, lo: codeOf[0] - 2, hi: codeOf[1] - 2 }
-      W[name] = w
-    } else if (t.kind === 'f32' && t.weight) {
-      const buf = gbuf(t.weight.len)
-      wireRaw(t.weight, buf)
-      W[name] = { buf }
-    }
-  }
-  // fuse per-layer matmul weights: qkv (3), gate/up (2); o_proj + down_proj stay individual
-  // (residual-folded). Fusion needs no CPU concat: each part streams into its fused-buffer slice.
-  const fuse = (parts: ManifestTensor[]): { sign: GPUBuffer; scales: GPUBuffer } => {
-    const sign = gbuf(parts.reduce((n, p) => n + p.weight!.len, 0))
-    const scales = gbuf(parts.reduce((n, p) => n + p.scales!.len, 0))
-    let so = 0
-    let co = 0
-    for (const p of parts) {
-      // Each part streams into its own slice, and GPU writes start on 4-byte boundaries. Sign
-      // slices are N*K/8 bytes (K is a multiple of 128) and scale slices 2 bytes per block, so
-      // this only fails for a tensor with an odd number of scale blocks (odd N and odd K/128)
-      // placed before another part - no known model has one.
-      if ((so & 3) !== 0 || (co & 3) !== 0)
-        throw new Error('bitgpu: a fused weight slice does not start on a 4-byte boundary (a fused tensor has an odd number of scale blocks); this layout is not supported')
-      const ws = gpuSink(sign, so)
-      const ss = gpuSink(scales, co)
-      wireQ10(p.q1_0!, xfSign(ws.push), ws.finish, ss.push, ss.finish)
-      so += p.weight!.len
-      co += p.scales!.len
-    }
-    return { sign, scales }
-  }
-  if (manifest.arch.hybrid) {
-    // Hybrid backbone: no q/k/v or gate/up fusion (the layers differ per type and the linear layer
-    // already ships a fused in_qkv). Each projection is an individual GEMV; N0=N lets fusedMM (with
-    // dummy sinks) run it, while N lets residMM fold the residual for out/o_proj.
-    const bin = (nm: string): void => {
-      const r = T[nm]
-      W[nm] = { N: r.N!, K: r.K!, nb: r.K! / 128, N0: r.N!, N1: 0, N2: 0, ...fuse([r]) }
-    }
-    for (let li = 0; li < A.layers; li++) {
-      for (const s of ['mlp.gate_proj', 'mlp.up_proj', 'mlp.down_proj']) bin(`layers.${li}.${s}`)
-      if (manifest.arch.hybrid.layer_types[li] === 'full')
-        for (const s of ['attn.q_proj', 'attn.k_proj', 'attn.v_proj', 'attn.o_proj']) bin(`layers.${li}.${s}`)
-      else for (const s of ['linear.in_qkv', 'linear.z', 'linear.a', 'linear.b', 'linear.out_proj']) bin(`layers.${li}.${s}`)
-    }
-  } else {
-    for (let li = 0; li < A.layers; li++) {
-      const q = T[`layers.${li}.attn.q_proj`],
-        k = T[`layers.${li}.attn.k_proj`],
-        v = T[`layers.${li}.attn.v_proj`]
-      W[`layers.${li}.attn.qkv`] = { K: q.K!, nb: q.K! / 128, N0: q.N!, N1: k.N!, N2: v.N!, ...fuse([q, k, v]) }
-      const g = T[`layers.${li}.mlp.gate_proj`],
-        u = T[`layers.${li}.mlp.up_proj`]
-      W[`layers.${li}.mlp.gateup`] = { K: g.K!, nb: g.K! / 128, N0: g.N!, N1: u.N!, N2: 0, ...fuse([g, u]) }
-      for (const nm of [`layers.${li}.attn.o_proj`, `layers.${li}.mlp.down_proj`]) {
-        const r = T[nm]
-        W[nm] = { N: r.N!, K: r.K!, nb: r.K! / 128, ...fuse([r]) }
-      }
-    }
-  }
-
-  // Embedding tables are GPU-ONLY: decode gathers one token (embed_gather.wgsl) and prefill
-  // gathers a whole segment (embed_gather_batch.wgsl) straight from the packed tables, so no
-  // CPU copy exists (~50-100 MB RAM saved per model; uint8 arrays are uploaded as bytes and
-  // read as u32, byte-extracted). cos/sin caches are CPU-only.
-  const wireGpu = (ref: Ref): GPUBuffer => {
-    const buf = gbuf(ref.len)
-    wireRaw(ref, buf)
-    return buf
-  }
-  const embWqG = gbuf(T.embed_tokens.weight!.len)
-  const embScalesG = gbuf(T.embed_tokens.scales!.len)
-  {
-    const ws = gpuSink(embWqG, 0)
-    const ss = gpuSink(embScalesG, 0)
-    wireQ10(T.embed_tokens.q1_0!, ws.push, ws.finish, ss.push, ss.finish)
-  }
-  // q4 zero-points: the 1-bit recipe's 4-bit codes sit at {7,9} around the midpoint 8. A Q1_0
-  // region carries no zp tensor, so synthesize the constant table the gather kernels read
-  // (two 4-bit 8s per byte, one nibble per 128-wide block).
-  const embZpG = gbuf(embZpLen)
-  device.queue.writeBuffer(embZpG, 0, new Uint8Array((embZpLen + 3) & ~3).fill(0x88))
-  const tgt4G = wireGpu(manifest.luts.tgt4)
-  if (headShared) {
-    W.lm_head.sign = embWqG
-    W.lm_head.scales = embScalesG
-  }
+  const loader = createWeightLoader(device, manifest, auxReader.readRef, tables, headShared)
+  const { W, embWqG, embScalesG, embZpG, tgt4G } = loader
   // RoPE: synthesize f32 cos/sin for exactly maxSeqLen positions from arch.rope (plain or
   // YaRN) - the same recipe tools/reference.py runs when it generates fixtures, so the
   // reference forward uses the tables the engine uses.
@@ -912,71 +318,8 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
   if (maxSeqLen > ropeCap) throw new Error(`bitgpu: maxSeqLen ${maxSeqLen} exceeds the model's max_positions (${ropeCap})`)
   const [cosCache, sinCache] = synthRope(A, maxSeqLen, ROPE_D)
 
-  // ONE sequential pass of the data file through the routes. Tied tensors (e.g. lm_head sharing
-  // the embedding bytes) produce EXACT-duplicate ranges: those fan out to every consumer; partial
-  // overlaps have no defined streaming order and stay fatal.
-  routes.sort((a, b) => a.off - b.off || a.len - b.len)
-  const merged: Route[] = []
-  for (const r of routes) {
-    const last = merged[merged.length - 1]
-    if (last && last.off === r.off && last.len === r.len) {
-      const lp = last.push,
-        lf = last.finish
-      last.push = (b): void => {
-        lp(b)
-        r.push(b)
-      }
-      last.finish = (): void => {
-        lf()
-        r.finish()
-      }
-    } else if (last && r.off < last.off + last.len) {
-      throw new Error('bitgpu: partially overlapping data-file tensor ranges (unsupported by the streaming loader)')
-    } else merged.push(r)
-  }
-  const needed = merged.length ? merged[merged.length - 1].off + merged[merged.length - 1].len : 0
-  const dataStream = opts.fetchStream
-    ? await opts.fetchStream(dataUrl)
-    : opts.fetchArrayBuffer
-      ? (new Response(await opts.fetchArrayBuffer(dataUrl)).body as ReadableStream<Uint8Array>)
-      : await (async () => {
-          const res = await fetch(dataUrl)
-          if (!res.ok) throw new Error(`bitgpu: fetch ${dataUrl} failed: HTTP ${res.status}`)
-          return res.body ?? (new Response(await res.arrayBuffer()).body as ReadableStream<Uint8Array>)
-        })()
-  const reader = dataStream.getReader()
-  let cursor = 0
-  let ri = 0
-  for (;;) {
-    const { done, value } = await reader.read()
-    if (done) break
-    let bo = 0
-    while (bo < value.byteLength && ri < merged.length) {
-      const r = merged[ri]
-      if (cursor >= r.off + r.len) {
-        ri++
-        continue
-      }
-      if (cursor < r.off) {
-        const skip = Math.min(r.off - cursor, value.byteLength - bo)
-        cursor += skip
-        bo += skip
-        continue
-      }
-      const n = Math.min(r.off + r.len - cursor, value.byteLength - bo)
-      r.push(value.subarray(bo, bo + n))
-      cursor += n
-      bo += n
-      if (cursor === r.off + r.len) {
-        r.finish()
-        ri++
-      }
-    }
-    cursor += value.byteLength - bo
-    opts.onProgress?.({ phase: 'weights', loaded: Math.min(cursor, needed), total: needed })
-  }
-  if (cursor < needed)
-    throw new Error(`bitgpu: the data file ended at ${cursor} bytes but tensors extend to ${needed}; the download is truncated or the manifest does not match it`)
+  await loader.stream(await openDataStream(opts, dataUrl), (loaded, total) => opts.onProgress?.({ phase: 'weights', loaded, total }))
+  auxReader.release()
   aux = null as unknown as ArrayBuffer
 
   // GPU embedding gather for a batch of prompt tokens: upload S u32 ids (bytes, not S*H floats)
@@ -1009,17 +352,7 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
 
   const KV = A.kv_heads,
     Dh = A.head_dim,
-    Hd = A.hidden,
-    H = A.heads,
-    F = A.intermediate
-  // qwen3_5 hybrid gated-DeltaNet (linear-attention) dims; 0 when the model is dense qwen3.
-  const NK = A.hybrid?.linear_key_heads ?? 0, // key/query heads
-    NV = A.hybrid?.linear_value_heads ?? 0, //  value heads (>= NK; q/k repeat-interleaved)
-    DKV = A.hybrid?.linear_head_dim ?? 0, //    shared key/value head dim
-    CONVK = A.hybrid?.conv_kernel ?? 0,
-    KEYDIM = NK * DKV,
-    VALDIM = NV * DKV,
-    CONVDIM = KEYDIM * 2 + VALDIM // conv operates on the q|k|v stream
+    Hd = A.hidden
   // Hybrid prefill segment: MEMORY-bounded, not fixed. One segment encodes ALL layers' transient
   // scratch into a single submission, so live scratch = seg x (every hybridLayer actBuf per token,
   // summed over the 64 layers) - for the 27B that is ~38 MB/token, and exceeding what the device
@@ -1029,16 +362,7 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
   // Budget calibrated on the real Bonsai-27B on an 8GB M1 (segment sweep 2026-07-21): 32-seg
   // (~1.2 GB scratch) is correct and token-identical to 16-seg; 64-seg (~2.4 GB) corrupts.
   const HYBRID_SCRATCH_BUDGET = 1.25 * (1 << 30)
-  const hybridScratchPerTok = ((): number => {
-    if (!A.hybrid) return 0
-    const shared = 3 * Hd + 3 * F // n1/n2 norms, gate/up/swiglu MLP, resid out
-    const linear = 2 * CONVDIM + 2 * KEYDIM + 4 * VALDIM + 4 * NV + Hd // mixed/convd, q/k, v/core/z/normed, a/b/gbeta, h2
-    const full = 8 * H * Dh + 4 * KV * Dh + Hd // qg+query/gate/qn/qr+att/gated, kk/kn/kr/vv, h2
-    // With the prefill scratch ARENA, live scratch is ~2 layers' worth (the layer being encoded +
-    // the not-yet-released previous hidden/pinned buffers), not sum-over-layers; 3x the largest
-    // layer leaves margin for the protected buffers (embed batch, layer0, fn) and the KV appends.
-    return 3 * (shared + Math.max(linear, full)) * 4
-  })()
+  const hybridScratchPerTok = hybridScratchBytesPerTok(A)
   const PREFILL_SEG_HY = A.hybrid ? Math.max(RECUR_FLUSH, Math.min(PREFILL_SEG, Math.floor(HYBRID_SCRATCH_BUDGET / hybridScratchPerTok / RECUR_FLUSH) * RECUR_FLUSH)) : PREFILL_SEG
   // The KV cache GROWS on demand (doubling, up to maxSeqLen) instead of pinning the full maxSeqLen
   // up front: a short conversation keeps a small cache (~KV_INITIAL positions), so idle VRAM stays
@@ -1061,33 +385,12 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
   // Kc[li]/Vc[li]. Every loop that walks the cache iterates kvLayers, not [0, A.layers).
   const kvLayers: number[] = []
   for (let li = 0; li < A.layers; li++) if (!A.hybrid || A.hybrid.layer_types[li] === 'full') kvLayers.push(li)
-  // Complement of kvLayers: the gated-DeltaNet layers that carry O(1) recurrent+conv state (hyRS/hyCS
-  // below) instead of KV. rsSz/csSz are the per-linear-layer state sizes - also the snapshot's
-  // linear-state block sizes. Both empty/0 for dense qwen3.
-  const linearLayers: number[] = []
-  for (let li = 0; li < A.layers; li++) if (A.hybrid && A.hybrid.layer_types[li] === 'linear') linearLayers.push(li)
-  const rsSz = A.hybrid ? NV * DKV * DKV * 4 : 0
-  const csSz = A.hybrid ? (CONVK - 1) * CONVDIM * 4 : 0
   for (const li of kvLayers) {
     Kc[li] = device.createBuffer({ size: kvCapacity * KV * Dh * KVB, usage: S_ | CS | CD })
     Vc[li] = device.createBuffer({ size: kvCapacity * KV * Dh * KVB, usage: S_ | CS | CD })
     if (kv8) {
       Ksc[li] = device.createBuffer({ size: kvScaleBytes(kvCapacity), usage: S_ | CS | CD })
       Vsc[li] = device.createBuffer({ size: kvScaleBytes(kvCapacity), usage: S_ | CS | CD })
-    }
-  }
-  // qwen3_5 hybrid decode state: per-linear-layer recurrent state RS[nv*dk*dv] and conv left-context
-  // CS[(convK-1)*conv_dim], PING-PONGED (WebGPU forbids state_in aliasing state_out). The parity flips
-  // per stack() call so segmented prefill and token decode both continue the recurrence; a fresh
-  // segment (posBase 0 -> loadState 0) re-inits from the zero-filled buffer. Linear layers only.
-  const hyRS: GPUBuffer[][] = [], // [li] -> [half0, half1] ping-pong recurrent state (linear layers)
-    hyCS: GPUBuffer[][] = [] //     [li] -> [half0, half1] ping-pong conv left-context
-  let hyPar = 0
-  if (A.hybrid) {
-    for (const li of linearLayers) {
-      // CS (COPY_SRC) so saveCache can snapshot the state; CD so restoreCache can write it back.
-      hyRS[li] = [device.createBuffer({ size: rsSz, usage: S_ | CS | CD }), device.createBuffer({ size: rsSz, usage: S_ | CS | CD })]
-      hyCS[li] = [device.createBuffer({ size: csSz, usage: S_ | CS | CD }), device.createBuffer({ size: csSz, usage: S_ | CS | CD })]
     }
   }
   // Sink-mode statics: the aux rope tables ([window, Dh/2]) for the read-time K rotation, and
@@ -1108,6 +411,21 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
     device.queue.writeBuffer(rollOnes, 0, new Float32Array(Dh).fill(1))
     device.queue.writeBuffer(rollZeros, 0, new Float32Array(Dh))
   }
+  // The model ops and the layer runner for this architecture (src/ops.ts, src/layers/).
+  const kv: KvCache = { Kc, Vc, Ksc, Vsc }
+  const ops = createOps({ A, W, rt, kv, useSG, kv8, roll, COPY_KV, ROWS_MR, prefillTiling: opts.prefillTiling, rollCosT, rollSinT })
+  const { rms, lmHead } = ops
+  const layerEnv: LayerEnv = { device, A, W, rt, ops, kv, useSG, kv8, roll, actF16, ATT, ROPE_K, ROWS_MR, ROPE_D, rollOnes, rollZeros, dummy, dummy2 }
+  const hybrid = A.hybrid ? createHybridLayer(layerEnv) : null
+  const layer = hybrid ? hybrid.layer : createDenseLayer(layerEnv)
+  // The gated-DeltaNet layers carry O(1) recurrent + conv state instead of KV (see
+  // src/layers/hybrid.ts); rsSz/csSz are its per-layer sizes - also the snapshot's linear-state
+  // block sizes. All empty/0 for dense qwen3.
+  const linearLayers = hybrid?.linearLayers ?? []
+  const rsSz = hybrid?.rsSz ?? 0
+  const csSz = hybrid?.csSz ?? 0
+  const hyRS = hybrid?.st.RS ?? []
+  const hyCS = hybrid?.st.CS ?? []
   const loadOom = await device.popErrorScope()
   const loadVal = await device.popErrorScope()
   if (loadOom) throw new GpuOutOfMemoryError(`GPU allocation failed while loading weights (~${Math.round(weightBytes / 1048576)} MB VRAM needed): ${loadOom.message}`)
@@ -1235,393 +553,6 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
     return out
   }
 
-  // diagnostic: FULL = null -> every kernel at real size; FULL = Set(names) -> only those at real size,
-  // all others dispatched as 1 workgroup. Lets us measure each kernel type's true in-context cost.
-  let FULL: Set<string> | null = null
-  // diagnostic: TS_PROFILE (set only by profileDecode, on a timestamp-capable device) wraps each
-  // decode batch's passes with begin/end timestamp writes, so the profiler reads TRUE on-GPU decode
-  // time instead of CPU wall-clock. Off for every shipping path -> those passes are byte-identical.
-  let TS_PROFILE = false
-  let _tsQ: GPUQuerySet | null = null
-  let _tsResolve: GPUBuffer | null = null
-  let _tsRead: GPUBuffer | null = null
-  const tsQ = (): GPUQuerySet => (_tsQ ??= device.createQuerySet({ type: 'timestamp', count: 2 }))
-  const tsResolveBuf = (): GPUBuffer => (_tsResolve ??= device.createBuffer({ size: 16, usage: GPUBufferUsage.QUERY_RESOLVE | CS }))
-  const tsReadBuf = (): GPUBuffer => (_tsRead ??= device.createBuffer({ size: 16, usage: GPUBufferUsage.MAP_READ | CD }))
-  // embed_gather_batch is exempt from profiling skeletons: it produces the PREFILL INPUT (the
-  // CPU used to), and skeleton-skipping it feeds NaN/garbage activations into every profiled
-  // kernel - numerically meaningless and, on GPUs with slow non-finite handling, much slower.
-  const isFull = (name: string): boolean => FULL === null || FULL.has(name) || name === 'embed_gather_batch'
-  // differential debug: FORCE_SLOW routes S=1 through the prefill (known-good) path; DBG0 collects
-  // layer-0 checkpoint buffers so a fused step and a slow step can be compared kernel by kernel.
-  let FORCE_SLOW = false
-  // Small-batch routing: when set to S (2..9, subgroup path only), the matmuls of an S-row pass
-  // use the _sm kernels, which read each weight word once for all S rows - the lever that makes
-  // the speculative-decode verify pass profitable. 0 = off (scalar/tiled prefill kernels).
-  // Set ONLY around the PLD verify-step encode; every shipped non-PLD path keeps its kernels.
-  let SMALLM = 0
-  let DBG0: Record<string, GPUBuffer> | null = null
-  const cap = (li: number, name: string, buf: GPUBuffer): void => {
-    if (li === 0 && DBG0) DBG0[name] = buf
-  }
-  // set pipeline + bind group for a dispatch. When pooling (decode loop), the uniform buffer AND the
-  // bind group are cached per dispatch slot, so only writeBuffer of the changed params runs per token.
-  function setup(pass: GPUComputePassEncoder, name: string, fields: Field[], ins: GPUBuffer[], outs: GPUBuffer[]): void {
-    pass.setPipeline(pipelines[name])
-    if (pool) {
-      let slot = pool.disp[dispIdx]
-      if (!slot) {
-        slot = { uni: device.createBuffer({ size: 64, usage: U | CD }), bg: null, last: null, bufs: null }
-        pool.disp[dispIdx] = slot
-      }
-      const data2 = makeParams(fields) // reused view; only writeBuffer when the params changed
-      if (!slot.last || !eqBytes(slot.last, data2)) {
-        device.queue.writeBuffer(slot.uni, 0, data2 as BufferSource)
-        slot.last = data2.slice()
-      }
-      // rebuild when any bound buffer changed (see DispSlot.bufs - the hybrid state ping-pong)
-      if (slot.bg && slot.bufs) {
-        const nb = ins.length + outs.length
-        if (slot.bufs.length !== nb) slot.bg = null
-        else {
-          for (let i = 0; i < ins.length; i++) if (slot.bufs[i] !== ins[i]) { slot.bg = null; break }
-          if (slot.bg) for (let i = 0; i < outs.length; i++) if (slot.bufs[ins.length + i] !== outs[i]) { slot.bg = null; break }
-        }
-      }
-      if (!slot.bg) {
-        const entries: GPUBindGroupEntry[] = [{ binding: 0, resource: { buffer: slot.uni } }]
-        ins.forEach((b, i) => entries.push({ binding: i + 1, resource: { buffer: b } }))
-        outs.forEach((b, i) => entries.push({ binding: 1 + ins.length + i, resource: { buffer: b } }))
-        slot.bg = device.createBindGroup({ layout: pipelines[name].getBindGroupLayout(0), entries })
-        slot.bufs = [...ins, ...outs]
-      }
-      pass.setBindGroup(0, slot.bg)
-      dispIdx++
-    } else {
-      const entries: GPUBindGroupEntry[] = [{ binding: 0, resource: { buffer: upload(makeParams(fields), U | CD) } }]
-      ins.forEach((b, i) => entries.push({ binding: i + 1, resource: { buffer: b } }))
-      outs.forEach((b, i) => entries.push({ binding: 1 + ins.length + i, resource: { buffer: b } }))
-      pass.setBindGroup(0, device.createBindGroup({ layout: pipelines[name].getBindGroupLayout(0), entries }))
-    }
-  }
-  // Split a 1D workgroup count into a 2D grid so no dimension exceeds WebGPU's 65535 cap (a long
-  // prefill can need >65535 workgroups, e.g. the swiglu kernel does ceil(S*6144/64) = S*96). The flat
-  // kernels reconstruct the linear index as (wid.y*num_workgroups.x + wid.x)*64 + lid.x, which equals
-  // global_invocation_id.x when the grid is 1D (y=1) - so it stays correct for the common small case.
-  const grid2d = (wg: number): [number, number] => {
-    const y = Math.ceil(wg / 65535)
-    return [Math.ceil(wg / y), y]
-  }
-  function runIO(pass: GPUComputePassEncoder, name: string, fields: Field[], ins: GPUBuffer[], outs: GPUBuffer[], threads: number): void {
-    setup(pass, name, fields, ins, outs)
-    if (!isFull(name)) return void pass.dispatchWorkgroups(1)
-    const [x, y] = grid2d(Math.ceil(threads / 64))
-    pass.dispatchWorkgroups(x, y, 1)
-  }
-  const run = (pass: GPUComputePassEncoder, name: string, fields: Field[], ins: GPUBuffer[], out: GPUBuffer, threads: number): void =>
-    runIO(pass, name, fields, ins, [out], threads)
-  // dispatch exactly nWG workgroups (subgroup kernels: one workgroup per row / per (query,head))
-  function runN(pass: GPUComputePassEncoder, name: string, fields: Field[], ins: GPUBuffer[], out: GPUBuffer, nWG: number): void {
-    setup(pass, name, fields, ins, [out])
-    pass.dispatchWorkgroups(isFull(name) ? nWG : 1)
-  }
-  // 2D workgroup dispatch (subgroup GEMV: one workgroup per output column)
-  function runWG(pass: GPUComputePassEncoder, name: string, fields: Field[], ins: GPUBuffer[], outs: GPUBuffer[], wgX: number, wgY: number): void {
-    setup(pass, name, fields, ins, outs)
-    const f = isFull(name)
-    pass.dispatchWorkgroups(f ? wgX : 1, f ? wgY : 1, 1)
-  }
-  // out16: write the normalized activation as f16 (activation:'f16' decode path; feeds the f16
-  // matmuls). Requires the subgroup path, which actF16 already guarantees.
-  const rms = (pass: GPUComputePassEncoder, x: GPUBuffer, g: string, R: number, Dn: number, out: GPUBuffer, out16 = false): void =>
-    out16
-      ? runN(pass, 'rmsnorm_sg_af16', [['u', R], ['u', Dn], ['f', A.rms_eps], ['u', 0]], [x, W[g].buf!], out, R)
-      : useSG
-        ? runN(pass, 'rmsnorm_sg', [['u', R], ['u', Dn], ['f', A.rms_eps], ['u', 0]], [x, W[g].buf!], out, R)
-        : runN(pass, 'rmsnorm_wg', [['u', R], ['u', Dn], ['f', A.rms_eps], ['u', 0]], [x, W[g].buf!], out, R)
-  // fused q/k/v or gate/up matmul
-  function fusedMM(pass: GPUComputePassEncoder, w: GpuWeight, inBuf: GPUBuffer, S: number, outs: GPUBuffer[], af = false): void {
-    const Ntot = w.N0! + w.N1! + w.N2!
-    if (useSG && S === 1) {
-      const gx = Math.min(Ntot, 65535)
-      // af: the input activation is f16 (decode f16-activation mode); outputs stay f32.
-      runWG(pass, af ? 'matmul_split_sg_af16' : 'matmul_split_sg', [['u', w.K!], ['u', w.nb!], ['u', w.N0!], ['u', w.N1!], ['u', w.N2!], ['u', gx]], [inBuf, w.sign!, w.scales!], outs, gx, Math.ceil(Ntot / gx))
-    } else if (S === 1) {
-      const gx = Math.min(Ntot, 65535) // no-subgroup decode: workgroup-reduction GEMV
-      runWG(pass, 'matmul_split_wg', [['u', w.K!], ['u', w.nb!], ['u', w.N0!], ['u', w.N1!], ['u', w.N2!], ['u', gx]], [inBuf, w.sign!, w.scales!], outs, gx, Math.ceil(Ntot / gx))
-    } else if (useSG && S === SMALLM) {
-      const gx = Math.min(Ntot, 65535) // small-batch GEMV: weights read once for all S rows
-      runWG(pass, 'matmul_split_sm', [['u', w.K!], ['u', w.nb!], ['u', w.N0!], ['u', w.N1!], ['u', w.N2!], ['u', gx], ['u', S]], [inBuf, w.sign!, w.scales!], outs, gx, Math.ceil(Ntot / gx))
-    } else if (mrRows(S)) {
-      const rows = mrRows(S) // short prefill segment: several rows per thread, bit-identical to matmul_split
-      runIO(pass, `matmul_split_mr${rows}`, [['u', S], ['u', w.K!], ['u', w.nb!], ['u', w.N0!], ['u', w.N1!], ['u', w.N2!], ['u', 0], ['u', 0]], [inBuf, w.sign!, w.scales!], outs, Math.ceil(S / rows) * Ntot)
-    } else if (tiledPrefill(S)) {
-      // long-prompt prefill: tiled GEMM over the full 64-row tiles, then the leftover rows with the
-      // multi-row kernel (a partial tile costs the tiled kernel as much as a full one)
-      const [full, rest, rows] = tileSplit(S)
-      if (full) runWG(pass, 'matmul_split_tiled', [['u', full], ['u', w.K!], ['u', w.nb!], ['u', w.N0!], ['u', w.N1!], ['u', w.N2!]], [inBuf, w.sign!, w.scales!], outs, Math.ceil(Ntot / 64), Math.ceil(full / 64))
-      if (rest) runIO(pass, `matmul_split_mr${rows}`, [['u', S], ['u', w.K!], ['u', w.nb!], ['u', w.N0!], ['u', w.N1!], ['u', w.N2!], ['u', full], ['u', 0]], [inBuf, w.sign!, w.scales!], outs, Math.ceil(rest / rows) * Ntot)
-    } else {
-      runIO(pass, 'matmul_split', [['u', S], ['u', w.K!], ['u', w.nb!], ['u', w.N0!], ['u', w.N1!], ['u', w.N2!]], [inBuf, w.sign!, w.scales!], outs, S * Ntot)
-    }
-  }
-  // o_proj / down_proj matmul with fused residual add. in16: the activation inBuf is f16 (the
-  // f16 SwiGLU intermediate for down_proj); decode subgroup path only.
-  function residMM(pass: GPUComputePassEncoder, w: GpuWeight, inBuf: GPUBuffer, resid: GPUBuffer, S: number, out: GPUBuffer, in16 = false): void {
-    if (useSG && S === 1) {
-      const nwg = Math.ceil(w.N! / ROWS_MR) // multi-row GEMV: ROWS_MR output cols per workgroup
-      const gx = Math.min(nwg, 65535)
-      runWG(pass, in16 ? 'matmul_resid_mr_sg_af16' : 'matmul_resid_mr_sg', [['u', w.N!], ['u', w.K!], ['u', w.nb!], ['u', gx], ['u', 0], ['u', 0]], [inBuf, w.sign!, w.scales!, resid], [out], gx, Math.ceil(nwg / gx))
-    } else if (S === 1) {
-      const gx = Math.min(w.N!, 65535) // no-subgroup decode: workgroup-reduction GEMV + residual
-      runWG(pass, 'matmul_resid_wg', [['u', w.N!], ['u', w.K!], ['u', w.nb!], ['u', gx], ['u', 0], ['u', 0]], [inBuf, w.sign!, w.scales!, resid], [out], gx, Math.ceil(w.N! / gx))
-    } else if (useSG && S === SMALLM) {
-      const gx = Math.min(w.N!, 65535) // small-batch GEMV + residual
-      runWG(pass, 'matmul_resid_sm', [['u', w.N!], ['u', w.K!], ['u', w.nb!], ['u', gx], ['u', S], ['u', 0]], [inBuf, w.sign!, w.scales!, resid], [out], gx, Math.ceil(w.N! / gx))
-    } else if (mrRows(S)) {
-      const rows = mrRows(S) // short prefill segment: several rows per thread, bit-identical to matmul_resid
-      runIO(pass, `matmul_resid_mr${rows}`, [['u', S], ['u', w.N!], ['u', w.K!], ['u', w.nb!], ['u', 0], ['u', 0]], [inBuf, w.sign!, w.scales!, resid], [out], Math.ceil(S / rows) * w.N!)
-    } else if (tiledPrefill(S)) {
-      const [full, rest, rows] = tileSplit(S) // full tiles tiled, leftover rows multi-row (see fusedMM)
-      if (full) runWG(pass, 'matmul_resid_tiled', [['u', full], ['u', w.N!], ['u', w.K!], ['u', w.nb!], ['u', 0], ['u', 0]], [inBuf, w.sign!, w.scales!, resid], [out], Math.ceil(w.N! / 64), Math.ceil(full / 64))
-      if (rest) runIO(pass, `matmul_resid_mr${rows}`, [['u', S], ['u', w.N!], ['u', w.K!], ['u', w.nb!], ['u', full], ['u', 0]], [inBuf, w.sign!, w.scales!, resid], [out], Math.ceil(rest / rows) * w.N!)
-    } else {
-      runIO(pass, 'matmul_resid', [['u', S], ['u', w.N!], ['u', w.K!], ['u', w.nb!], ['u', 128], ['u', 0]], [inBuf, w.sign!, w.scales!, resid], [out], S * w.N!)
-    }
-  }
-
-  // Append `rows` rows of Dh f32 values into layer li's K (which=0) or V (which=1) cache at row
-  // dstRow0, quantizing under q8 (copy_kv8 is a per-row workgroup kernel with two outputs, so it
-  // cannot ride the flat COPY_KV dispatch).
-  function appendKV(pass: GPUComputePassEncoder, src: GPUBuffer, which: 0 | 1, li: number, rows: number, dstRow0: number): void {
-    const data = which === 0 ? Kc[li] : Vc[li]
-    if (kv8) {
-      setup(pass, 'copy_kv8', [['u', rows], ['u', Dh], ['u', dstRow0], ['u', 0]], [src], [data, which === 0 ? Ksc[li] : Vsc[li]])
-      pass.dispatchWorkgroups(isFull('copy_kv8') ? rows : 1)
-    } else {
-      run(pass, COPY_KV, [['u', rows * Dh], ['u', dstRow0 * Dh], ['u', 0], ['u', 0]], [src], data, rows * Dh)
-    }
-  }
-  // The attention kernel's cache bindings by KV mode (q8 adds the block-scale buffers).
-  const attIns = (qr: GPUBuffer, li: number): GPUBuffer[] => {
-    const ins = kv8 ? [qr, Kc[li], Vc[li], Ksc[li], Vsc[li]] : [qr, Kc[li], Vc[li]]
-    if (roll) ins.push(rollCosT!, rollSinT!) // read-time K rotation tables
-    return ins
-  }
-
-  // qwen3_5 hybrid layer: a gated-DeltaNet (linear) or gated-attention (full) token mixer, then the
-  // SwiGLU MLP. This is the forward()/prefill path - the recurrent scan and causal conv run over the
-  // whole S-token segment from zero state (persistent decode state is a later addition). The 1-bit
-  // projections reuse the existing GEMV; the plain norms carry their (1+weight) scale baked at load.
-  function hybridLayer(pass: GPUComputePassEncoder, li: number, h: GPUBuffer, S: number, posBase: number, cos: GPUBuffer, sin: GPUBuffer): GPUBuffer {
-    const hy = manifest.arch.hybrid!
-    const w = (r: string): GpuWeight => W[`layers.${li}.${r}`]
-    const ls = posBase > 0 ? 1 : 0 // continue the recurrence unless this is a fresh segment
-    const par = hyPar // ping-pong read/write halves; flipped once per stack() call
-    // f16-activation decode (activation:'f16'): the RMSNorm outputs feeding the 1-bit projection GEMVs
-    // go f16 (the matmuls read f16, accumulate + output f32); the conv1d, DeltaNet recurrence and
-    // attention stay f32, and the residual stream stays f32. Pays on packed-f16 GPUs (NVIDIA/AMD).
-    const af = actF16 && S === 1 && !FORCE_SLOW
-    const n1 = af ? actBuf16(S * Hd) : actBuf(S * Hd)
-    rms(pass, h, `layers.${li}.input_layernorm`, S, Hd, n1, af)
-    let h2: GPUBuffer
-    if (hy.layer_types[li] === 'linear') {
-      const mixed = actBuf(S * CONVDIM)
-      fusedMM(pass, w('linear.in_qkv'), n1, S, [mixed, dummy, dummy2], af) // hidden -> q|k|v
-      const convd = actBuf(S * CONVDIM)
-      const cvSt = (CONVK - 1) * CONVDIM
-      setup(pass, 'conv1d_causal', [['u', S], ['u', CONVDIM], ['u', CONVK], ['u', ls]], [mixed, w('linear.conv1d').buf!, hyCS[li][par]], [convd, hyCS[li][par ^ 1]])
-      {
-        const [gx, gy] = grid2d(Math.ceil((S * CONVDIM + cvSt) / 64))
-        pass.dispatchWorkgroups(gx, gy, 1)
-      }
-      const q = actBuf(S * KEYDIM),
-        k = actBuf(S * KEYDIM),
-        v = actBuf(S * VALDIM)
-      run(pass, 'slice_cols', [['u', S], ['u', KEYDIM], ['u', CONVDIM], ['u', 0]], [convd], q, S * KEYDIM)
-      run(pass, 'slice_cols', [['u', S], ['u', KEYDIM], ['u', CONVDIM], ['u', KEYDIM]], [convd], k, S * KEYDIM)
-      run(pass, 'slice_cols', [['u', S], ['u', VALDIM], ['u', CONVDIM], ['u', 2 * KEYDIM]], [convd], v, S * VALDIM)
-      const a = actBuf(S * NV),
-        b = actBuf(S * NV)
-      fusedMM(pass, w('linear.a'), n1, S, [a, dummy, dummy2], af)
-      fusedMM(pass, w('linear.b'), n1, S, [b, dummy, dummy2], af)
-      const gb = actBuf(2 * S * NV) // [g (S*NV) ; beta (S*NV)]
-      run(pass, 'deltanet_gbeta', [['u', S], ['u', NV], ['u', 0], ['u', 0]], [a, b, w('linear.A_log').buf!, w('linear.dt_bias').buf!], gb, S * NV)
-      const core = actBuf(S * VALDIM)
-      // The scan is sub-chunked so the running state flushes through the f32 state buffers every
-      // <=RECUR_FLUSH tokens (the precision cadence the 27B needs - see RECUR_FLUSH). Chunks chain
-      // through the two ping-pong halves; the chunk count is forced ODD (an 8-token first chunk
-      // when needed) so the final state always lands in par^1, which the rest of the engine
-      // (stack's hyPar flip, snapshots) assumes. S <= RECUR_FLUSH (decode, short prefills) stays
-      // the identical single dispatch it always was.
-      {
-        const sizes: number[] = []
-        if (Math.ceil(S / RECUR_FLUSH) % 2 === 0) sizes.push(RECUR_FLUSH / 2, RECUR_FLUSH / 2) // odd count: split the first 16 into 8+8
-        for (let r = S - sizes.reduce((a, b) => a + b, 0); r > 0; r -= RECUR_FLUSH) sizes.push(Math.min(r, RECUR_FLUSH))
-        let off = 0
-        for (let c = 0; c < sizes.length; c++) {
-          const cin = hyRS[li][par ^ (c & 1)] //          c=0 reads par, then alternate
-          const cout = hyRS[li][par ^ ((c & 1) ^ 1)] //   c=0 writes par^1; odd count ends at par^1
-          setup(pass, 'deltanet_recur', [['u', sizes[c]], ['u', NV], ['u', DKV], ['u', DKV], ['u', NK], ['u', S * NV], ['u', c === 0 ? ls : 1], ['u', off]], [q, k, v, gb, gb, cin], [core, cout])
-          pass.dispatchWorkgroups(NV)
-          off += sizes[c]
-        }
-      }
-      const z = actBuf(S * VALDIM)
-      fusedMM(pass, w('linear.z'), n1, S, [z, dummy, dummy2], af)
-      const normed = actBuf(S * VALDIM)
-      runN(pass, 'deltanet_norm_gate', [['u', S * NV], ['u', DKV], ['f', A.rms_eps], ['u', 0]], [core, z, w('linear.norm').buf!], normed, S * NV)
-      h2 = actBuf(S * Hd)
-      residMM(pass, w('linear.out_proj'), normed, h, S, h2)
-    } else {
-      const qg = actBuf(S * H * Dh * 2)
-      fusedMM(pass, w('attn.q_proj'), n1, S, [qg, dummy, dummy2], af) // doubled: query | gate
-      const query = actBuf(S * H * Dh),
-        gate = actBuf(S * H * Dh)
-      run(pass, 'split_head', [['u', S], ['u', H], ['u', Dh], ['u', 0]], [qg], query, S * H * Dh)
-      run(pass, 'split_head', [['u', S], ['u', H], ['u', Dh], ['u', Dh]], [qg], gate, S * H * Dh)
-      const qn = actBuf(S * H * Dh),
-        qr = actBuf(S * H * Dh)
-      rms(pass, query, `layers.${li}.attn.q_norm`, S * H, Dh, qn)
-      run(pass, 'rope_partial', [['u', S], ['u', H], ['u', Dh], ['u', ROPE_D]], [qn, cos, sin], qr, S * H * Dh)
-      const kk = actBuf(S * KV * Dh)
-      fusedMM(pass, w('attn.k_proj'), n1, S, [kk, dummy, dummy2], af)
-      const kn = actBuf(S * KV * Dh),
-        kr = actBuf(S * KV * Dh)
-      rms(pass, kk, `layers.${li}.attn.k_norm`, S * KV, Dh, kn)
-      run(pass, 'rope_partial', [['u', S], ['u', KV], ['u', Dh], ['u', ROPE_D]], [kn, cos, sin], kr, S * KV * Dh)
-      const vv = actBuf(S * KV * Dh)
-      fusedMM(pass, w('attn.v_proj'), n1, S, [vv, dummy, dummy2], af)
-      appendKV(pass, kr, 0, li, S * KV, posBase * KV) // roped K + V into the KV cache (f32 or q8)
-      appendKV(pass, vv, 1, li, S * KV, posBase * KV)
-      const att = actBuf(S * H * Dh)
-      const aP: Array<['u' | 'f', number]> = [['u', S], ['u', H], ['u', KV], ['u', Dh], ['f', 1 / Math.sqrt(Dh)], ['u', posBase], ['u', 0], ['u', 0]]
-      if (kv8) runN(pass, 'attention_online_cache_kv8', aP, [qr, Kc[li], Ksc[li], Vc[li], Vsc[li]], att, S * H)
-      else runN(pass, 'attention_online_cache', aP, [qr, Kc[li], Vc[li]], att, S * H)
-      const gated = actBuf(S * H * Dh)
-      run(pass, 'gate_sigmoid', [['u', S * H * Dh], ['u', 0], ['u', 0], ['u', 0]], [att, gate], gated, S * H * Dh)
-      h2 = actBuf(S * Hd)
-      residMM(pass, w('attn.o_proj'), gated, h, S, h2)
-    }
-    const n2 = af ? actBuf16(S * Hd) : actBuf(S * Hd)
-    rms(pass, h2, `layers.${li}.post_attention_layernorm`, S, Hd, n2, af)
-    const g = actBuf(S * F),
-      u = actBuf(S * F)
-    fusedMM(pass, w('mlp.gate_proj'), n2, S, [g, dummy, dummy2], af)
-    fusedMM(pass, w('mlp.up_proj'), n2, S, [u, dummy, dummy2], af)
-    const sw = actBuf(S * F)
-    run(pass, 'swiglu', [['u', S * F], ['u', 0], ['u', 0], ['u', 0]], [g, u], sw, S * F)
-    const hn = actBuf(S * Hd)
-    residMM(pass, w('mlp.down_proj'), sw, h2, S, hn)
-    return hn
-  }
-
-  function layer(pass: GPUComputePassEncoder, li: number, h: GPUBuffer, S: number, posBase: number, cos: GPUBuffer, sin: GPUBuffer): GPUBuffer {
-    const Ltot = posBase + S
-    if (manifest.arch.hybrid) return hybridLayer(pass, li, h, S, posBase, cos, sin)
-    // f16-activation decode (activation:'f16'): active exactly when the fused S===1 subgroup path
-    // runs. The normalized activations (n1/n2) and the SwiGLU intermediate (sw) go f16; the
-    // residual stream, attention, o_proj and weights stay f32, so nothing downstream changes.
-    const af = actF16 && S === 1 && !FORCE_SLOW
-    const n1 = af ? actBuf16(Hd) : actBuf(S * Hd)
-    rms(pass, h, `layers.${li}.input_layernorm`, S, Hd, n1, af)
-    const qkv = W[`layers.${li}.attn.qkv`]
-
-    if (useSG && S === 1 && !FORCE_SLOW) {
-      // fused decode path: fold copies and elementwise ops into the matmul/norm kernels.
-      const q = actBuf(H * Dh),
-        k = actBuf(KV * Dh),
-        v = actBuf(KV * Dh)
-      const Ntot = qkv.N0! + qkv.N1! + qkv.N2!,
-        gx = Math.min(Ntot, 65535)
-      runWG(pass, af ? 'matmul_split_sg_af16' : 'matmul_split_sg', [['u', qkv.K!], ['u', qkv.nb!], ['u', qkv.N0!], ['u', qkv.N1!], ['u', qkv.N2!], ['u', gx]], [n1, qkv.sign!, qkv.scales!], [q, k, v], gx, Math.ceil(Ntot / gx))
-      appendKV(pass, v, 1, li, KV, posBase * KV)
-      const qr = actBuf(H * Dh)
-      runN(pass, 'rmsnorm_rope_sg', [['u', H], ['u', Dh], ['f', A.rms_eps], ['u', 0], ['u', Dh], ['u', 0]], [q, W[`layers.${li}.attn.q_norm`].buf!, cos, sin], qr, H)
-      // Sink mode stores K UNROPED (rotation happens at attention read): bind cos=1/sin=0 so
-      // the same write kernels store the plain rmsnorm output.
-      const kcos = roll ? rollOnes! : cos,
-        ksin = roll ? rollZeros! : sin
-      if (kv8) {
-        // fused K write, quantizing into the cache (extra scale binding -> its own dispatch)
-        setup(pass, 'rmsnorm_rope_sg_kv8', [['u', KV], ['u', Dh], ['f', A.rms_eps], ['u', posBase * KV], ['u', 0], ['u', 0]], [k, W[`layers.${li}.attn.k_norm`].buf!, kcos, ksin], [Kc[li], Ksc[li]])
-        pass.dispatchWorkgroups(isFull('rmsnorm_rope_sg_kv8') ? KV : 1)
-      } else {
-        runN(pass, ROPE_K, [['u', KV], ['u', Dh], ['f', A.rms_eps], ['u', posBase * KV * Dh], ['u', Dh], ['u', 0]], [k, W[`layers.${li}.attn.k_norm`].buf!, kcos, ksin], Kc[li], KV)
-      }
-      cap(li, 'qr', qr)
-      const att = actBuf(H * Dh)
-      runN(pass, ATT, [['u', 1], ['u', H], ['u', KV], ['u', Dh], ['u', posBase], ['u', Ltot]], attIns(qr, li), att, H)
-      cap(li, 'att', att)
-      const o = W[`layers.${li}.attn.o_proj`],
-        h2 = actBuf(Hd)
-      residMM(pass, o, att, h, 1, h2) // o_proj: attention output is f32, so this stays f32
-      const n2 = af ? actBuf16(Hd) : actBuf(Hd)
-      rms(pass, h2, `layers.${li}.post_attention_layernorm`, 1, Hd, n2, af)
-      const gu = W[`layers.${li}.mlp.gateup`],
-        sw = af ? actBuf16(F) : actBuf(F),
-        nwgF = Math.ceil(F / ROWS_MR),
-        gxF = Math.min(nwgF, 65535)
-      runWG(pass, af ? 'matmul_swiglu_mr_sg_af16' : 'matmul_swiglu_mr_sg', [['u', gu.K!], ['u', gu.nb!], ['u', F], ['u', gxF], ['u', 0], ['u', 0]], [n2, gu.sign!, gu.scales!], [sw], gxF, Math.ceil(nwgF / gxF))
-      cap(li, 'sw', sw)
-      const d = W[`layers.${li}.mlp.down_proj`],
-        hn = actBuf(Hd)
-      residMM(pass, d, sw, h2, 1, hn, af) // down_proj: sw is the f16 SwiGLU intermediate
-      return hn
-    }
-
-    // prefill / no-subgroup path: separate kernels (kept verbatim; validates correctness end to end)
-    const q = actBuf(S * H * Dh),
-      k = actBuf(S * KV * Dh),
-      v = actBuf(S * KV * Dh)
-    fusedMM(pass, qkv, n1, S, [q, k, v])
-    const qn = actBuf(S * H * Dh),
-      kn = actBuf(S * KV * Dh)
-    rms(pass, q, `layers.${li}.attn.q_norm`, S * H, Dh, qn)
-    rms(pass, k, `layers.${li}.attn.k_norm`, S * KV, Dh, kn)
-    const qr = actBuf(S * H * Dh),
-      kr = actBuf(S * KV * Dh)
-    run(pass, 'rope', [['u', S], ['u', H], ['u', Dh], ['u', 0]], [qn, cos, sin], qr, S * H * Dh)
-    if (!roll) run(pass, 'rope', [['u', S], ['u', KV], ['u', Dh], ['u', 0]], [kn, cos, sin], kr, S * KV * Dh)
-    appendKV(pass, roll ? kn : kr, 0, li, S * KV, posBase * KV) // sink mode caches K unroped
-    appendKV(pass, v, 1, li, S * KV, posBase * KV)
-    cap(li, 'qr', qr)
-    const att = actBuf(S * H * Dh)
-    const attF: Field[] = [['u', S], ['u', H], ['u', KV], ['u', Dh], ['u', posBase], ['u', Ltot]]
-    runN(pass, ATT, attF, attIns(qr, li), att, S * H)
-    cap(li, 'att', att)
-    const o = W[`layers.${li}.attn.o_proj`],
-      h2 = actBuf(S * Hd)
-    residMM(pass, o, att, h, S, h2)
-    const n2 = actBuf(S * Hd)
-    rms(pass, h2, `layers.${li}.post_attention_layernorm`, S, Hd, n2)
-    const gu = W[`layers.${li}.mlp.gateup`],
-      g = actBuf(S * F),
-      u = actBuf(S * F)
-    fusedMM(pass, gu, n2, S, [g, u, dummy])
-    const sw = actBuf(S * F)
-    run(pass, 'swiglu', [['u', S * F], ['u', 0], ['u', 0], ['u', 0]], [g, u], sw, S * F)
-    cap(li, 'sw', sw)
-    const d = W[`layers.${li}.mlp.down_proj`],
-      hn = actBuf(S * Hd)
-    residMM(pass, d, sw, h2, S, hn)
-    return hn
-  }
-  function lmHead(pass: GPUComputePassEncoder, fn: GPUBuffer, M: number, out: GPUBuffer): void {
-    const lm = W.lm_head
-    const ins = [fn, lm.sign!, lm.scales!]
-    // the three GEMV kernels take [N, K, nb, gridX, lo, hi, M]; `rows` vocab rows per workgroup
-    const gemv = (name: string, m: number, rows = 1): void => {
-      const nwg = Math.ceil(lm.N! / rows)
-      const gx = Math.min(nwg, 65535)
-      runWG(pass, name, [['u', lm.N!], ['u', lm.K!], ['u', lm.nb!], ['u', gx], ['f', lm.lo!], ['f', lm.hi!], ['u', m], ['u', 0]], ins, [out], gx, Math.ceil(nwg / gx))
-    }
-    if (useSG && M === 1) gemv('matmul_b1_sg', 0, ROWS_MR)
-    else if (M === 1) gemv('matmul_b1_wg', 0) // no-subgroup decode: workgroup-reduction GEMV
-    else if (useSG && M === SMALLM) gemv('matmul_b1_sm', M) // small batch: the weights read once for all M rows
-    else run(pass, 'matmul_b1', [['u', M], ['u', lm.N!], ['u', lm.K!], ['u', lm.nb!], ['u', 128], ['f', lm.lo!], ['f', lm.hi!], ['u', 0]], ins, out, M * lm.N!)
-  }
-
   function stack(enc: GPUCommandEncoder, h: GPUBuffer, S: number, posBase: number): { fn: GPUBuffer; layer0: GPUBuffer | null } {
     const { cos, sin } = ropeBufs(posBase, S)
     const pass = enc.beginComputePass()
@@ -1629,27 +560,27 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
     // slot pool. Protected from recycling: the caller's input `h` (forward() reads the embed batch
     // back after submit) and layer 0's output (forward()'s layer0 checkpoint) - and every layer's
     // returned hidden until the NEXT layer has consumed it.
-    const useArena = !pool && !DBG0 // DBG0 captures layer-0 buffers for post-submit readback - reuse would overwrite them
+    const useArena = !rt.pool && !rt.DBG0 // DBG0 captures layer-0 buffers for post-submit readback - reuse would overwrite them
     let layer0: GPUBuffer | null = null
     let cur = h
-    if (useArena) arena = arena ?? new Map()
+    if (useArena) rt.arena = rt.arena ?? new Map()
     for (let li = 0; li < A.layers; li++) {
       const mine: GPUBuffer[] = []
-      if (useArena) arenaCur = mine
+      if (useArena) rt.arenaCur = mine
       const inH = cur
       cur = layer(pass, li, inH, S, posBase, cos, sin)
       if (li === 0) layer0 = cur
       if (useArena) {
-        arenaCur = null
+        rt.arenaCur = null
         for (const b of mine) if (b !== cur) arenaFree(b) // this layer's temporaries are consumed
         if (inH !== h && inH !== layer0) arenaFree(inH) //   the hidden this layer just consumed
       }
     }
-    if (A.hybrid) hyPar ^= 1 // advance the recurrent/conv ping-pong for the next segment or decode token
+    if (hybrid) hybrid.st.par ^= 1 // advance the recurrent/conv ping-pong for the next segment or decode token
     const fn = actBuf(S * Hd)
     rms(pass, cur, FINAL_NORM, S, Hd, fn)
     pass.end()
-    arena = null // reuse never spans stack() calls (fn/layer0 are read after this submission)
+    rt.arena = null // reuse never spans stack() calls (fn/layer0 are read after this submission)
     return { fn, layer0 }
   }
 
@@ -1675,7 +606,7 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
       layer0 = new Float32Array(S * Hd),
       finalnorm = new Float32Array(S * Hd),
       logits = new Float32Array(S * vocab)
-    transients = []
+    rt.transients = []
     const sizer = segSizer(Math.min(PREFILL_SEG_HY, 32), 32) // same time budget as runPrefill: a 32-token segment of a large model outruns WebKit's 3 s limit
     let prefillSeg = sizer.first
     try {
@@ -1686,7 +617,7 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
         const embedOut = embedBatch(enc, seg)
         const { fn, layer0: l0 } = stack(enc, embedOut, seg.length, off)
         const lg = device.createBuffer({ size: seg.length * vocab * 4, usage: S_ | CS })
-        transients.push(lg)
+        rt.transients.push(lg)
         const pass = enc.beginComputePass()
         lmHead(pass, fn, seg.length, lg)
         pass.end()
@@ -1705,7 +636,7 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
       return { embed, layer0, finalnorm, logits, vocab, sequenceLength: S }
     } finally {
       flushTransients()
-      transients = null
+      rt.transients = null
     }
   }
 
@@ -1786,12 +717,12 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
   // chain syncN steps per CPU sync (deferred readback). Bit-exact: only the readback timing changes.
   async function generateImpl(ids: number[], posBase: number, nTokens: number, full: Set<string> | null = null, syncN: number = SYNC_N, ctl?: { stopTokens?: number[]; onToken?: (id: number) => void; signal?: AbortSignal }): Promise<RawGenResult> {
     await ensureKvCapacity(posBase + ids.length + nTokens)
-    FULL = full
+    rt.FULL = full
     const vocab = W.lm_head.N!
     const tokBuf = device.createBuffer({ size: Math.max(1, nTokens) * 4, usage: S_ | CS }) // GPU-resident token ids
     const embG = device.createBuffer({ size: Hd * 4, usage: S_ | CS | CD }) // GPU embedding of the current token (lives across the whole call)
     const lg = device.createBuffer({ size: vocab * 4, usage: S_ | CS })
-    transients = [] // track prefill scratch so it can be destroyed once the prefill completes
+    rt.transients = [] // track prefill scratch so it can be destroyed once the prefill completes
     try {
       const t0 = performance.now()
       // prefill (CPU embed of the known prompt, segmented) -> last hidden -> lm_head -> GPU argmax
@@ -1817,7 +748,7 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
         gpuMs = 0,
         rbMs = 0,
         tsNs = 0
-      const tsOn = TS_PROFILE && hasTS
+      const tsOn = rt.TS_PROFILE && hasTS
       const t1 = performance.now()
       let total = 1 // decode positions consumed (incl. prefill's first)
       const stopSet = ctl?.stopTokens ? new Set(ctl.stopTokens) : null
@@ -1894,9 +825,9 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
       // Restore the shared flags even when a step throws (a stuck active pool would corrupt every
       // later call), and release this call's GPU scratch instead of waiting on GC.
       poolUse(null)
-      FULL = null
+      rt.FULL = null
       flushTransients()
-      transients = null
+      rt.transients = null
       tokBuf.destroy()
       embG.destroy()
       lg.destroy()
@@ -2113,7 +1044,7 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
       return tk
     }
 
-    transients = [] // track prefill scratch so it can be destroyed once the prefill completes
+    rt.transients = [] // track prefill scratch so it can be destroyed once the prefill completes
     try {
       const t0 = performance.now()
       // prefill (segmented) -> last hidden -> lm_head -> sampler chain, CPU samples the first token
@@ -2197,7 +1128,7 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
       // Restore the shared flags even when a step throws, and release this call's GPU buffers.
       poolUse(null)
       flushTransients()
-      transients = null
+      rt.transients = null
       for (const b of [tokBuf, lg, candIds, candVals, lseBuf, sigBuf, affBuf, banBuf, rbBuf, embG]) b.destroy()
     }
   }
@@ -2280,7 +1211,7 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
         ? sampleFromCandidates(new Uint32Array(m, j * K * 8, K), new Float32Array(m, j * K * 8 + K * 4, K), temperature, rng, topP, minP)
         : new Uint32Array(m, j * K * 8, 1)[0]
 
-    transients = []
+    rt.transients = []
     try {
       const t0 = performance.now()
       // prefill (segmented) -> last hidden -> lm_head -> argmax (greedy) or sampler chain (sampled)
@@ -2354,7 +1285,7 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
         // shared forward: [tLast, ...drafts] at pos -> K/V for pos..pos+S-1 + logits for every row.
         // Routed through the small-batch kernels (weights read once for all S rows); S=1 keeps
         // the fused decode path via the S===1 branches.
-        SMALLM = useSG && S >= 2 && S <= 9 ? S : 0
+        rt.SMALLM = useSG && S >= 2 && S <= 9 ? S : 0
         const enc = device.createCommandEncoder()
         const gp = enc.beginComputePass()
         run(gp, 'embed_gather_batch', [['u', S], ['u', Hd], ['u', 0], ['u', 0]], [pldIds, embWqG, tgt4G, embScalesG, embZpG], embIn, S * Hd)
@@ -2363,7 +1294,7 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
         pass = enc.beginComputePass()
         lmHead(pass, r.fn, S, lgAll)
         pass.end()
-        SMALLM = 0
+        rt.SMALLM = 0
         if (!useChain) {
           for (let j = 0; j < S; j++) {
             enc.copyBufferToBuffer(lgAll, j * vocab * 4, lg, 0, vocab * 4)
@@ -2449,10 +1380,10 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
         rng,
       }
     } finally {
-      SMALLM = 0 // encode-time flag; a throw mid-encode must not leak it into other paths
+      rt.SMALLM = 0 // encode-time flag; a throw mid-encode must not leak it into other paths
       poolUse(null)
       flushTransients()
-      transients = null
+      rt.transients = null
       for (const b of [lg, lgAll, idsOut, candIds, candVals, affBuf, banBuf, rbAll, embIn, pldIds]) b.destroy()
     }
   }
@@ -2466,7 +1397,7 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
     fullHistory = []
     cacheLen = 0
     await ensureKvCapacity(prefillIds.length + 1)
-    transients = []
+    rt.transients = []
     const encP = device.createCommandEncoder()
     stack(encP, embedBatch(encP, prefillIds), prefillIds.length, 0)
     device.queue.submit([encP.finish()])
@@ -2474,19 +1405,19 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
     const pos = prefillIds.length,
       tok = prefillIds[prefillIds.length - 1]
     const runStep = async (forceSlow: boolean): Promise<Record<string, Float32Array>> => {
-      FORCE_SLOW = forceSlow
-      DBG0 = {}
+      rt.FORCE_SLOW = forceSlow
+      rt.DBG0 = {}
       const enc = device.createCommandEncoder()
       const r = stack(enc, embedBatch(enc, [tok]), 1, pos)
       const lg = device.createBuffer({ size: W.lm_head.N! * 4, usage: S_ | CS })
-      transients?.push(lg)
+      rt.transients?.push(lg)
       const pass = enc.beginComputePass()
       lmHead(pass, r.fn, 1, lg)
       pass.end()
       device.queue.submit([enc.finish()])
       await device.queue.onSubmittedWorkDone()
       const ck: Record<string, Float32Array> = {}
-      for (const [name, b] of Object.entries(DBG0)) ck[name] = await readback(b, b.size / 4)
+      for (const [name, b] of Object.entries(rt.DBG0!)) ck[name] = await readback(b, b.size / 4)
       const off = pos * KV * Dh
       if (!kv16 && !kv8 && kvLayers.length) {
         // f32-mode only: readback() types the bytes as f32, which is wrong for an f16/q8 cache.
@@ -2497,8 +1428,8 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
       }
       ck.fn = await readback(r.fn, Hd)
       ck.logits = await readback(lg, W.lm_head.N!)
-      FORCE_SLOW = false
-      DBG0 = null
+      rt.FORCE_SLOW = false
+      rt.DBG0 = null
       return ck
     }
     try {
@@ -2507,10 +1438,10 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
       return { fast, slow }
     } finally {
       // a throw inside runStep must not leave the arena disabled / layer-0 capture on for good
-      FORCE_SLOW = false
-      DBG0 = null
+      rt.FORCE_SLOW = false
+      rt.DBG0 = null
       flushTransients()
-      transients = null
+      rt.transients = null
     }
   }
 
@@ -2521,7 +1452,7 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
   async function debugSampler(ids: number[], genOpts: GenerateOptions): Promise<{ base: Float32Array; penalized: Float32Array; candIds: Uint32Array; candVals: Float32Array }> {
     fullHistory = [] // clobbers K/V from position 0, like debugDecode
     cacheLen = 0
-    transients = []
+    rt.transients = []
     const vocab = W.lm_head.N!
     const K = Math.max(1, Math.min(genOpts.topK ?? 20, vocab))
     const penalty = genOpts.repetitionPenalty ?? 1
@@ -2530,7 +1461,7 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
     const lg = device.createBuffer({ size: vocab * 4, usage: S_ | CS })
     const candIds = device.createBuffer({ size: K * 4, usage: S_ | CS })
     const candVals = device.createBuffer({ size: K * 4, usage: S_ | CS })
-    transients?.push(lg, candIds, candVals)
+    rt.transients?.push(lg, candIds, candVals)
     const aff = penalty !== 1 || presence !== 0 ? affectedIds(ids) : new Uint32Array(0)
     const ban = ngramN > 0 ? ngramBans(ids, ngramN) : []
     const affBuf = upload(aff.length ? aff : new Uint32Array(1), S_ | CD)
@@ -2539,7 +1470,7 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
     const enc1 = device.createCommandEncoder()
     const { fn } = stack(enc1, embedBatch(enc1, ids), ids.length, 0)
     const lastP = device.createBuffer({ size: Hd * 4, usage: S_ | CS | CD })
-    transients?.push(lastP)
+    rt.transients?.push(lastP)
     enc1.copyBufferToBuffer(fn, (ids.length - 1) * Hd * 4, lastP, 0, Hd * 4)
     let pass = enc1.beginComputePass()
     lmHead(pass, lastP, 1, lg)
@@ -2563,7 +1494,7 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
       return { base, penalized: await readback(lg, vocab), candIds: await readbackU32(candIds, K), candVals: await readback(candVals, K) }
     } finally {
       flushTransients()
-      transients = null
+      rt.transients = null
     }
   }
 
@@ -2649,7 +1580,7 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
         // turn continues correctly), record the history above, emit nothing. Previously this
         // emitted one token anyway.
         await ensureKvCapacity(posBase + prefillTokens.length)
-        transients = []
+        rt.transients = []
         try {
           const t0 = performance.now()
           // Feed all but the LAST token: the next reuse turn re-feeds it (writing its K/V then).
@@ -2663,7 +1594,7 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
           return { tokens: [], prefillMs: performance.now() - t0, decodeMs: 0, tokensPerSecond: 0, timing: { recordMs: 0, gpuMs: 0, readbackMs: 0 } }
         } finally {
           flushTransients()
-          transients = null
+          rt.transients = null
         }
       }
 
@@ -2763,7 +1694,7 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
     fullHistory = []
     cacheLen = 0
     await ensureKvCapacity(ids.length)
-    transients = []
+    rt.transients = []
     try {
       const t0 = performance.now()
       if (ids.length > 1) {
@@ -2775,7 +1706,7 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
       return { prefillMs: performance.now() - t0 }
     } finally {
       flushTransients()
-      transients = null
+      rt.transients = null
     }
   }
 
@@ -2829,8 +1760,8 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
       // hybrid: each linear layer's DeltaNet recurrent + conv state (the current ping-pong half),
       // which already reflects tokens [0, len) - the re-fed last token continues it exactly like KV.
       for (const li of linearLayers) {
-        pieces.push({ src: hyRS[li][hyPar], off: 0, size: rsSz })
-        pieces.push({ src: hyCS[li][hyPar], off: 0, size: csSz })
+        pieces.push({ src: hyRS[li][hybrid!.st.par], off: 0, size: rsSz })
+        pieces.push({ src: hyCS[li][hybrid!.st.par], off: 0, size: csSz })
       }
       const rb = device.createBuffer({ size: Math.min(bytes, cap), usage: GPUBufferUsage.MAP_READ | CD })
       let pi = 0
@@ -2929,7 +1860,7 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
       device.queue.writeBuffer(hyCS[li][0], 0, snap.data, off, csSz)
       off += csSz
     }
-    if (A.hybrid) hyPar = 0
+    if (hybrid) hybrid.st.par = 0
     fullHistory = [...snap.ids]
     cacheLen = len
   }
@@ -2972,8 +1903,8 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
     profileDecode: serialize(async (ids: number[], nTokens: number, full: Set<string> | null = null, syncN: number = SYNC_N) => {
       fullHistory = []
       cacheLen = 0
-      TS_PROFILE = hasTS // collect true GPU time this run (no-op without the feature)
-      try { return await generateImpl(ids, 0, nTokens, full, syncN) } finally { TS_PROFILE = false }
+      rt.TS_PROFILE = hasTS // collect true GPU time this run (no-op without the feature)
+      try { return await generateImpl(ids, 0, nTokens, full, syncN) } finally { rt.TS_PROFILE = false }
     }),
     debugDecode: serialize(debugDecode),
     debugSampler: serialize(debugSampler),

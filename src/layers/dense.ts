@@ -1,0 +1,108 @@
+// Layer runner for the dense Qwen3 backbone (Bonsai 1.7B / 4B / 8B): pre-norm attention with
+// RoPE and a KV cache, then the SwiGLU MLP. Two paths through the same math: the fused decode
+// path (one token, subgroup kernels) and the prefill / no-subgroup path (separate kernels).
+import type { Field } from '../runtime'
+import type { LayerEnv, LayerFn } from '../ops'
+
+export function createDenseLayer(env: LayerEnv): LayerFn {
+  const { A, W, rt, useSG, kv8, roll, actF16, ATT, ROPE_K, ROWS_MR, rollOnes, rollZeros, dummy } = env
+  const { Kc, Ksc } = env.kv
+  const { actBuf, actBuf16, setup, run, runN, runWG, isFull, cap } = rt
+  const { rms, fusedMM, residMM, appendKV, attIns } = env.ops
+  const KV = A.kv_heads,
+    Dh = A.head_dim,
+    Hd = A.hidden,
+    H = A.heads,
+    F = A.intermediate
+  function layer(pass: GPUComputePassEncoder, li: number, h: GPUBuffer, S: number, posBase: number, cos: GPUBuffer, sin: GPUBuffer): GPUBuffer {
+    const Ltot = posBase + S
+    // f16-activation decode (activation:'f16'): active exactly when the fused S===1 subgroup path
+    // runs. The normalized activations (n1/n2) and the SwiGLU intermediate (sw) go f16; the
+    // residual stream, attention, o_proj and weights stay f32, so nothing downstream changes.
+    const af = actF16 && S === 1 && !rt.FORCE_SLOW
+    const n1 = af ? actBuf16(Hd) : actBuf(S * Hd)
+    rms(pass, h, `layers.${li}.input_layernorm`, S, Hd, n1, af)
+    const qkv = W[`layers.${li}.attn.qkv`]
+
+    if (useSG && S === 1 && !rt.FORCE_SLOW) {
+      // fused decode path: fold copies and elementwise ops into the matmul/norm kernels.
+      const q = actBuf(H * Dh),
+        k = actBuf(KV * Dh),
+        v = actBuf(KV * Dh)
+      const Ntot = qkv.N0! + qkv.N1! + qkv.N2!,
+        gx = Math.min(Ntot, 65535)
+      runWG(pass, af ? 'matmul_split_sg_af16' : 'matmul_split_sg', [['u', qkv.K!], ['u', qkv.nb!], ['u', qkv.N0!], ['u', qkv.N1!], ['u', qkv.N2!], ['u', gx]], [n1, qkv.sign!, qkv.scales!], [q, k, v], gx, Math.ceil(Ntot / gx))
+      appendKV(pass, v, 1, li, KV, posBase * KV)
+      const qr = actBuf(H * Dh)
+      runN(pass, 'rmsnorm_rope_sg', [['u', H], ['u', Dh], ['f', A.rms_eps], ['u', 0], ['u', Dh], ['u', 0]], [q, W[`layers.${li}.attn.q_norm`].buf!, cos, sin], qr, H)
+      // Sink mode stores K UNROPED (rotation happens at attention read): bind cos=1/sin=0 so
+      // the same write kernels store the plain rmsnorm output.
+      const kcos = roll ? rollOnes! : cos,
+        ksin = roll ? rollZeros! : sin
+      if (kv8) {
+        // fused K write, quantizing into the cache (extra scale binding -> its own dispatch)
+        setup(pass, 'rmsnorm_rope_sg_kv8', [['u', KV], ['u', Dh], ['f', A.rms_eps], ['u', posBase * KV], ['u', 0], ['u', 0]], [k, W[`layers.${li}.attn.k_norm`].buf!, kcos, ksin], [Kc[li], Ksc[li]])
+        pass.dispatchWorkgroups(isFull('rmsnorm_rope_sg_kv8') ? KV : 1)
+      } else {
+        runN(pass, ROPE_K, [['u', KV], ['u', Dh], ['f', A.rms_eps], ['u', posBase * KV * Dh], ['u', Dh], ['u', 0]], [k, W[`layers.${li}.attn.k_norm`].buf!, kcos, ksin], Kc[li], KV)
+      }
+      cap(li, 'qr', qr)
+      const att = actBuf(H * Dh)
+      runN(pass, ATT, [['u', 1], ['u', H], ['u', KV], ['u', Dh], ['u', posBase], ['u', Ltot]], attIns(qr, li), att, H)
+      cap(li, 'att', att)
+      const o = W[`layers.${li}.attn.o_proj`],
+        h2 = actBuf(Hd)
+      residMM(pass, o, att, h, 1, h2) // o_proj: attention output is f32, so this stays f32
+      const n2 = af ? actBuf16(Hd) : actBuf(Hd)
+      rms(pass, h2, `layers.${li}.post_attention_layernorm`, 1, Hd, n2, af)
+      const gu = W[`layers.${li}.mlp.gateup`],
+        sw = af ? actBuf16(F) : actBuf(F),
+        nwgF = Math.ceil(F / ROWS_MR),
+        gxF = Math.min(nwgF, 65535)
+      runWG(pass, af ? 'matmul_swiglu_mr_sg_af16' : 'matmul_swiglu_mr_sg', [['u', gu.K!], ['u', gu.nb!], ['u', F], ['u', gxF], ['u', 0], ['u', 0]], [n2, gu.sign!, gu.scales!], [sw], gxF, Math.ceil(nwgF / gxF))
+      cap(li, 'sw', sw)
+      const d = W[`layers.${li}.mlp.down_proj`],
+        hn = actBuf(Hd)
+      residMM(pass, d, sw, h2, 1, hn, af) // down_proj: sw is the f16 SwiGLU intermediate
+      return hn
+    }
+
+    // prefill / no-subgroup path: separate kernels (kept verbatim; validates correctness end to end)
+    const q = actBuf(S * H * Dh),
+      k = actBuf(S * KV * Dh),
+      v = actBuf(S * KV * Dh)
+    fusedMM(pass, qkv, n1, S, [q, k, v])
+    const qn = actBuf(S * H * Dh),
+      kn = actBuf(S * KV * Dh)
+    rms(pass, q, `layers.${li}.attn.q_norm`, S * H, Dh, qn)
+    rms(pass, k, `layers.${li}.attn.k_norm`, S * KV, Dh, kn)
+    const qr = actBuf(S * H * Dh),
+      kr = actBuf(S * KV * Dh)
+    run(pass, 'rope', [['u', S], ['u', H], ['u', Dh], ['u', 0]], [qn, cos, sin], qr, S * H * Dh)
+    if (!roll) run(pass, 'rope', [['u', S], ['u', KV], ['u', Dh], ['u', 0]], [kn, cos, sin], kr, S * KV * Dh)
+    appendKV(pass, roll ? kn : kr, 0, li, S * KV, posBase * KV) // sink mode caches K unroped
+    appendKV(pass, v, 1, li, S * KV, posBase * KV)
+    cap(li, 'qr', qr)
+    const att = actBuf(S * H * Dh)
+    const attF: Field[] = [['u', S], ['u', H], ['u', KV], ['u', Dh], ['u', posBase], ['u', Ltot]]
+    runN(pass, ATT, attF, attIns(qr, li), att, S * H)
+    cap(li, 'att', att)
+    const o = W[`layers.${li}.attn.o_proj`],
+      h2 = actBuf(S * Hd)
+    residMM(pass, o, att, h, S, h2)
+    const n2 = actBuf(S * Hd)
+    rms(pass, h2, `layers.${li}.post_attention_layernorm`, S, Hd, n2)
+    const gu = W[`layers.${li}.mlp.gateup`],
+      g = actBuf(S * F),
+      u = actBuf(S * F)
+    fusedMM(pass, gu, n2, S, [g, u, dummy])
+    const sw = actBuf(S * F)
+    run(pass, 'swiglu', [['u', S * F], ['u', 0], ['u', 0], ['u', 0]], [g, u], sw, S * F)
+    cap(li, 'sw', sw)
+    const d = W[`layers.${li}.mlp.down_proj`],
+      hn = actBuf(S * Hd)
+    residMM(pass, d, sw, h2, S, hn)
+    return hn
+  }
+  return layer
+}

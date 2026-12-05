@@ -111,7 +111,7 @@ computes them instead of fetching them). Everything else stays in the GGUF.
 
 ## Source of truth
 
-The loader in [`src/engine.ts`](../src/engine.ts) (search for "streaming weight loader") is the
+The loader in [`src/loader.ts`](../src/loader.ts) (search for "streaming weight loader") is the
 executable spec; `tools/convert-gguf.py` (and its in-browser twin, `bitgpu/gguf`) is the
 reference producer. The shipped Bonsai manifests were byte-for-byte reproduced from the public
 GGUFs with it.

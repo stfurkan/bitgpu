@@ -1,0 +1,191 @@
+// Layer runner for the Qwen3.5 hybrid backbone (Bonsai 27B): gated-DeltaNet linear-attention
+// layers carrying O(1) recurrent + conv state, interleaved with gated full-attention layers
+// that keep a KV cache; both followed by the SwiGLU MLP.
+import type { LayerEnv, LayerFn } from '../ops'
+import type { GpuWeight } from '../loader'
+import type { ManifestArch } from '../types'
+
+// The hybrid recurrence scan is sub-chunked so its running state flushes through the f32 state
+// buffers every <=RECUR_FLUSH tokens regardless of the prefill segment size. History: 0.17
+// attributed the 27B's ">50-token gibberish" to scan precision and shrank the WHOLE hybrid
+// segment to 16 tokens; the real-27B segment sweep (2026-07-21) showed the actual culprit was
+// transient-scratch VRAM (see HYBRID_SCRATCH_BUDGET) - but the flush cadence is kept: it is
+// proven equivalent (verify-hybrid gates sub-chunked == 16-token cadence, logits cos 1.000000)
+// and it removes any long-segment scan-precision concern on devices where the memory budget
+// allows large segments.
+export const RECUR_FLUSH = 16
+
+/** Gated-DeltaNet (linear-attention) dims; all 0 when the model is dense qwen3. */
+export function hybridDims(A: ManifestArch) {
+  const NK = A.hybrid?.linear_key_heads ?? 0, // key/query heads
+    NV = A.hybrid?.linear_value_heads ?? 0, //  value heads (>= NK; q/k repeat-interleaved)
+    DKV = A.hybrid?.linear_head_dim ?? 0, //    shared key/value head dim
+    CONVK = A.hybrid?.conv_kernel ?? 0,
+    KEYDIM = NK * DKV,
+    VALDIM = NV * DKV,
+    CONVDIM = KEYDIM * 2 + VALDIM // conv operates on the q|k|v stream
+  return { NK, NV, DKV, CONVK, KEYDIM, VALDIM, CONVDIM }
+}
+
+/** Transient scratch bytes one prefill token holds live (see HYBRID_SCRATCH_BUDGET in the engine). */
+export function hybridScratchPerTok(A: ManifestArch): number {
+  const { NV, KEYDIM, VALDIM, CONVDIM } = hybridDims(A)
+  const KV = A.kv_heads,
+    Dh = A.head_dim,
+    Hd = A.hidden,
+    H = A.heads,
+    F = A.intermediate
+    if (!A.hybrid) return 0
+    const shared = 3 * Hd + 3 * F // n1/n2 norms, gate/up/swiglu MLP, resid out
+    const linear = 2 * CONVDIM + 2 * KEYDIM + 4 * VALDIM + 4 * NV + Hd // mixed/convd, q/k, v/core/z/normed, a/b/gbeta, h2
+    const full = 8 * H * Dh + 4 * KV * Dh + Hd // qg+query/gate/qn/qr+att/gated, kk/kn/kr/vv, h2
+    // With the prefill scratch ARENA, live scratch is ~2 layers' worth (the layer being encoded +
+    // the not-yet-released previous hidden/pinned buffers), not sum-over-layers; 3x the largest
+    // layer leaves margin for the protected buffers (embed batch, layer0, fn) and the KV appends.
+    return 3 * (shared + Math.max(linear, full)) * 4
+}
+
+export function createHybridLayer(env: LayerEnv) {
+  const { device, A, W, rt, kv8, actF16, ROPE_D, dummy, dummy2 } = env
+  const { Kc, Vc, Ksc, Vsc } = env.kv
+  const { actBuf, actBuf16, setup, run, runN, grid2d } = rt
+  const { rms, fusedMM, residMM, appendKV } = env.ops
+  const hy = A.hybrid!
+  const KV = A.kv_heads,
+    Dh = A.head_dim,
+    Hd = A.hidden,
+    H = A.heads,
+    F = A.intermediate
+  const { NK, NV, DKV, CONVK, KEYDIM, VALDIM, CONVDIM } = hybridDims(A)
+  const S_ = GPUBufferUsage.STORAGE,
+    CD = GPUBufferUsage.COPY_DST,
+    CS = GPUBufferUsage.COPY_SRC
+  // Complement of kvLayers: the gated-DeltaNet layers that carry O(1) recurrent+conv state (hyRS/hyCS
+  // below) instead of KV. rsSz/csSz are the per-linear-layer state sizes - also the snapshot's
+  // linear-state block sizes. Both empty/0 for dense qwen3.
+  const linearLayers: number[] = []
+  for (let li = 0; li < A.layers; li++) if (hy.layer_types[li] === 'linear') linearLayers.push(li)
+  const rsSz = NV * DKV * DKV * 4
+  const csSz = (CONVK - 1) * CONVDIM * 4
+  // qwen3_5 hybrid decode state: per-linear-layer recurrent state RS[nv*dk*dv] and conv left-context
+  // CS[(convK-1)*conv_dim], PING-PONGED (WebGPU forbids state_in aliasing state_out). The parity flips
+  // per stack() call so segmented prefill and token decode both continue the recurrence; a fresh
+  // segment (posBase 0 -> loadState 0) re-inits from the zero-filled buffer. Linear layers only.
+  const hyRS: GPUBuffer[][] = [], // [li] -> [half0, half1] ping-pong recurrent state (linear layers)
+    hyCS: GPUBuffer[][] = [] //     [li] -> [half0, half1] ping-pong conv left-context
+  for (const li of linearLayers) {
+      // CS (COPY_SRC) so saveCache can snapshot the state; CD so restoreCache can write it back.
+      hyRS[li] = [device.createBuffer({ size: rsSz, usage: S_ | CS | CD }), device.createBuffer({ size: rsSz, usage: S_ | CS | CD })]
+      hyCS[li] = [device.createBuffer({ size: csSz, usage: S_ | CS | CD }), device.createBuffer({ size: csSz, usage: S_ | CS | CD })]
+  }
+  /** Ping-pong state: RS/CS[li] = [half0, half1]; `par` is the half the next stack() call reads. */
+  const st = { RS: hyRS, CS: hyCS, par: 0 }
+
+  // qwen3_5 hybrid layer: a gated-DeltaNet (linear) or gated-attention (full) token mixer, then the
+  // SwiGLU MLP. This is the forward()/prefill path - the recurrent scan and causal conv run over the
+  // whole S-token segment from zero state (persistent decode state is a later addition). The 1-bit
+  // projections reuse the existing GEMV; the plain norms carry their (1+weight) scale baked at load.
+  function hybridLayer(pass: GPUComputePassEncoder, li: number, h: GPUBuffer, S: number, posBase: number, cos: GPUBuffer, sin: GPUBuffer): GPUBuffer {
+        const w = (r: string): GpuWeight => W[`layers.${li}.${r}`]
+    const ls = posBase > 0 ? 1 : 0 // continue the recurrence unless this is a fresh segment
+    const par = st.par // ping-pong read/write halves; flipped once per stack() call
+    // f16-activation decode (activation:'f16'): the RMSNorm outputs feeding the 1-bit projection GEMVs
+    // go f16 (the matmuls read f16, accumulate + output f32); the conv1d, DeltaNet recurrence and
+    // attention stay f32, and the residual stream stays f32. Pays on packed-f16 GPUs (NVIDIA/AMD).
+    const af = actF16 && S === 1 && !rt.FORCE_SLOW
+    const n1 = af ? actBuf16(S * Hd) : actBuf(S * Hd)
+    rms(pass, h, `layers.${li}.input_layernorm`, S, Hd, n1, af)
+    let h2: GPUBuffer
+    if (hy.layer_types[li] === 'linear') {
+      const mixed = actBuf(S * CONVDIM)
+      fusedMM(pass, w('linear.in_qkv'), n1, S, [mixed, dummy, dummy2], af) // hidden -> q|k|v
+      const convd = actBuf(S * CONVDIM)
+      const cvSt = (CONVK - 1) * CONVDIM
+      setup(pass, 'conv1d_causal', [['u', S], ['u', CONVDIM], ['u', CONVK], ['u', ls]], [mixed, w('linear.conv1d').buf!, hyCS[li][par]], [convd, hyCS[li][par ^ 1]])
+      {
+        const [gx, gy] = grid2d(Math.ceil((S * CONVDIM + cvSt) / 64))
+        pass.dispatchWorkgroups(gx, gy, 1)
+      }
+      const q = actBuf(S * KEYDIM),
+        k = actBuf(S * KEYDIM),
+        v = actBuf(S * VALDIM)
+      run(pass, 'slice_cols', [['u', S], ['u', KEYDIM], ['u', CONVDIM], ['u', 0]], [convd], q, S * KEYDIM)
+      run(pass, 'slice_cols', [['u', S], ['u', KEYDIM], ['u', CONVDIM], ['u', KEYDIM]], [convd], k, S * KEYDIM)
+      run(pass, 'slice_cols', [['u', S], ['u', VALDIM], ['u', CONVDIM], ['u', 2 * KEYDIM]], [convd], v, S * VALDIM)
+      const a = actBuf(S * NV),
+        b = actBuf(S * NV)
+      fusedMM(pass, w('linear.a'), n1, S, [a, dummy, dummy2], af)
+      fusedMM(pass, w('linear.b'), n1, S, [b, dummy, dummy2], af)
+      const gb = actBuf(2 * S * NV) // [g (S*NV) ; beta (S*NV)]
+      run(pass, 'deltanet_gbeta', [['u', S], ['u', NV], ['u', 0], ['u', 0]], [a, b, w('linear.A_log').buf!, w('linear.dt_bias').buf!], gb, S * NV)
+      const core = actBuf(S * VALDIM)
+      // The scan is sub-chunked so the running state flushes through the f32 state buffers every
+      // <=RECUR_FLUSH tokens (the precision cadence the 27B needs - see RECUR_FLUSH). Chunks chain
+      // through the two ping-pong halves; the chunk count is forced ODD (an 8-token first chunk
+      // when needed) so the final state always lands in par^1, which the rest of the engine
+      // (stack's hyPar flip, snapshots) assumes. S <= RECUR_FLUSH (decode, short prefills) stays
+      // the identical single dispatch it always was.
+      {
+        const sizes: number[] = []
+        if (Math.ceil(S / RECUR_FLUSH) % 2 === 0) sizes.push(RECUR_FLUSH / 2, RECUR_FLUSH / 2) // odd count: split the first 16 into 8+8
+        for (let r = S - sizes.reduce((a, b) => a + b, 0); r > 0; r -= RECUR_FLUSH) sizes.push(Math.min(r, RECUR_FLUSH))
+        let off = 0
+        for (let c = 0; c < sizes.length; c++) {
+          const cin = hyRS[li][par ^ (c & 1)] //          c=0 reads par, then alternate
+          const cout = hyRS[li][par ^ ((c & 1) ^ 1)] //   c=0 writes par^1; odd count ends at par^1
+          setup(pass, 'deltanet_recur', [['u', sizes[c]], ['u', NV], ['u', DKV], ['u', DKV], ['u', NK], ['u', S * NV], ['u', c === 0 ? ls : 1], ['u', off]], [q, k, v, gb, gb, cin], [core, cout])
+          pass.dispatchWorkgroups(NV)
+          off += sizes[c]
+        }
+      }
+      const z = actBuf(S * VALDIM)
+      fusedMM(pass, w('linear.z'), n1, S, [z, dummy, dummy2], af)
+      const normed = actBuf(S * VALDIM)
+      runN(pass, 'deltanet_norm_gate', [['u', S * NV], ['u', DKV], ['f', A.rms_eps], ['u', 0]], [core, z, w('linear.norm').buf!], normed, S * NV)
+      h2 = actBuf(S * Hd)
+      residMM(pass, w('linear.out_proj'), normed, h, S, h2)
+    } else {
+      const qg = actBuf(S * H * Dh * 2)
+      fusedMM(pass, w('attn.q_proj'), n1, S, [qg, dummy, dummy2], af) // doubled: query | gate
+      const query = actBuf(S * H * Dh),
+        gate = actBuf(S * H * Dh)
+      run(pass, 'split_head', [['u', S], ['u', H], ['u', Dh], ['u', 0]], [qg], query, S * H * Dh)
+      run(pass, 'split_head', [['u', S], ['u', H], ['u', Dh], ['u', Dh]], [qg], gate, S * H * Dh)
+      const qn = actBuf(S * H * Dh),
+        qr = actBuf(S * H * Dh)
+      rms(pass, query, `layers.${li}.attn.q_norm`, S * H, Dh, qn)
+      run(pass, 'rope_partial', [['u', S], ['u', H], ['u', Dh], ['u', ROPE_D]], [qn, cos, sin], qr, S * H * Dh)
+      const kk = actBuf(S * KV * Dh)
+      fusedMM(pass, w('attn.k_proj'), n1, S, [kk, dummy, dummy2], af)
+      const kn = actBuf(S * KV * Dh),
+        kr = actBuf(S * KV * Dh)
+      rms(pass, kk, `layers.${li}.attn.k_norm`, S * KV, Dh, kn)
+      run(pass, 'rope_partial', [['u', S], ['u', KV], ['u', Dh], ['u', ROPE_D]], [kn, cos, sin], kr, S * KV * Dh)
+      const vv = actBuf(S * KV * Dh)
+      fusedMM(pass, w('attn.v_proj'), n1, S, [vv, dummy, dummy2], af)
+      appendKV(pass, kr, 0, li, S * KV, posBase * KV) // roped K + V into the KV cache (f32 or q8)
+      appendKV(pass, vv, 1, li, S * KV, posBase * KV)
+      const att = actBuf(S * H * Dh)
+      const aP: Array<['u' | 'f', number]> = [['u', S], ['u', H], ['u', KV], ['u', Dh], ['f', 1 / Math.sqrt(Dh)], ['u', posBase], ['u', 0], ['u', 0]]
+      if (kv8) runN(pass, 'attention_online_cache_kv8', aP, [qr, Kc[li], Ksc[li], Vc[li], Vsc[li]], att, S * H)
+      else runN(pass, 'attention_online_cache', aP, [qr, Kc[li], Vc[li]], att, S * H)
+      const gated = actBuf(S * H * Dh)
+      run(pass, 'gate_sigmoid', [['u', S * H * Dh], ['u', 0], ['u', 0], ['u', 0]], [att, gate], gated, S * H * Dh)
+      h2 = actBuf(S * Hd)
+      residMM(pass, w('attn.o_proj'), gated, h, S, h2)
+    }
+    const n2 = af ? actBuf16(S * Hd) : actBuf(S * Hd)
+    rms(pass, h2, `layers.${li}.post_attention_layernorm`, S, Hd, n2, af)
+    const g = actBuf(S * F),
+      u = actBuf(S * F)
+    fusedMM(pass, w('mlp.gate_proj'), n2, S, [g, dummy, dummy2], af)
+    fusedMM(pass, w('mlp.up_proj'), n2, S, [u, dummy, dummy2], af)
+    const sw = actBuf(S * F)
+    run(pass, 'swiglu', [['u', S * F], ['u', 0], ['u', 0], ['u', 0]], [g, u], sw, S * F)
+    const hn = actBuf(S * Hd)
+    residMM(pass, w('mlp.down_proj'), sw, h2, S, hn)
+    return hn
+  }
+  const layer: LayerFn = hybridLayer
+  return { layer, st, linearLayers, rsSz, csSz }
+}

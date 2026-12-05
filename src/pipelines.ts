@@ -1,0 +1,119 @@
+// The kernel set: which WGSL kernels a model + device configuration needs, under which names
+// the layer runners look them up, and their compilation.
+import { SHADERS } from './shaders.generated'
+import type { ManifestArch } from './types'
+
+// The weight-scale kernels are written in core WGSL: scales bound as packed u32, read through
+// scale_at(). Where the device has shader-f16 this rewrites that one binding and helper to a
+// native f16 array (same buffer bytes, same f32 value, no unpack per read: measured 6-16% of
+// decode time on Apple silicon, the scale being read once per inner-loop step).
+const SCALE_DECL = /^(@group\(0\) @binding\(\d+\) var<storage, read> (scales|embScales): array<)u32(>;.*packed f16.*)$/m
+const SCALE_READ = /^fn scale_at\(i: u32\) -> f32 \{ let v = unpack2x16float\((scales|embScales)\[i >> 1u\]\); return select\(v\.x, v\.y, \(i & 1u\) == 1u\); \}$/m
+function nativeF16Scales(code: string, name: string): string {
+  if (!SCALE_DECL.test(code)) return code // not a weight-scale kernel
+  if (!SCALE_READ.test(code)) throw new Error(`bitgpu: internal - ${name} binds packed f16 scales without the standard scale_at() reader`)
+  const out = code.replace(SCALE_DECL, '$1f16$3').replace(SCALE_READ, 'fn scale_at(i: u32) -> f32 { return f32($1[i]); }')
+  return /^enable f16;/m.test(out) ? out : `enable f16;\n${out}`
+}
+
+const WGSLS = ['matmul_split', 'matmul_resid', 'matmul_b1', 'rope', 'swiglu', 'copy']
+
+export interface KernelCfg {
+  A: ManifestArch
+  useSG: boolean
+  sgMax: number
+  /** workgroup size of the no-subgroup reduction kernels */
+  WG_NS: number
+  kv16: boolean
+  kv8: boolean
+  actF16: boolean
+  roll: boolean
+}
+
+/** The pipelines to compile for this configuration, and the kernel names that depend on it. */
+export function planKernels(cfg: KernelCfg) {
+  const { A, useSG, sgMax, WG_NS, kv16, kv8, actF16, roll } = cfg
+  const ROWS_MR = 4 // output rows per workgroup in the multi-row GEMV
+  const specs: Array<[string, Record<string, number>?]> = [...WGSLS.map((n): [string] => [n]), ['matmul_split_tiled'], ['matmul_resid_tiled'], ['argmax'], ['embed_gather'], ['embed_gather_batch'], ['sampler_penalty'], ['argmax_masked'], ['logsumexp'], ['sampler_sigma']]
+  if (useSG) {
+    for (const n of ['rmsnorm_sg', 'attention_sg', 'matmul_split_sg', 'rmsnorm_rope_sg']) specs.push([n, { SG: sgMax }])
+    specs.push(['matmul_b1_sg', { SG: sgMax, ROWS: ROWS_MR }])
+    for (const n of ['matmul_split_sm', 'matmul_resid_sm', 'matmul_b1_sm']) specs.push([n, { SG: sgMax }]) // small-batch (M=2..9) verify-pass GEMVs
+    for (const n of ['matmul_resid_mr_sg', 'matmul_swiglu_mr_sg']) specs.push([n, { SG: sgMax, ROWS: ROWS_MR }])
+  } else {
+    for (const n of ['matmul_split_wg', 'matmul_resid_wg', 'matmul_b1_wg', 'rmsnorm_wg']) specs.push([n, { WG: WG_NS }])
+    specs.push(['attention_wg']) // fixed 64-thread workgroup (per-thread acc covers head_dim <= 128)
+  }
+  if (kv16) {
+    // f16-KV variants (compiled only when the device has shader-f16; `enable f16;` fails otherwise)
+    specs.push(['copy_kv16'])
+    if (useSG) for (const n of ['attention_sg_kv16', 'rmsnorm_rope_sg_kv16']) specs.push([n, { SG: sgMax }])
+    else specs.push(['attention_wg_kv16'])
+  }
+  if (kv8) {
+    // q8-KV variants (pure core WGSL: pack4x8snorm; no adapter feature needed)
+    specs.push(['copy_kv8'])
+    if (useSG) for (const n of ['attention_sg_kv8', 'rmsnorm_rope_sg_kv8']) specs.push([n, { SG: sgMax }])
+    else specs.push(['attention_wg_kv8'])
+  }
+  if (actF16) {
+    // f16-activation decode matmuls (shader-f16; subgroup path only) - the input-side f16 variants
+    // of the 1-bit layer GEMVs, plus the rmsnorm that feeds them an f16 activation.
+    for (const n of ['rmsnorm_sg_af16', 'matmul_split_sg_af16']) specs.push([n, { SG: sgMax }])
+    for (const n of ['matmul_swiglu_mr_sg_af16', 'matmul_resid_mr_sg_af16']) specs.push([n, { SG: sgMax, ROWS: ROWS_MR }])
+  }
+  // Rolling-window (sinks) attention reads rotate K at read time, so it has its own kernel per
+  // mode+path. The sg roll kernels keep the rotate partner in-lane only when SG <= head_dim/2;
+  // outside that geometry the wg roll kernel takes over (attention only - everything else
+  // keeps the sg path).
+  const rollSG = useSG && sgMax <= A.head_dim / 2
+  if (roll) {
+    const rollAtt = kv16 ? 'attention_sg_kv16_roll' : kv8 ? 'attention_sg_kv8_roll' : 'attention_sg_roll'
+    const rollAttWg = kv16 ? 'attention_wg_kv16_roll' : kv8 ? 'attention_wg_kv8_roll' : 'attention_wg_roll'
+    if (rollSG) specs.push([rollAtt, { SG: sgMax }])
+    else specs.push([rollAttWg])
+  }
+  // Cache-touching kernel names resolve once by KV storage mode. q8's writers need extra
+  // bindings (the block-scale buffers), so its call sites branch instead of renaming.
+  const ATT =
+    roll ?
+      kv16 ? (rollSG ? 'attention_sg_kv16_roll' : 'attention_wg_kv16_roll')
+      : kv8 ? (rollSG ? 'attention_sg_kv8_roll' : 'attention_wg_kv8_roll')
+      : rollSG ? 'attention_sg_roll' : 'attention_wg_roll'
+    : kv16 ? (useSG ? 'attention_sg_kv16' : 'attention_wg_kv16')
+    : kv8 ? (useSG ? 'attention_sg_kv8' : 'attention_wg_kv8')
+    : useSG ? 'attention_sg' : 'attention_wg'
+  const ROPE_K = kv16 ? 'rmsnorm_rope_sg_kv16' : 'rmsnorm_rope_sg' // fused-path K write into the cache (f32/f16; q8 branches)
+  const COPY_KV = kv16 ? 'copy_kv16' : 'copy' //                      K/V append into the cache (f32/f16; q8 branches)
+  if (A.hybrid) {
+    // qwen3_5 hybrid backbone kernels (gated DeltaNet linear layers + gated full attention).
+    for (const n of ['conv1d_causal', 'deltanet_gbeta', 'rope_partial', 'slice_cols', 'split_head', 'gate_sigmoid']) specs.push([n])
+    specs.push(['deltanet_recur', { WGV: A.hybrid.linear_head_dim }])
+    specs.push(['deltanet_norm_gate', { WG: 64 }])
+    specs.push(['attention_online', { WGD: A.head_dim }])
+    specs.push([kv8 ? 'attention_online_cache_kv8' : 'attention_online_cache', { WGD: A.head_dim }])
+  }
+  return { specs, ROWS_MR, ATT, ROPE_K, COPY_KV }
+}
+
+/** Compile every planned pipeline in parallel. `scaleF16`: read weight scales as a native f16 array. */
+export async function compilePipelines(device: GPUDevice, specs: Array<[string, Record<string, number>?]>, scaleF16: boolean): Promise<Record<string, GPUComputePipeline>> {
+  const pipelines: Record<string, GPUComputePipeline> = {}
+  // async pipeline creation: compile in parallel, non-blocking -> faster, stall-free cold start (MDN-recommended)
+  const mkPipe = async (name: string, constants?: Record<string, number>, as = name): Promise<void> => {
+    let code = SHADERS[name]
+    if (code === undefined) throw new Error(`shader not found: ${name}`)
+    if (scaleF16) code = nativeF16Scales(code, name)
+    const module = device.createShaderModule({ code, label: name }) // label so errors name the shader
+    const info = await module.getCompilationInfo()
+    const err = info.messages.find((m) => m.type === 'error')
+    if (err) throw new Error(`WGSL compile error in ${name} (L${err.lineNum}:${err.linePos}): ${err.message}`)
+    pipelines[as] = await device.createComputePipelineAsync({ layout: 'auto', compute: { module, entryPoint: 'main', constants } })
+  }
+  await Promise.all([
+    ...specs.map(([n, c]) => mkPipe(n, c)), // parallel compile of all pipelines
+    // short-segment prefill GEMMs: the multi-row scalar kernels at 4 and 8 rows per thread
+    ...['matmul_split_mr', 'matmul_resid_mr'].flatMap((n) => [4, 8].map((rows) => mkPipe(n, { ROWS: rows }, `${n}${rows}`))),
+  ])
+  return pipelines
+}

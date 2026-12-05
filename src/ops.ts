@@ -1,0 +1,177 @@
+// Model ops on top of the dispatch runtime: the kernel choice for each matmul / norm / cache
+// write by row count and device path. Shared by both layer runners and the engine's lm_head.
+import type { GpuWeight } from './loader'
+import { isWebKit, type Runtime } from './runtime'
+import type { EngineOptions, ManifestArch } from './types'
+
+/** Per-layer K/V cache buffers, indexed by layer; the q8 block scales alongside (empty otherwise).
+ *  Owned by the engine, which grows them in place. */
+export interface KvCache {
+  Kc: GPUBuffer[]
+  Vc: GPUBuffer[]
+  Ksc: GPUBuffer[]
+  Vsc: GPUBuffer[]
+}
+export interface OpsEnv {
+  A: ManifestArch
+  W: Record<string, GpuWeight>
+  rt: Runtime
+  kv: KvCache
+  useSG: boolean
+  kv8: boolean
+  roll: boolean
+  COPY_KV: string
+  ROWS_MR: number
+  prefillTiling: EngineOptions['prefillTiling']
+  rollCosT: GPUBuffer | null
+  rollSinT: GPUBuffer | null
+}
+
+export function createOps(env: OpsEnv) {
+  const { A, W, rt, useSG, kv8, roll, COPY_KV, ROWS_MR } = env
+  const { Kc, Vc, Ksc, Vsc } = env.kv
+  const { setup, run, runIO, runN, runWG, isFull } = rt
+  const Dh = A.head_dim
+  const NOTILE = env.prefillTiling === 'never' // force the scalar prefill GEMM (A/B)
+  const FORCETILE = env.prefillTiling === 'always' // use tiled even for short prompts (validation)
+  // The tiled GEMM wins only once it fills its 64-row tiles, and not on WebKit: measured on
+  // Safari 27.2 / M1 it costs about 21 ms per token on the 1.7B against 6.5 for the multi-row
+  // kernels (Chrome on the same machine: 5.4 tiled, 6.4 multi-row without subgroups), so 'auto'
+  // keeps WebKit on the multi-row kernels at every segment size.
+  const NOTILE_AUTO = isWebKit()
+  const tiledPrefill = (S: number): boolean => FORCETILE || (!NOTILE && !NOTILE_AUTO && S >= 64)
+  // Segments too short for the tiled GEMM use the multi-row scalar kernels: rows per thread for
+  // an S-row pass, 0 = the one-row scalar kernel. Measured on Apple silicon (1.7B and 4B, with
+  // and without subgroups): 8 rows wins from S=8, 4 rows for S=4..7, and below 4 the padded
+  // rows cost more than the shared weight decode saves. All three are bit-identical.
+  const mrRows = (S: number): number => (tiledPrefill(S) || (globalThis as { __PREFILL_MR?: boolean }).__PREFILL_MR === false ? 0 : S >= 8 ? 8 : S >= 4 ? 4 : 0)
+  // A tiled pass of S rows: [rows in full 64-row tiles, leftover rows, rows per thread for the
+  // leftover]. With the multi-row kernels off (test hook, or prefillTiling 'always' on a short
+  // segment) the tiled kernel takes every row, padding its last tile as it did before 0.20.
+  const tileSplit = (S: number): [number, number, number] => {
+    const rest = S % 64
+    if (rest === 0 || S < 64 || (globalThis as { __PREFILL_MR?: boolean }).__PREFILL_MR === false) return [S, 0, 0]
+    return [S - rest, rest, rest >= 8 ? 8 : 4]
+  }
+  // out16: write the normalized activation as f16 (activation:'f16' decode path; feeds the f16
+  // matmuls). Requires the subgroup path, which actF16 already guarantees.
+  const rms = (pass: GPUComputePassEncoder, x: GPUBuffer, g: string, R: number, Dn: number, out: GPUBuffer, out16 = false): void =>
+    out16
+      ? runN(pass, 'rmsnorm_sg_af16', [['u', R], ['u', Dn], ['f', A.rms_eps], ['u', 0]], [x, W[g].buf!], out, R)
+      : useSG
+        ? runN(pass, 'rmsnorm_sg', [['u', R], ['u', Dn], ['f', A.rms_eps], ['u', 0]], [x, W[g].buf!], out, R)
+        : runN(pass, 'rmsnorm_wg', [['u', R], ['u', Dn], ['f', A.rms_eps], ['u', 0]], [x, W[g].buf!], out, R)
+  // fused q/k/v or gate/up matmul
+  function fusedMM(pass: GPUComputePassEncoder, w: GpuWeight, inBuf: GPUBuffer, S: number, outs: GPUBuffer[], af = false): void {
+    const Ntot = w.N0! + w.N1! + w.N2!
+    if (useSG && S === 1) {
+      const gx = Math.min(Ntot, 65535)
+      // af: the input activation is f16 (decode f16-activation mode); outputs stay f32.
+      runWG(pass, af ? 'matmul_split_sg_af16' : 'matmul_split_sg', [['u', w.K!], ['u', w.nb!], ['u', w.N0!], ['u', w.N1!], ['u', w.N2!], ['u', gx]], [inBuf, w.sign!, w.scales!], outs, gx, Math.ceil(Ntot / gx))
+    } else if (S === 1) {
+      const gx = Math.min(Ntot, 65535) // no-subgroup decode: workgroup-reduction GEMV
+      runWG(pass, 'matmul_split_wg', [['u', w.K!], ['u', w.nb!], ['u', w.N0!], ['u', w.N1!], ['u', w.N2!], ['u', gx]], [inBuf, w.sign!, w.scales!], outs, gx, Math.ceil(Ntot / gx))
+    } else if (useSG && S === rt.SMALLM) {
+      const gx = Math.min(Ntot, 65535) // small-batch GEMV: weights read once for all S rows
+      runWG(pass, 'matmul_split_sm', [['u', w.K!], ['u', w.nb!], ['u', w.N0!], ['u', w.N1!], ['u', w.N2!], ['u', gx], ['u', S]], [inBuf, w.sign!, w.scales!], outs, gx, Math.ceil(Ntot / gx))
+    } else if (mrRows(S)) {
+      const rows = mrRows(S) // short prefill segment: several rows per thread, bit-identical to matmul_split
+      runIO(pass, `matmul_split_mr${rows}`, [['u', S], ['u', w.K!], ['u', w.nb!], ['u', w.N0!], ['u', w.N1!], ['u', w.N2!], ['u', 0], ['u', 0]], [inBuf, w.sign!, w.scales!], outs, Math.ceil(S / rows) * Ntot)
+    } else if (tiledPrefill(S)) {
+      // long-prompt prefill: tiled GEMM over the full 64-row tiles, then the leftover rows with the
+      // multi-row kernel (a partial tile costs the tiled kernel as much as a full one)
+      const [full, rest, rows] = tileSplit(S)
+      if (full) runWG(pass, 'matmul_split_tiled', [['u', full], ['u', w.K!], ['u', w.nb!], ['u', w.N0!], ['u', w.N1!], ['u', w.N2!]], [inBuf, w.sign!, w.scales!], outs, Math.ceil(Ntot / 64), Math.ceil(full / 64))
+      if (rest) runIO(pass, `matmul_split_mr${rows}`, [['u', S], ['u', w.K!], ['u', w.nb!], ['u', w.N0!], ['u', w.N1!], ['u', w.N2!], ['u', full], ['u', 0]], [inBuf, w.sign!, w.scales!], outs, Math.ceil(rest / rows) * Ntot)
+    } else {
+      runIO(pass, 'matmul_split', [['u', S], ['u', w.K!], ['u', w.nb!], ['u', w.N0!], ['u', w.N1!], ['u', w.N2!]], [inBuf, w.sign!, w.scales!], outs, S * Ntot)
+    }
+  }
+  // o_proj / down_proj matmul with fused residual add. in16: the activation inBuf is f16 (the
+  // f16 SwiGLU intermediate for down_proj); decode subgroup path only.
+  function residMM(pass: GPUComputePassEncoder, w: GpuWeight, inBuf: GPUBuffer, resid: GPUBuffer, S: number, out: GPUBuffer, in16 = false): void {
+    if (useSG && S === 1) {
+      const nwg = Math.ceil(w.N! / ROWS_MR) // multi-row GEMV: ROWS_MR output cols per workgroup
+      const gx = Math.min(nwg, 65535)
+      runWG(pass, in16 ? 'matmul_resid_mr_sg_af16' : 'matmul_resid_mr_sg', [['u', w.N!], ['u', w.K!], ['u', w.nb!], ['u', gx], ['u', 0], ['u', 0]], [inBuf, w.sign!, w.scales!, resid], [out], gx, Math.ceil(nwg / gx))
+    } else if (S === 1) {
+      const gx = Math.min(w.N!, 65535) // no-subgroup decode: workgroup-reduction GEMV + residual
+      runWG(pass, 'matmul_resid_wg', [['u', w.N!], ['u', w.K!], ['u', w.nb!], ['u', gx], ['u', 0], ['u', 0]], [inBuf, w.sign!, w.scales!, resid], [out], gx, Math.ceil(w.N! / gx))
+    } else if (useSG && S === rt.SMALLM) {
+      const gx = Math.min(w.N!, 65535) // small-batch GEMV + residual
+      runWG(pass, 'matmul_resid_sm', [['u', w.N!], ['u', w.K!], ['u', w.nb!], ['u', gx], ['u', S], ['u', 0]], [inBuf, w.sign!, w.scales!, resid], [out], gx, Math.ceil(w.N! / gx))
+    } else if (mrRows(S)) {
+      const rows = mrRows(S) // short prefill segment: several rows per thread, bit-identical to matmul_resid
+      runIO(pass, `matmul_resid_mr${rows}`, [['u', S], ['u', w.N!], ['u', w.K!], ['u', w.nb!], ['u', 0], ['u', 0]], [inBuf, w.sign!, w.scales!, resid], [out], Math.ceil(S / rows) * w.N!)
+    } else if (tiledPrefill(S)) {
+      const [full, rest, rows] = tileSplit(S) // full tiles tiled, leftover rows multi-row (see fusedMM)
+      if (full) runWG(pass, 'matmul_resid_tiled', [['u', full], ['u', w.N!], ['u', w.K!], ['u', w.nb!], ['u', 0], ['u', 0]], [inBuf, w.sign!, w.scales!, resid], [out], Math.ceil(w.N! / 64), Math.ceil(full / 64))
+      if (rest) runIO(pass, `matmul_resid_mr${rows}`, [['u', S], ['u', w.N!], ['u', w.K!], ['u', w.nb!], ['u', full], ['u', 0]], [inBuf, w.sign!, w.scales!, resid], [out], Math.ceil(rest / rows) * w.N!)
+    } else {
+      runIO(pass, 'matmul_resid', [['u', S], ['u', w.N!], ['u', w.K!], ['u', w.nb!], ['u', 128], ['u', 0]], [inBuf, w.sign!, w.scales!, resid], [out], S * w.N!)
+    }
+  }
+
+  // Append `rows` rows of Dh f32 values into layer li's K (which=0) or V (which=1) cache at row
+  // dstRow0, quantizing under q8 (copy_kv8 is a per-row workgroup kernel with two outputs, so it
+  // cannot ride the flat COPY_KV dispatch).
+  function appendKV(pass: GPUComputePassEncoder, src: GPUBuffer, which: 0 | 1, li: number, rows: number, dstRow0: number): void {
+    const data = which === 0 ? Kc[li] : Vc[li]
+    if (kv8) {
+      setup(pass, 'copy_kv8', [['u', rows], ['u', Dh], ['u', dstRow0], ['u', 0]], [src], [data, which === 0 ? Ksc[li] : Vsc[li]])
+      pass.dispatchWorkgroups(isFull('copy_kv8') ? rows : 1)
+    } else {
+      run(pass, COPY_KV, [['u', rows * Dh], ['u', dstRow0 * Dh], ['u', 0], ['u', 0]], [src], data, rows * Dh)
+    }
+  }
+  // The attention kernel's cache bindings by KV mode (q8 adds the block-scale buffers).
+  const attIns = (qr: GPUBuffer, li: number): GPUBuffer[] => {
+    const ins = kv8 ? [qr, Kc[li], Vc[li], Ksc[li], Vsc[li]] : [qr, Kc[li], Vc[li]]
+    if (roll) ins.push(env.rollCosT!, env.rollSinT!) // read-time K rotation tables
+    return ins
+  }
+  function lmHead(pass: GPUComputePassEncoder, fn: GPUBuffer, M: number, out: GPUBuffer): void {
+    const lm = W.lm_head
+    const ins = [fn, lm.sign!, lm.scales!]
+    // the three GEMV kernels take [N, K, nb, gridX, lo, hi, M]; `rows` vocab rows per workgroup
+    const gemv = (name: string, m: number, rows = 1): void => {
+      const nwg = Math.ceil(lm.N! / rows)
+      const gx = Math.min(nwg, 65535)
+      runWG(pass, name, [['u', lm.N!], ['u', lm.K!], ['u', lm.nb!], ['u', gx], ['f', lm.lo!], ['f', lm.hi!], ['u', m], ['u', 0]], ins, [out], gx, Math.ceil(nwg / gx))
+    }
+    if (useSG && M === 1) gemv('matmul_b1_sg', 0, ROWS_MR)
+    else if (M === 1) gemv('matmul_b1_wg', 0) // no-subgroup decode: workgroup-reduction GEMV
+    else if (useSG && M === rt.SMALLM) gemv('matmul_b1_sm', M) // small batch: the weights read once for all M rows
+    else run(pass, 'matmul_b1', [['u', M], ['u', lm.N!], ['u', lm.K!], ['u', lm.nb!], ['u', 128], ['f', lm.lo!], ['f', lm.hi!], ['u', 0]], ins, out, M * lm.N!)
+  }
+  return { rms, fusedMM, residMM, appendKV, attIns, lmHead }
+}
+export type Ops = ReturnType<typeof createOps>
+
+/** What a layer runner is built from. */
+export interface LayerEnv {
+  device: GPUDevice
+  A: ManifestArch
+  W: Record<string, GpuWeight>
+  rt: Runtime
+  ops: Ops
+  kv: KvCache
+  useSG: boolean
+  kv8: boolean
+  roll: boolean
+  actF16: boolean
+  /** attention kernel for this KV mode + device path */
+  ATT: string
+  /** fused-path K write into the cache (f32/f16; q8 branches) */
+  ROPE_K: string
+  ROWS_MR: number
+  /** dims actually rotated: head_dim for dense qwen3, the partial rotary_dim for the hybrid */
+  ROPE_D: number
+  rollOnes: GPUBuffer | null
+  rollZeros: GPUBuffer | null
+  /** unused-output sinks (two: writable bindings may not alias) */
+  dummy: GPUBuffer
+  dummy2: GPUBuffer
+}
+/** One decoder layer: encodes its dispatches into `pass`, returns the new hidden state [S, hidden]. */
+export type LayerFn = (pass: GPUComputePassEncoder, li: number, h: GPUBuffer, S: number, posBase: number, cos: GPUBuffer, sin: GPUBuffer) => GPUBuffer

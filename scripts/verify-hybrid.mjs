@@ -63,7 +63,7 @@ try {
       const sampGen = (await engine.generate(ids.slice(0, K), { maxTokens: N, temperature: 0.01, topK: 1, seed: 1 })).tokens
       // KV-grow gate: force ensureKvCapacity past the 512-position initial cap. generate() reserves
       // capacity for the whole run upfront, so a >512-token generation grows the cache - which for the
-      // hybrid grows KV ONLY for the full-attention layers (kvLayers in engine.ts). Re-check that
+      // hybrid grows KV ONLY for the full-attention layers (kvLayers in src/engine.ts). Re-check that
       // incremental decode still equals teacher-forced greedy ACROSS the grow boundary.
       const pad = Array.from({ length: 510 }, (_, i) => ids[i % ids.length]), GN = 8
       const growGen = (await engine.generate(pad, { maxTokens: GN })).tokens
