@@ -16,5 +16,10 @@ export default defineConfig({
   clean: true,
   treeshake: true,
   sourcemap: true,
-  noExternal: ['@huggingface/tokenizers', '@huggingface/jinja'],
+  // alwaysBundle inlines the two libraries; onlyBundle fails the build if anything else from
+  // node_modules ever ends up in the output (the zero-runtime-dependency guarantee).
+  deps: {
+    alwaysBundle: ['@huggingface/tokenizers', '@huggingface/jinja'],
+    onlyBundle: ['@huggingface/tokenizers', '@huggingface/jinja'],
+  },
 })
