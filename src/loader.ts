@@ -1,11 +1,13 @@
 // Model loading: the manifest contract, the device-limit plan, and the streaming weight loader
 // that turns the data file into GPU buffers. Nothing here runs a kernel.
 //
-//   checkManifest       refuse manifests the kernels cannot run; resolve Q1_0 regions
+//   checkManifest       refuse manifests the kernels cannot run; resolve packed regions
+//   weightFormat        1-bit or ternary, and the scale-group size
 //   signTables          the byte -> sign-bits table and the two weight values, from luts.tgt2
 //   planWeights         every weight buffer's size, before the device exists (limits negotiation)
 //   createWeightLoader  create the weight buffers and stream the data file into them
 import type { EngineOptions, Manifest, ManifestArch, ManifestRef as Ref, ManifestTensor } from './types'
+import { splitPtq10, splitScaleFirst, widenBf16, type Push } from './unpack'
 
 export interface GpuWeight {
   buf?: GPUBuffer
@@ -20,6 +22,28 @@ export interface GpuWeight {
   /** 1-bit head dequant: a 0 bit is `lo`, a 1 bit is `hi` (see matmul_b1_sg.wgsl) */
   lo?: number
   hi?: number
+  /** ternary weights: `sign` holds 2-bit codes (a weight is (code - 1) * scale) and `nb` counts
+   *  scale groups of `group` weights per row */
+  ternary?: boolean
+  group?: number
+  /** the stored weight is in the Hadamard basis: its input activation is rotated first */
+  rot?: boolean
+}
+
+/** The packed weight containers: weights per scale group, bytes per group in the GGUF, and bits
+ *  per weight on the GPU. */
+const PACK: Record<string, { group: number; bytes: number; bits: number }> = {
+  q1_0: { group: 128, bytes: 18, bits: 1 }, //   [f16 scale][16 sign bytes]
+  q2_0: { group: 64, bytes: 18, bits: 2 }, //    [f16 scale][16 code bytes]
+  pq2_0: { group: 128, bytes: 34, bits: 2 }, //  [f16 scale][32 code bytes]
+  ptq1_0: { group: 128, bytes: 28, bits: 2 }, // [24 + 2 trit bytes][f16 scale], expanded to 2-bit codes at load
+}
+
+/** The model's weight format: 1-bit or ternary, and how many weights share one scale. One
+ *  packing per model (the kernels are compiled for one group size). */
+export function weightFormat(manifest: Manifest): { container: string; ternary: boolean; group: number } {
+  const container = manifest.tensors.embed_tokens.container!
+  return { container, ternary: PACK[container].bits === 2, group: PACK[container].group }
 }
 
 type TypedArrayCtor = Float32ArrayConstructor | Uint8ArrayConstructor | Uint16ArrayConstructor
@@ -60,10 +84,13 @@ export function synthRope(A: { head_dim: number; rope?: { rope_theta: number; ro
   return [cos, sin]
 }
 
+/** Largest Hadamard block the rotation kernel transforms (two passes of up to 64 terms). */
+export const HADAMARD_MAX_BLOCK = 4096
+
 export const finalNormName = (A: ManifestArch): string => `layers.${A.layers}.final_norm_layernorm`
 
-/** Validate a manifest against what the kernels implement, and resolve each 1-bit tensor's Q1_0
- *  region into the weight/scales refs of the two GPU buffers it demuxes into (in place). */
+/** Validate a manifest against what the kernels implement, and resolve each packed tensor's
+ *  region into the weight/scales refs of the two GPU buffers it splits into (in place). */
 export function checkManifest(manifest: Manifest): void {
   const A = manifest.arch
   const T = manifest.tensors
@@ -86,23 +113,57 @@ export function checkManifest(manifest: Manifest): void {
     )
   // RoPE tables are synthesized at load from arch.rope; manifests bake none.
   if (!(A.rope && A.rope.rope_theta)) throw new Error('bitgpu: manifest is missing the arch.rope parameters')
+  const containers = new Set<string>()
   for (const [name, t] of Object.entries(T)) {
-    if (t.block !== undefined && t.block !== 128) throw new Error(`bitgpu: tensor ${name} has block ${t.block} (kernels assume 128)`)
-    if (t.kind === 'f32') continue
-    // Every 1-bit tensor is a GGUF Q1_0 region. Keep the raw interleaved region aside (q1_0)
-    // and synthesize weight/scales refs carrying the byte lengths of the two GPU buffers it
-    // demuxes into, so the size computations below (limits, buffer creation, fusion) work on
-    // buffer sizes. The streaming loader splits the region into both sinks in-flight (wireQ10).
-    if (t.container !== 'q1_0') throw new Error(`bitgpu: tensor ${name} has ${t.container === undefined ? 'no container' : `unknown container '${t.container}'`} (1-bit tensors must be GGUF 'q1_0' regions)`)
+    if (t.kind === 'f32') {
+      // Dense tensors: norms, conv / decay parameters, and (Ternary-Bonsai-2) the DeltaNet a/b
+      // projections, which may be stored as BF16 and are widened to f32 while streaming.
+      if (t.weight && t.weight.dtype !== 'FLOAT' && t.weight.dtype !== 'BFLOAT16') throw new Error(`bitgpu: tensor ${name} is dense with dtype '${t.weight.dtype}' (dense tensors must be FLOAT or BFLOAT16)`)
+      if (t.block !== undefined) throw new Error(`bitgpu: dense tensor ${name} has a scale block`)
+      continue
+    }
+    // Every packed tensor is a GGUF region in one of the known containers. Keep the raw region
+    // aside (region) and synthesize weight/scales refs carrying the byte lengths of the two GPU
+    // buffers it splits into, so the size computations (limits, buffer creation, fusion) work
+    // on buffer sizes. The streaming loader splits the region into both sinks in-flight.
+    const pk = t.container === undefined ? undefined : PACK[t.container]
+    if (!pk) throw new Error(`bitgpu: tensor ${name} has ${t.container === undefined ? 'no container' : `unknown container '${t.container}'`} (packed tensors must be GGUF 'q1_0', 'q2_0', 'pq2_0' or 'ptq1_0' regions)`)
+    if (t.block !== undefined && t.block !== pk.group) throw new Error(`bitgpu: tensor ${name} has block ${t.block} (container '${t.container}' has ${pk.group} weights per scale)`)
     const N = t.N ?? t.rows
     const K = t.K ?? t.cols
-    if (!N || !K || K % 128 !== 0) throw new Error(`bitgpu: tensor ${name}: q1_0 container needs N/K (or rows/cols) with K a multiple of 128`)
+    if (!N || !K || K % 128 !== 0) throw new Error(`bitgpu: tensor ${name}: ${t.container} container needs N/K (or rows/cols) with K a multiple of 128`)
     const r = t.weight
-    if (!r || r.src !== 'data' || r.len !== N * (K / 128) * 18)
-      throw new Error(`bitgpu: tensor ${name}: q1_0 region is ${r?.len} bytes in '${r?.src}', expected ${N * (K / 128) * 18} in the data file`)
-    t.q1_0 = r
-    t.weight = { dtype: 'UINT8', src: r.src, off: r.off, len: N * (K / 8) }
-    t.scales = { dtype: 'FLOAT16', src: r.src, off: r.off, len: N * (K / 128) * 2 } // kept as f16 on the GPU
+    if (!r || r.src !== 'data' || r.len !== N * (K / pk.group) * pk.bytes)
+      throw new Error(`bitgpu: tensor ${name}: ${t.container} region is ${r?.len} bytes in '${r?.src}', expected ${N * (K / pk.group) * pk.bytes} in the data file`)
+    t.region = r
+    t.weight = { dtype: 'UINT8', src: r.src, off: r.off, len: (N * K * pk.bits) / 8 }
+    t.scales = { dtype: 'FLOAT16', src: r.src, off: r.off, len: N * (K / pk.group) * 2 } // kept as f16 on the GPU
+    containers.add(t.container!)
+    if (t.hadamard !== undefined && t.hadamard !== 'input' && t.hadamard !== 'inverse') throw new Error(`bitgpu: tensor ${name} has unknown hadamard mode '${t.hadamard}'`)
+  }
+  if (containers.size !== 1) throw new Error(`bitgpu: mixed weight containers in one model (${[...containers].join(', ')}); the kernels are compiled for one`)
+  const ternary = PACK[[...containers][0]].bits === 2
+  // The dense qwen3 backbone runs 1-bit weights only (its fused decode kernels are 1-bit).
+  if (ternary && !A.hybrid) throw new Error('bitgpu: ternary weights are supported on the qwen3_5 hybrid backbone only (the Ternary-Bonsai-2 family)')
+  // Hadamard basis: a rotated tensor read without its transform produces fluent garbage with no
+  // error, so the description must be complete and within what the kernels implement.
+  const rotated = Object.entries(T).filter(([, t]) => t.hadamard !== undefined)
+  const Hd = A.hadamard
+  if (rotated.length && !Hd) throw new Error(`bitgpu: tensor ${rotated[0][0]} is Hadamard-rotated but the manifest has no arch.hadamard`)
+  if (Hd) {
+    if (!ternary) throw new Error('bitgpu: a Hadamard basis is supported for ternary weights only')
+    if (Hd.version !== 1 && Hd.version !== 2) throw new Error(`bitgpu: unsupported arch.hadamard.version ${Hd.version} (this engine implements 1 and 2)`)
+    const B = Hd.block_size
+    if (!(B >= 2 && B <= HADAMARD_MAX_BLOCK) || (B & (B - 1)) !== 0) throw new Error(`bitgpu: arch.hadamard.block_size ${B} must be a power of two up to ${HADAMARD_MAX_BLOCK}`)
+    for (const [w, ref] of Object.entries(Hd.signs)) {
+      if (ref.src !== 'aux' || ref.dtype !== 'INT8' || ref.len !== Number(w) || Number(w) % B !== 0)
+        throw new Error(`bitgpu: arch.hadamard.signs['${w}'] must be ${w} int8 values in the aux file, a multiple of block_size ${B}`)
+    }
+    for (const [name, t] of rotated) {
+      if (!Hd.signs[String(t.K)]) throw new Error(`bitgpu: tensor ${name} is Hadamard-rotated but arch.hadamard.signs has no vector for width ${t.K}`)
+    }
+    if (T.embed_tokens.hadamard !== 'inverse') throw new Error('bitgpu: a Hadamard-basis model must mark embed_tokens as inverse-rotated')
+    if ((Hd.version === 2) !== (A.tie_word_embeddings === true)) throw new Error(`bitgpu: arch.hadamard.version ${Hd.version} does not match tie_word_embeddings ${A.tie_word_embeddings} (version 2 = tied head)`)
   }
 }
 
@@ -166,8 +227,10 @@ export function signTables(manifest: Manifest, readU8: (ref: Ref) => Uint8Array)
 // them and owns no memory. (Tied tensors carry the same synthesized refs for the same region.)
 export const isHeadShared = (T: Record<string, ManifestTensor>, signIdentity: boolean): boolean =>
   signIdentity && sameRef(T.lm_head?.weight, T.embed_tokens.weight) && sameRef(T.lm_head?.scales, T.embed_tokens.scales)
-// embed zero-points: a synthesized constant table, one 4-bit value per block (2 blocks/byte)
+// 1-bit embed zero-points: a synthesized constant table, one 4-bit value per block (2 blocks/byte)
 const embZpBytes = (T: Record<string, ManifestTensor>): number => (T.embed_tokens.rows! * (T.embed_tokens.cols! / 128)) / 2
+/** GPU bytes of a dense tensor (BF16 is widened to f32 while streaming). */
+const denseBytes = (r: Ref): number => (r.dtype === 'BFLOAT16' ? r.len * 2 : r.len)
 
 /** Size every weight buffer the loader will create: the largest single binding and the total. */
 export function planWeights(manifest: Manifest, headShared: boolean): { needBind: number; weightBytes: number } {
@@ -180,12 +243,13 @@ export function planWeights(manifest: Manifest, headShared: boolean): { needBind
     needBind = Math.max(needBind, b)
     weightBytes += b
   }
-  for (const t of Object.values(T)) {
-    if (t.kind === 'q2') {
+  const ternary = weightFormat(manifest).ternary
+  for (const [name, t] of Object.entries(T)) {
+    if (name === 'lm_head') {
       if (headShared) continue // bound to the embedding's buffers (tracked below)
-      track(t.weight!.len) // 1 bit per weight
+      track(t.weight!.len) // 1 or 2 bits per weight
       track(t.scales!.len)
-    } else if (t.kind === 'f32' && t.weight) track(t.weight.len)
+    } else if (t.kind === 'f32' && t.weight) track(denseBytes(t.weight))
   }
   const fusedLen = (names: string[], f: 'weight' | 'scales'): number => names.reduce((n, nm) => n + T[nm][f]!.len, 0)
   for (let li = 0; li < A.layers; li++) {
@@ -195,7 +259,8 @@ export function planWeights(manifest: Manifest, headShared: boolean): { needBind
       const roles = A.hybrid.layer_types[li] === 'full'
         ? ['attn.q_proj', 'attn.k_proj', 'attn.v_proj', 'attn.o_proj']
         : ['linear.in_qkv', 'linear.z', 'linear.a', 'linear.b', 'linear.out_proj']
-      groups = [...roles, 'mlp.gate_proj', 'mlp.up_proj', 'mlp.down_proj'].map((s) => [`layers.${li}.${s}`])
+      // (a dense a/b projection - Ternary-Bonsai-2 - was tracked above with the other f32 tensors)
+      groups = [...roles, 'mlp.gate_proj', 'mlp.up_proj', 'mlp.down_proj'].map((s) => [`layers.${li}.${s}`]).filter(([nm]) => T[nm].kind !== 'f32')
     } else {
       groups = [
         [`layers.${li}.attn.q_proj`, `layers.${li}.attn.k_proj`, `layers.${li}.attn.v_proj`],
@@ -209,9 +274,15 @@ export function planWeights(manifest: Manifest, headShared: boolean): { needBind
       track(fusedLen(g, 'scales'))
     }
   }
-  const embZpLen = embZpBytes(T)
-  for (const r of [T.embed_tokens.weight!, T.embed_tokens.scales!, manifest.luts.tgt4]) track(r.len)
-  track(embZpLen)
+  track(T.embed_tokens.weight!.len)
+  track(T.embed_tokens.scales!.len)
+  if (!ternary) {
+    // the 1-bit embedding gather reads a 4-bit expansion table and synthesized zero-points
+    track(manifest.luts.tgt4.len)
+    track(embZpBytes(T))
+  }
+  // Hadamard sign vectors, one f32 per element
+  for (const ref of Object.values(A.hadamard?.signs ?? {})) track(ref.len * 4)
   return { needBind, weightBytes }
 }
 
@@ -232,7 +303,7 @@ export function createWeightLoader(device: GPUDevice, manifest: Manifest, readRe
   const { signTable, codeOf } = tables
   const S_ = GPUBufferUsage.STORAGE,
     CD = GPUBufferUsage.COPY_DST
-  const embZpLen = embZpBytes(T)
+  const fmt = weightFormat(manifest)
   // ---- streaming weight loader ----
   // Every data-file tensor is wired as a ROUTE: a byte range of the file feeding a GPU buffer
   // (optionally through a per-byte transform: the binary sign table) and/or a CPU array. The file then streams through the routes in ONE sequential
@@ -291,52 +362,22 @@ export function createWeightLoader(device: GPUDevice, manifest: Manifest, readRe
           for (let i = 0; i < b.length; i++) o[i] = signTable[b[i]]
           push(o)
         }
-  // container 'q1_0' (GGUF): ONE region streams BOTH GPU buffers. Each 18-byte block is
-  // [f16 scale][16 sign bytes]; the two scale bytes go to the scales sink UNCHANGED (the
-  // kernels read the scales as packed f16, see scale_at in the matmul shaders) and the sign
-  // bytes feed the weight sink. Block phase carries across pushed chunks, which split
-  // anywhere - including mid-scale.
-  const wireQ10 = (region: Ref, signPush: (b: Uint8Array) => void, signFinish: () => void, scalePush: (b: Uint8Array) => void, scaleFinish: () => void): void => {
-    let phase = 0 // byte position inside the current 18-byte block
-    const push = (b: Uint8Array): void => {
-      const n = b.length
-      const signs = new Uint8Array(n)
-      const scales = new Uint8Array((n >> 3) + 4)
-      let sn = 0
-      let cn = 0
-      let i = 0
-      // This loop sees every weight byte of the model, so it is the CPU cost of a load from
-      // disk or cache: finish the block a previous chunk left open byte by byte, copy whole
-      // blocks with no per-byte branch (3x faster than the byte-wise state machine: 0.23 s vs
-      // 0.72 s for the 1.7B on an M1, together with the table pass above), then start the
-      // block this chunk leaves open.
-      for (; i < n && phase !== 0; i++) {
-        if (phase < 2) scales[cn++] = b[i]
-        else signs[sn++] = b[i]
-        phase = phase === 17 ? 0 : phase + 1
-      }
-      for (; i + 18 <= n; i += 18) {
-        scales[cn] = b[i]
-        scales[cn + 1] = b[i + 1]
-        cn += 2
-        for (let k = 2; k < 18; k++) signs[sn++] = b[i + k]
-      }
-      for (; i < n; i++) {
-        // fewer than 18 bytes from a block start: the phase cannot wrap here
-        if (phase < 2) scales[cn++] = b[i]
-        else signs[sn++] = b[i]
-        phase++
-      }
-      if (sn) signPush(signs.subarray(0, sn))
-      if (cn) scalePush(scales.subarray(0, cn))
-    }
-    routes.push({ off: region.off, len: region.len, push, finish: () => { signFinish(); scaleFinish() } })
+  // A packed tensor: ONE region of the data file streams BOTH of its GPU buffers. The split by
+  // container lives in src/unpack.ts (block phase carries across chunks, which cut anywhere):
+  // the scale bytes go to the scales sink unchanged (the kernels read them as packed f16, see
+  // scale_at in the matmul shaders) and the code bytes - sign bits, or 2-bit ternary codes -
+  // feed the weight sink.
+  const wirePacked = (t: ManifestTensor, codePush: Push, codeFinish: () => void, scalePush: Push, scaleFinish: () => void): void => {
+    const region = t.region!
+    const push = t.container === 'ptq1_0' ? splitPtq10(codePush, scalePush) : splitScaleFirst(t.container === 'pq2_0' ? 32 : 16, codePush, scalePush)
+    routes.push({ off: region.off, len: region.len, push, finish: () => { codeFinish(); scaleFinish() } })
   }
   const W: Record<string, GpuWeight> = {}
   for (const [name, t] of Object.entries(T)) {
-    if (t.kind === 'q2') {
-      // The lm_head: 1 bit per weight on the GPU, in sign-byte layout (see matmul_b1_sg.wgsl).
-      // A tied head's buffers are the embedding's and are attached once those exist (below).
+    if (name === 'lm_head') {
+      // The lm_head: 1 bit per weight on the GPU in sign-byte layout (see matmul_b1_sg.wgsl), or
+      // 2-bit ternary codes. A tied head's buffers are the embedding's and are attached once
+      // those exist (below).
       let sign: GPUBuffer | undefined
       let scales: GPUBuffer | undefined
       if (!headShared) {
@@ -344,16 +385,27 @@ export function createWeightLoader(device: GPUDevice, manifest: Manifest, readRe
         scales = gbuf(t.scales!.len)
         const ws = gpuSink(sign, 0)
         const ss = gpuSink(scales, 0)
-        wireQ10(t.q1_0!, xfSign(ws.push), ws.finish, ss.push, ss.finish)
+        wirePacked(t, xfSign(ws.push), ws.finish, ss.push, ss.finish)
       }
       // A weight is (code - midpoint) for the 2-bit code its bit stands for; the 1-bit recipe's
       // midpoint is 2, so the two values are -1 and +1 with the standard table.
-      const w: GpuWeight = { N: t.N!, K: t.K!, nb: t.K! / 128, sign, scales, lo: codeOf[0] - 2, hi: codeOf[1] - 2 }
+      const w: GpuWeight = fmt.ternary
+        ? { N: t.N!, K: t.K!, nb: t.K! / fmt.group, sign, scales, ternary: true, group: fmt.group, rot: t.hadamard === 'input' }
+        : { N: t.N!, K: t.K!, nb: t.K! / 128, sign, scales, lo: codeOf[0] - 2, hi: codeOf[1] - 2 }
       W[name] = w
     } else if (t.kind === 'f32' && t.weight) {
-      const buf = gbuf(t.weight.len)
-      wireRaw(t.weight, buf)
-      W[name] = { buf }
+      // Dense tensors. N/K are set on dense PROJECTIONS (the Ternary-Bonsai-2 DeltaNet a/b
+      // inputs); BF16 is widened to f32 while it streams, so every dense buffer is f32.
+      if (t.weight.dtype === 'BFLOAT16') {
+        const buf = gbuf(t.weight.len * 2)
+        const sink = gpuSink(buf, 0)
+        wire(t.weight, widenBf16(sink.push), sink.finish)
+        W[name] = { buf, N: t.N, K: t.K }
+      } else {
+        const buf = gbuf(t.weight.len)
+        wireRaw(t.weight, buf)
+        W[name] = { buf, N: t.N, K: t.K }
+      }
     }
   }
   // fuse per-layer matmul weights: qkv (3), gate/up (2); o_proj + down_proj stay individual
@@ -372,7 +424,7 @@ export function createWeightLoader(device: GPUDevice, manifest: Manifest, readRe
         throw new Error('bitgpu: a fused weight slice does not start on a 4-byte boundary (a fused tensor has an odd number of scale blocks); this layout is not supported')
       const ws = gpuSink(sign, so)
       const ss = gpuSink(scales, co)
-      wireQ10(p.q1_0!, xfSign(ws.push), ws.finish, ss.push, ss.finish)
+      wirePacked(p, xfSign(ws.push), ws.finish, ss.push, ss.finish)
       so += p.weight!.len
       co += p.scales!.len
     }
@@ -384,7 +436,10 @@ export function createWeightLoader(device: GPUDevice, manifest: Manifest, readRe
     // dummy sinks) run it, while N lets residMM fold the residual for out/o_proj.
     const bin = (nm: string): void => {
       const r = T[nm]
-      W[nm] = { N: r.N!, K: r.K!, nb: r.K! / 128, N0: r.N!, N1: 0, N2: 0, ...fuse([r]) }
+      if (r.kind === 'f32') return // a dense projection: wired above with the other f32 tensors
+      W[nm] = fmt.ternary
+        ? { N: r.N!, K: r.K!, nb: r.K! / fmt.group, N0: r.N!, N1: 0, N2: 0, ternary: true, group: fmt.group, rot: r.hadamard === 'input', ...fuse([r]) }
+        : { N: r.N!, K: r.K!, nb: r.K! / 128, N0: r.N!, N1: 0, N2: 0, ...fuse([r]) }
     }
     for (let li = 0; li < A.layers; li++) {
       for (const s of ['mlp.gate_proj', 'mlp.up_proj', 'mlp.down_proj']) bin(`layers.${li}.${s}`)
@@ -422,14 +477,28 @@ export function createWeightLoader(device: GPUDevice, manifest: Manifest, readRe
   {
     const ws = gpuSink(embWqG, 0)
     const ss = gpuSink(embScalesG, 0)
-    wireQ10(T.embed_tokens.q1_0!, ws.push, ws.finish, ss.push, ss.finish)
+    wirePacked(T.embed_tokens, ws.push, ws.finish, ss.push, ss.finish)
   }
-  // q4 zero-points: the 1-bit recipe's 4-bit codes sit at {7,9} around the midpoint 8. A Q1_0
-  // region carries no zp tensor, so synthesize the constant table the gather kernels read
-  // (two 4-bit 8s per byte, one nibble per 128-wide block).
-  const embZpG = gbuf(embZpLen)
-  device.queue.writeBuffer(embZpG, 0, new Uint8Array((embZpLen + 3) & ~3).fill(0x88))
-  const tgt4G = wireGpu(manifest.luts.tgt4)
+  // The 1-bit embedding gather reads the weights through a 4-bit expansion table (tgt4) around
+  // zero-points: the recipe's 4-bit codes sit at {7,9} around the midpoint 8. A Q1_0 region
+  // carries no zp tensor, so synthesize the constant table (two 4-bit 8s per byte, one nibble
+  // per 128-wide block). The ternary gather reads its 2-bit codes directly and binds neither.
+  let embZpG: GPUBuffer | null = null
+  let tgt4G: GPUBuffer | null = null
+  if (!fmt.ternary) {
+    const embZpLen = embZpBytes(T)
+    embZpG = gbuf(embZpLen)
+    device.queue.writeBuffer(embZpG, 0, new Uint8Array((embZpLen + 3) & ~3).fill(0x88))
+    tgt4G = wireGpu(manifest.luts.tgt4)
+  }
+  // Hadamard sign vectors (Ternary-Bonsai-2): one f32 +1/-1 per element, keyed by input width.
+  const hadamardSigns: Record<number, GPUBuffer> = {}
+  for (const [w, ref] of Object.entries(A.hadamard?.signs ?? {})) {
+    const s8 = new Int8Array(readRef({ ...ref, dtype: 'UINT8' }) as Uint8Array)
+    const buf = gbuf(s8.length * 4)
+    device.queue.writeBuffer(buf, 0, Float32Array.from(s8))
+    hadamardSigns[Number(w)] = buf
+  }
   if (headShared) {
     W.lm_head.sign = embWqG
     W.lm_head.scales = embScalesG
@@ -498,5 +567,5 @@ export function createWeightLoader(device: GPUDevice, manifest: Manifest, readRe
     if (cursor < needed)
       throw new Error(`bitgpu: the data file ended at ${cursor} bytes but tensors extend to ${needed}; the download is truncated or the manifest does not match it`)
   }
-  return { W, embWqG, embScalesG, embZpG, tgt4G, stream, cancel }
+  return { W, embWqG, embScalesG, embZpG, tgt4G, hadamardSigns, stream, cancel }
 }

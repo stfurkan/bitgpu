@@ -58,6 +58,7 @@
     "prepare": "npm run build",
     "prepublishOnly": "npm run build && npm run check:publish",
     "test:gguf": "tsx scripts/verify-gguf.ts",
+    "test:unpack": "tsx scripts/verify-unpack.ts",
     "convert:gguf": "tsx scripts/convert-gguf.ts",
     "test:kernels": "npm run gen:shaders && python3 tools/gen-kernel-cases.py && node scripts/verify-kernels.mjs",
     "test:hybrid": "python3 tools/gen-synth-qwen35.py && npm run build && node scripts/verify-hybrid.mjs",

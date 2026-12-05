@@ -85,6 +85,7 @@ jobs:
       - run: npm run test:pld
       - run: npm run test:chat
       - run: npm run test:gguf
+      - run: npm run test:unpack
       - name: Tag must match package.json version
         if: github.event_name == 'push'
         run: |

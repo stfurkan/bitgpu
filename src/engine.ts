@@ -16,7 +16,7 @@
 import { GpuOutOfMemoryError, WebGPUUnavailableError } from './errors'
 import { createDenseLayer } from './layers/dense'
 import { createHybridLayer, hybridScratchPerTok as hybridScratchBytesPerTok, RECUR_FLUSH } from './layers/hybrid'
-import { checkManifest, createAuxReader, createWeightLoader, finalNormName, isHeadShared, openDataStream, planWeights, signTables, synthRope } from './loader'
+import { checkManifest, createAuxReader, createWeightLoader, finalNormName, isHeadShared, openDataStream, planWeights, signTables, synthRope, weightFormat } from './loader'
 import { createOps, type KvCache, type LayerEnv } from './ops'
 import { compilePipelines, planKernels } from './pipelines'
 import { draftNgram, pldWorthIt, PLD_PROBATION } from './pld'
@@ -184,6 +184,9 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   const T = manifest.tensors
   const FINAL_NORM = finalNormName(A)
   checkManifest(manifest)
+  // TEMPORARY (Phase 5a, steps 2-3): the loader reads ternary models, the kernels that run them
+  // land with the layer runner.
+  if (weightFormat(manifest).ternary) throw new Error('bitgpu: ternary (Ternary-Bonsai-2) weights are not runnable yet')
   // Rotary dims actually rotated: full head_dim for dense qwen3, the partial rotary_dim for hybrid.
   const ROPE_D = A.hybrid?.rotary_dim ?? A.head_dim
 
@@ -354,6 +357,12 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   auxReader.release()
   aux = null as unknown as ArrayBuffer
 
+  // The embedding gather, by weight format. gatherOne dequantizes the row of token `idx` of the
+  // GPU-resident id buffer (decode); gatherBatch the rows of `n` uploaded ids (prefill).
+  const gatherOne = (pass: GPUComputePassEncoder, tokBuf: GPUBuffer, idx: number, out: GPUBuffer): void =>
+    runN(pass, 'embed_gather', [['u', Hd], ['u', idx], ['u', 0], ['u', 0]], [tokBuf, embWqG, tgt4G!, embScalesG, embZpG!], out, 1)
+  const gatherBatch = (pass: GPUComputePassEncoder, idBuf: GPUBuffer, n: number, out: GPUBuffer): void =>
+    run(pass, 'embed_gather_batch', [['u', n], ['u', Hd], ['u', 0], ['u', 0]], [idBuf, embWqG, tgt4G!, embScalesG, embZpG!], out, n * Hd)
   // GPU embedding gather for a batch of prompt tokens: upload S u32 ids (bytes, not S*H floats)
   // and dequantize the rows on the GPU (embed_gather_batch.wgsl - same math as the decode
   // gather). The returned activation holds [S, H] and belongs to the caller's transient scope.
@@ -361,7 +370,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
     const idBuf = upload(new Uint32Array(ids))
     const out = actBuf(ids.length * Hd)
     const pass = enc.beginComputePass()
-    run(pass, 'embed_gather_batch', [['u', ids.length], ['u', Hd], ['u', 0], ['u', 0]], [idBuf, embWqG, tgt4G, embScalesG, embZpG], out, ids.length * Hd)
+    gatherBatch(pass, idBuf, ids.length, out)
     pass.end()
     return out
   }
@@ -809,7 +818,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
           // profiling: stamp the GPU clock at the start of the batch's first pass and the end of its
           // last pass -> the delta is the batch's true on-GPU decode time (shipping path: tsOn=false).
           let pass = enc.beginComputePass(tsOn && j === 0 ? { timestampWrites: { querySet: tsQ(), beginningOfPassWriteIndex: 0 } } : undefined)
-          runN(pass, 'embed_gather', [['u', Hd], ['u', idxOut - 1], ['u', 0], ['u', 0]], [tokBuf, embWqG, tgt4G, embScalesG, embZpG], embG, 1)
+          gatherOne(pass, tokBuf, idxOut - 1, embG)
           pass.end()
           const r = stack(enc, embG, 1, pos)
           const last = actBuf(Hd)
@@ -1121,7 +1130,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
         const { affLen, banLen } = writeAffBan(history)
         const enc = device.createCommandEncoder()
         let p2 = enc.beginComputePass()
-        runN(p2, 'embed_gather', [['u', Hd], ['u', idxOut - 1], ['u', 0], ['u', 0]], [tokBuf, embWqG, tgt4G, embScalesG, embZpG], embG, 1)
+        gatherOne(p2, tokBuf, idxOut - 1, embG)
         p2.end()
         const r = stack(enc, embG, 1, pos)
         const last = actBuf(Hd)
@@ -1320,7 +1329,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
         rt.SMALLM = useSG && S >= 2 && S <= 9 ? S : 0
         const enc = device.createCommandEncoder()
         const gp = enc.beginComputePass()
-        run(gp, 'embed_gather_batch', [['u', S], ['u', Hd], ['u', 0], ['u', 0]], [pldIds, embWqG, tgt4G, embScalesG, embZpG], embIn, S * Hd)
+        gatherBatch(gp, pldIds, S, embIn)
         gp.end()
         const r = stack(enc, embIn, S, pos)
         pass = enc.beginComputePass()
