@@ -318,7 +318,12 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
   const WG_NS = Math.min(256, Math.max(32, 1 << Math.round(Math.log2(opts.noSubgroupWorkgroupSize ?? 64))))
   const NOTILE = opts.prefillTiling === 'never' // force the scalar prefill GEMM (A/B)
   const FORCETILE = opts.prefillTiling === 'always' // use tiled even for short prompts (validation)
-  const tiledPrefill = (S: number): boolean => FORCETILE || (!NOTILE && S >= 64) // tiled GEMM wins only once it fills its 64-row tiles
+  // The tiled GEMM wins only once it fills its 64-row tiles, and not on WebKit: measured on
+  // Safari 27.2 / M1 it costs about 21 ms per token on the 1.7B against 6.5 for the multi-row
+  // kernels (Chrome on the same machine: 5.4 tiled, 6.4 multi-row without subgroups), so 'auto'
+  // keeps WebKit on the multi-row kernels at every segment size.
+  const NOTILE_AUTO = isWebKit()
+  const tiledPrefill = (S: number): boolean => FORCETILE || (!NOTILE && !NOTILE_AUTO && S >= 64)
   // Segments too short for the tiled GEMM use the multi-row scalar kernels: rows per thread for
   // an S-row pass, 0 = the one-row scalar kernel. Measured on Apple silicon (1.7B and 4B, with
   // and without subgroups): 8 rows wins from S=8, 4 rows for S=4..7, and below 4 the padded
