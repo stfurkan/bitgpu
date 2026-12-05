@@ -424,7 +424,7 @@ A hybrid upside: its 48 gated-DeltaNet layers cost O(1) per token, so decode thr
 flat as context grows (only the 16 full-attention layers scale with length) - a long-context
 durability edge over a same-size pure-attention model.
 
-The in-browser parse is gated: it must deep-equal the offline converter's manifest AND an
+The parse is gated: it must reproduce the committed manifests byte for byte AND an
 engine built from it must reproduce the known-good greedy ids bit-exactly on GPU. Prefer the
 committed [`models/`](models/) manifests when one exists (a `manifest.json` is smaller than a
 GGUF header and caches better); `fromGguf` is for models nobody has converted yet.
@@ -437,7 +437,7 @@ aux file, both produced ONCE from the GGUF - while the `.gguf` itself is used by
 unchanged, so it can keep streaming from wherever it already lives (e.g. the Hugging Face Hub):
 
 ```sh
-python tools/convert-gguf.py --gguf <a 1-bit Q1_0 .gguf>   # the .gguf itself stays the data file
+npm run convert:gguf -- --gguf <a 1-bit Q1_0 .gguf, or its URL>   # the .gguf itself stays the data file
 ```
 
 Host the two small files anywhere (they're static), point `createEngine` at them, done:

@@ -76,12 +76,12 @@ export function checkManifest(manifest: Manifest): void {
   if (A.head_dim > (A.hybrid ? 256 : 128)) throw new Error(`bitgpu: unsupported head_dim ${A.head_dim}`)
   if (A.heads % A.kv_heads !== 0) throw new Error(`bitgpu: heads ${A.heads} not divisible by kv_heads ${A.kv_heads} (GQA kernels assume an integer group size)`)
   if (!T[FINAL_NORM]) throw new Error(`bitgpu: manifest is missing the final norm tensor '${FINAL_NORM}'`)
-  // Version 2 is the GGUF-derived manifest (bitgpu/gguf, tools/convert-gguf.py). Version 1 was
+  // Version 2 is the GGUF-derived manifest (bitgpu/gguf, npm run convert:gguf). Version 1 was
   // the ONNX-derived planar layout, removed in 0.20.0.
   if (manifest.version !== 2)
     throw new Error(
       manifest.version === 1 || manifest.version === undefined
-        ? 'bitgpu: this is an ONNX-derived (version 1) manifest, which bitgpu no longer reads (removed in 0.20.0). Load the GGUF instead: fromGguf() from bitgpu/gguf, or a manifest written by tools/convert-gguf.py'
+        ? 'bitgpu: this is an ONNX-derived (version 1) manifest, which bitgpu no longer reads (removed in 0.20.0). Load the GGUF instead: fromGguf() from bitgpu/gguf, or a manifest written by `npm run convert:gguf`'
         : `bitgpu: unsupported manifest version ${manifest.version} (this engine reads version 2)`,
     )
   // RoPE tables are synthesized at load from arch.rope; manifests bake none.

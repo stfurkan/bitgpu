@@ -2,7 +2,7 @@
 
 Each directory holds the two SMALL files bitgpu needs - `manifest.json` (the architecture
 contract + tensor byte ranges) and the aux file (two lookup tables) - produced with
-[`tools/convert-gguf.py`](../tools/README.md) from the public GGUFs. The big weights file is **not** here: it streams straight from the
+[`npm run convert:gguf`](../tools/README.md) from the public GGUFs. The big weights file is **not** here: it streams straight from the
 Hugging Face Hub, byte-for-byte unchanged, so nothing needs re-hosting and there is nothing to
 convert.
 
@@ -55,5 +55,5 @@ path when they exist - smaller transfer, better caching.
 These files are intentionally **not** shipped in the npm package: bitgpu stays a lean,
 model-neutral engine - hotlink the pinned CDN URLs above, or copy the files and own them.
 They are static and versioned with the engine; regenerating them from the GGUFs reproduces
-them byte-for-byte (`python tools/convert-gguf.py --gguf <file>`, full pipeline in
+them byte-for-byte (`npm run convert:gguf -- --gguf <file or URL>`, full pipeline in
 [tools/README.md](../tools/README.md)).

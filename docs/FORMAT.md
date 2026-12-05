@@ -1,7 +1,7 @@
 # The bitgpu model format
 
 A bitgpu model is three files. Two are tiny and produced by a converter
-(`tools/convert-gguf.py`, for 1-bit Q1_0 GGUFs) and the third is the `.gguf` itself, used
+(`npm run convert:gguf`, for 1-bit Q1_0 GGUFs) and the third is the `.gguf` itself, used
 byte-for-byte unchanged, so it can stay wherever it is already hosted, e.g. the Hugging Face Hub:
 
 | file | size | what |
@@ -16,12 +16,13 @@ manifests; those are refused at load with a message pointing here.)
 `createEngine` takes either a `modelUrl` (a directory holding all three) or explicit
 `manifestUrl` / `auxUrl` / `dataUrl`, which lets the two small files live on your origin while
 the big one streams from the model's original hosting. It also accepts an in-memory
-`manifest` + `aux` directly - which is what `bitgpu/gguf` produces: `fromGguf(url)` runs the
-convert-gguf.py header walk in the browser (ranged fetch of the header only, LUTs derived
-rather than stored), so for GGUF models the two small files are optional entirely. The
-parity contract is gated: `npm run test:gguf` requires the in-browser parse to deep-equal
-the converter's committed output, and the GPU gate boots an engine from the parsed manifest
-and requires bit-exact known-good ids.
+`manifest` + `aux` directly - which is what `bitgpu/gguf` produces: `fromGguf(url)` reads the
+GGUF header in the browser (ranged fetch of the header only, LUTs derived rather than stored),
+so for GGUF models the two small files are optional entirely. The converter is that same code
+run offline (`scripts/convert-gguf.ts` calls `fromGguf` and writes the result), so there is one
+definition of how a GGUF maps to a manifest. It is gated: `npm run test:gguf` requires the
+parse to reproduce the committed manifests byte for byte, and the GPU gate boots an engine from
+the parsed manifest and requires bit-exact known-good ids.
 
 ## manifest.json
 
@@ -112,6 +113,6 @@ computes them instead of fetching them). Everything else stays in the GGUF.
 ## Source of truth
 
 The loader in [`src/loader.ts`](../src/loader.ts) (search for "streaming weight loader") is the
-executable spec; `tools/convert-gguf.py` (and its in-browser twin, `bitgpu/gguf`) is the
-reference producer. The shipped Bonsai manifests were byte-for-byte reproduced from the public
-GGUFs with it.
+executable spec; [`src/gguf.ts`](../src/gguf.ts) (`bitgpu/gguf` in the browser, `npm run
+convert:gguf` offline) is the reference producer. The shipped Bonsai manifests are reproduced
+byte for byte from the public GGUFs with it.

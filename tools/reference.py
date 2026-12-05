@@ -7,7 +7,7 @@ checkpoint fixtures (params.json + embed/layer0/finalnorm/logits .bin) that
 examples/verify.html reads from test-fixtures/forward-<tag>/ - regenerate those when
 bringing a new model, or the verify page checks yours against Bonsai's numbers.
 
-Reads GGUF-derived manifests (convert-gguf.py): every 1-bit tensor is a `q1_0` region.
+Reads GGUF-derived manifests (npm run convert:gguf): every 1-bit tensor is a `q1_0` region.
 RoPE is synthesized from arch.rope with the same recipe the engine runs.
 
 --ids supplies the prompt (e.g. an existing fixture set's ids.i32.bin, so the checkpoints

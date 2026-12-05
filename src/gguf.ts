@@ -7,13 +7,13 @@
 //   import { fromGguf } from 'bitgpu/gguf'
 //   const engine = await createEngine({ ...(await fromGguf(GGUF_URL)), kvCache: 'q8' })
 //
-// This is tools/convert-gguf.py running in the browser: the same header walk, the same
-// tensor mapping, the same validations, producing a manifest deep-equal to the converter's
-// output (verified by scripts/verify-gguf.ts against the committed models/ manifests). The
-// aux LUTs are derived, not stored (generated from their defining property), so a GGUF
-// model needs zero side files.
+// This module is the one definition of how a GGUF maps to a manifest: the header walk, the
+// tensor mapping and the validations. The offline converter (scripts/convert-gguf.ts,
+// `npm run convert:gguf`) calls it and writes the result, and scripts/verify-gguf.ts requires it
+// to reproduce the committed models/ manifests byte for byte. The aux LUTs are derived, not
+// stored (generated from their defining property), so a GGUF model needs zero side files.
 //
-// Compatibility envelope (identical to the converter): architecture `qwen3` (dense) or `qwen35`
+// Compatibility envelope: architecture `qwen3` (dense) or `qwen35`
 // (the Bonsai-27B hybrid: 3:1 gated-DeltaNet linear + gated full attention), every projection +
 // embedding + lm_head in Q1_0 (ggml tensor type 41), F32 norms/conv/decay params, plain or YaRN
 // rope - the PrismML Bonsai 1-bit releases. Anything else fails loudly here, not as garbage output.
@@ -205,7 +205,7 @@ function basename(url: string): string {
   return decodeURIComponent(path.slice(path.lastIndexOf('/') + 1)) || 'model.gguf'
 }
 
-/** Build the manifest from a parsed header - the exact mapping tools/convert-gguf.py performs. */
+/** Build the manifest from a parsed header. */
 function buildManifest(h: Header, dataFile: string): Manifest {
   const { meta, tensors: gg, dataStart } = h
   const archName = meta['general.architecture'] as string

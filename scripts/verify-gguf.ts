@@ -1,12 +1,17 @@
-// Headless verification of bitgpu/gguf (the in-browser GGUF header parser) against
-// tools/convert-gguf.py's committed output (no browser, no GPU needed).
+// Headless verification of bitgpu/gguf (the GGUF header parser + manifest builder, the one
+// source of manifests: fromGguf() in the browser, scripts/convert-gguf.ts offline) against the
+// committed models/ manifests (no browser, no GPU needed).
 //
-// Three tiers:
+// Tiers:
 //  1. LUT parity - ggufLuts() must be byte-identical to every committed models/*.aux.bin
-//     (always runs; the committed files came from the python converter).
+//     (always runs).
+//  1b. Serializer - scripts/manifest-json.ts must reproduce every committed manifest.json
+//     byte for byte from its parsed value (always runs: this is what keeps a regenerated
+//     manifest diff-free), plus the Python-repr float formatting it depends on.
 //  2. Manifest parity - fromGguf() over each locally staged GGUF must deep-equal the
-//     committed models/<dir>/manifest.json. Runs per model when the local .gguf exists
-//     (examples/model-<tag>-gguf symlinks), auto-skips otherwise (CI has no weights).
+//     committed models/<dir>/manifest.json AND serialize to the same bytes. Runs per model
+//     when the local .gguf exists (examples/model-<tag>-gguf symlinks), auto-skips otherwise
+//     (CI has no weights).
 //  3. Behavior - progressive header growth (tiny first fetch forces OutOfData retries),
 //     the Range-ignoring-server fallback, and loud rejects on non-GGUF bytes.
 //
@@ -15,6 +20,7 @@ import { existsSync, readFileSync, readdirSync, openSync, readSync, closeSync, f
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { fromGguf, fromGgufBytes, ggufLuts } from '../src/gguf'
+import { manifestJson, pyFloat } from './manifest-json'
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -73,7 +79,23 @@ for (const dir of readdirSync(join(root, 'models'), { withFileTypes: true })) {
 }
 check('found committed gguf aux files', auxCount >= 3, `(${auxCount})`)
 
-// ── 2. Manifest parity against the committed converter output ──
+// ── 1b. The manifest serializer reproduces the committed files ──
+console.log('manifest serializer (manifestJson vs committed manifest.json bytes)...')
+for (const dir of readdirSync(join(root, 'models'), { withFileTypes: true })) {
+  if (!dir.isDirectory() || !dir.name.endsWith('-gguf')) continue
+  const text = readFileSync(join(root, 'models', dir.name, 'manifest.json'), 'utf8')
+  check(`${dir.name}/manifest.json round-trips byte for byte`, manifestJson(JSON.parse(text)) === text)
+}
+{
+  const cases: Array<[number, string]> = [
+    [1e6, '1000000.0'], [4, '4.0'], [9.999999974752427e-7, '9.999999974752427e-07'], [1e-6, '1e-06'], [0.0001, '0.0001'],
+    [1e16, '1e+16'], [1e15, '1000000000000000.0'], [0.5, '0.5'], [-2.5, '-2.5'], [123456.789, '123456.789'], [1.5e-5, '1.5e-05'], [0, '0.0'],
+  ]
+  const bad = cases.filter(([x, want]) => pyFloat(x) !== want).map(([x, want]) => `${x} -> ${pyFloat(x)} (want ${want})`)
+  check('floats are written as Python repr', bad.length === 0, bad.join(', '))
+}
+
+// ── 2. Manifest parity against the committed manifests ──
 console.log('manifest parity (fromGguf vs committed manifest.json, per locally staged GGUF)...')
 let staged = 0
 for (const dir of readdirSync(join(root, 'models'), { withFileTypes: true })) {
@@ -89,6 +111,7 @@ for (const dir of readdirSync(join(root, 'models'), { withFileTypes: true })) {
   const { manifest, aux, dataUrl } = await fromGguf(`https://example.test/${committed.data_file}`, { fetchRange })
   const diff = deepEq(manifest, committed)
   check(`${dir.name} manifest deep-equal`, diff === null, diff ?? `(${Object.keys(manifest.tensors).length} tensors, ${calls.length} fetch${calls.length > 1 ? 'es' : ''})`)
+  check(`${dir.name} manifest.json byte-identical`, manifestJson(manifest) === readFileSync(join(root, 'models', dir.name, 'manifest.json'), 'utf8'))
   check(`${dir.name} aux == committed`, Buffer.from(aux).equals(readFileSync(join(root, 'models', dir.name, committed.aux_file))))
   check(`${dir.name} dataUrl passthrough`, dataUrl === `https://example.test/${committed.data_file}`)
 }

@@ -1,7 +1,9 @@
 # Model tooling
 
-Offline Python tools that turn a 1-bit Q1_0 GGUF into a bitgpu model and produce the
-reference data the verification page checks against. Nothing here ships to the browser.
+Offline Python tools that produce the reference data the verification page checks against,
+and the converter that turns a 1-bit Q1_0 GGUF into a bitgpu model (`npm run convert:gguf`,
+[`scripts/convert-gguf.ts`](../scripts/convert-gguf.ts) - the same `src/gguf.ts` code the
+browser runs). Nothing here ships to the browser.
 
 ```sh
 pip install numpy tokenizers
@@ -9,9 +11,9 @@ pip install numpy tokenizers
 
 ## From a 1-bit GGUF (PrismML Q1_0)
 
-For plain consumption the offline step is optional: `bitgpu/gguf`'s `fromGguf(url)` performs
-this exact conversion in the browser from the GGUF header alone (`npm run test:gguf` gates
-the two paths deep-equal). Run the converter when you want committed/CDN-hosted manifest
+For plain consumption the offline step is optional: `bitgpu/gguf`'s `fromGguf(url)` builds the
+manifest in the browser from the GGUF header alone, and the converter is that same code run
+offline (`npm run test:gguf` requires it to reproduce the committed manifests byte for byte). Run the converter when you want committed/CDN-hosted manifest
 files, or fixtures for the GPU gate:
 
 One file in, two small files out - the GGUF itself stays the data file, streamed
@@ -19,7 +21,8 @@ byte-for-byte from wherever it is hosted:
 
 ```sh
 # 1. manifest.json (q1_0 regions) + aux (just the two LUTs, ~1.5 KB)
-python tools/convert-gguf.py --gguf <dir>/Bonsai-8B-Q1_0.gguf [--ref-url <f16 safetensors url>]
+#    (a URL works too: only the header is read, never the weights)
+npm run convert:gguf -- --gguf <dir>/Bonsai-8B-Q1_0.gguf [--out <dir>]
 
 # 2. numpy forward pass straight from the manifest; --dump writes the fixtures
 #    examples/verify.html reads (--ids supplies the prompt, e.g. an existing fixture set's,
