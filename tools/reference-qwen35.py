@@ -37,9 +37,10 @@ PACK = {"q1_0": (128, 18), "q2_0": (64, 18), "pq2_0": (128, 34), "ptq1_0": (128,
 
 def sylv(B):
     """Normalized natural-order Sylvester matrix: H[r][c] = (-1)^popcount(r & c) / sqrt(B)."""
-    r, c = np.indices((B, B))
-    par = np.vectorize(lambda v: bin(v).count("1") & 1)(r & c)
-    return (np.where(par == 1, -1.0, 1.0) / np.sqrt(B)).astype(np.float32)
+    H = np.ones((1, 1), np.float32)
+    while H.shape[0] < B:
+        H = np.block([[H, H], [H, -H]])
+    return H / np.float32(np.sqrt(B))
 
 
 class Model:
@@ -90,7 +91,8 @@ class Model:
 
     def unrotate(self, Wf, K):
         B = self.H.shape[0]
-        return (Wf.reshape(Wf.shape[0], K // B, B) @ self.H).reshape(Wf.shape[0], K) * self.signs[K]
+        # one 2-D product: a stacked (rows, blocks, B) @ H runs as one small product per row
+        return (Wf.reshape(-1, B) @ self.H).reshape(Wf.shape[0], K) * self.signs[K]
 
     def weight(self, name, regroup=None, **kw):
         """The effective plain-basis weight of a projection: dense, packed, or packed + unrotated."""

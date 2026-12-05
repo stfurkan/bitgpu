@@ -44,6 +44,12 @@ export const MODELS = {
   // its folder under models/. No tokenizer: the gate feeds token ids.
   't2-2b-gguf': { repo: 'prism-ml/Ternary-Bonsai-2-2B-gguf', rev: 'a6032a5089ac27e96be3a80c7b42d1ad0bd89887', path: 'Ternary-Bonsai-2-2B-PQ2_0.gguf',
     size: 517312992, sha256: 'd5f01a4ecaf49239653308ee732ad1a0c5f802c0ddb997549fc7b694c8b45928', dir: 'ternary-bonsai-2-2b-gguf', gate: 'ternary', tokenizer: false },
+  // 4B: tied head like the 2B, plus the value-head regroup (value heads != key heads)
+  't2-4b-gguf': { repo: 'prism-ml/Ternary-Bonsai-2-4B-gguf', rev: '50ebba61be85e5be07e8083db468ace0fc1bac43', path: 'Ternary-Bonsai-2-4B-PQ2_0.gguf',
+    size: 1146465120, sha256: 'd406b1e912c0d2a4c124ad10bf38a76ae662fdc4d24b176451403dc7b7f30409', dir: 'ternary-bonsai-2-4b-gguf', gate: 'ternary', tokenizer: false },
+  // 9B: untied head (Hadamard version 1) and the 4096-element rotation block
+  't2-9b-gguf': { repo: 'prism-ml/Ternary-Bonsai-2-9B-gguf', rev: '82265ccc78ddaac4700286a35e9badcc32376dd9', path: 'Ternary-Bonsai-2-9B-PQ2_0.gguf',
+    size: 2416851840, sha256: '7a89ab48f5038c704480f60781f9b8d4035351f5f6beb7d11fad80001fde23f9', dir: 'ternary-bonsai-2-9b-gguf', gate: 'ternary', tokenizer: false },
 }
 
 const sha256 = async (file) => {
