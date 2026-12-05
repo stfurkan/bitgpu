@@ -15,6 +15,8 @@
 // NOSG=all to add the fallback run to every planned model too (use before releases that
 // touch the _wg kernels or dispatch/geometry code). Exits non-zero unless every run
 // prints PACKAGE OK. PLAN=1 prints the planned runs and exits (driver self-check).
+// MODELS=<tag>,<tag> limits the plan to those tags (the model-gate workflow runs one tag per
+// job; examples/model-<tag> for the known tags can be created with scripts/stage-model.mjs).
 //
 // With a url argument, that single URL is run against whatever server it points at
 // (no server is started).
@@ -69,6 +71,7 @@ if (process.argv[2]) {
   const BASE = `http://127.0.0.1:${started.port}/examples/verify.html`
   const nosgAll = process.env.NOSG === 'all'
   const full = process.env.FULL === '1'
+  const only = process.env.MODELS ? new Set(process.env.MODELS.split(',').map((t) => t.trim()).filter(Boolean)) : null
   urls = []
   for (const d of readdirSync(join(root, 'examples'), { withFileTypes: true })) {
     const m = d.name.match(/^model-(.+)$/)
@@ -77,6 +80,7 @@ if (process.argv[2]) {
       continue
     }
     if (!m) continue
+    if (only && !only.has(m[1])) continue
     if (!existsSync(join(root, 'examples', d.name, 'manifest.json'))) continue
     if (!existsSync(join(root, `test-fixtures/forward-${m[1]}/params.json`))) {
       console.log(`[skip] examples/${d.name}: no test-fixtures/forward-${m[1]}`)
@@ -91,7 +95,15 @@ if (process.argv[2]) {
     // release-gate the no-subgroup fallback path on the baseline model (all models with NOSG=all)
     if (m[1] === '1.7b' || nosgAll) urls.push(`${BASE}?model=${encodeURIComponent(m[1])}&nosg=1`)
   }
-  if (!existsSync(join(root, 'examples/model-1.7b/manifest.json')))
+  if (only) {
+    // An explicit list must run in full: a tag that is not staged is an error, not a skip.
+    const planned = new Set(urls.map((u) => new URL(u).searchParams.get('model')))
+    const missing = [...only].filter((t) => !planned.has(t))
+    if (missing.length) {
+      console.error(`MODELS names ${missing.join(', ')} but no gate run was planned for it (not staged, or no fixtures)`)
+      process.exit(2)
+    }
+  } else if (!existsSync(join(root, 'examples/model-1.7b/manifest.json')))
     console.log('[skip] examples/model-1.7b not staged: the baseline 1.7B gate (and the nosg fallback run) WILL NOT RUN')
   if (urls.length === 0) {
     console.error('no staged models found (examples/model-<tag>)')

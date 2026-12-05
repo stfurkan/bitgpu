@@ -560,6 +560,27 @@ npm run test:safari                          # the real Safari via safaridriver:
                                              #   on hosted CI Macs has no WebGPU adapter): run before every release.
 ```
 
+**Which gate a change needs** is mechanical, not a judgement call: `npm run gate:level` compares
+the working tree with the last release tag and prints `FAST` or `FULL`. It is an allowlist - `FAST`
+(`FAST=1 npm run verify:headless`, local) only when every changed file is docs, a demo page, the
+CPU-side chat layer, a workflow or an offline tool; anything touching the engine, the loaders, a
+shader, a manifest, a fixture, the gate itself or the build is `FULL`.
+
+**The full gate without a local GPU:** the on-demand `Model gate` workflow runs it on GitHub's
+hosted Apple silicon runners, one job per model in parallel, with the weights fetched from the
+Hub (pinned to a commit, SHA-256 checked, cached) by `scripts/stage-model.mjs`:
+
+```sh
+gh workflow run model-gate.yml                     # every model, on main (--ref <branch> for a branch)
+gh workflow run model-gate.yml -f models=4b-gguf   # one model
+gh run watch
+npm run stage:model -- 4b-gguf                     # the same staging on a dev machine
+MODELS=4b-gguf npm run verify:headless             # one staged model locally
+```
+
+The Safari gate and the 27B gate are not in that workflow (no WebGPU in hosted Safari; the 27B
+does not fit a hosted runner) and stay local.
+
 Or serve the repo root (`python3 -m http.server 8000`) and open
 `http://localhost:8000/examples/verify.html` in a WebGPU browser and click Run. Run this gate on
 real hardware before every release. CI covers the CPU-checkable parts (types, sampler math,

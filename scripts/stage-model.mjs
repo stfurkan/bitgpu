@@ -1,0 +1,124 @@
+// Stages a model for the full gate (verify:headless): builds examples/model-<tag>/ from the
+// committed manifest + aux in models/bonsai-<tag>/ and the public weights on the Hugging Face
+// Hub. Used by the on-demand model-gate workflow; works the same on a dev machine.
+//
+//   node scripts/stage-model.mjs <tag> [<tag> ...]     tags: see MODELS below
+//   node scripts/stage-model.mjs --list                print the known tags
+//   node scripts/stage-model.mjs --key <tag>           print a cache key for the tag's downloads
+//
+// Every download is pinned to a Hub commit and checked against a recorded SHA-256, so a
+// changed or truncated file fails here instead of producing a confusing gate result. A file
+// already present with the right hash is kept (that is what makes the CI cache useful).
+// Downloads resume (HTTP Range) and retry. An existing examples/model-<tag> that is a symlink
+// (a hand-staged local model) is left alone.
+import { createHash } from 'node:crypto'
+import { createReadStream, createWriteStream, existsSync, lstatSync, mkdirSync, copyFileSync, readFileSync, renameSync, rmSync, statSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { Readable } from 'node:stream'
+import { pipeline } from 'node:stream/promises'
+
+const root = join(dirname(fileURLToPath(import.meta.url)), '..')
+const HUB = 'https://huggingface.co'
+
+// The chat-layer checks need the tokenizer next to the manifest. GGUF repos carry none; all
+// three Bonsai sizes share this one (same file in the 4B and 8B ONNX repos).
+const TOKENIZER = [
+  { repo: 'onnx-community/Bonsai-4B-ONNX', rev: '584f02f4ca20c85ff8b5d38d2323cef2d24decd0', path: 'tokenizer.json',
+    size: 9117036, sha256: '40ae5d1ee027b985684a3bbeef4ee16b2b5697d1d90658bec5bc5d2a73018bd7' },
+  { repo: 'onnx-community/Bonsai-4B-ONNX', rev: '584f02f4ca20c85ff8b5d38d2323cef2d24decd0', path: 'tokenizer_config.json',
+    size: 4598, sha256: 'a8342e0e0e791a478f628dd1adf825ab1f9afe4a1075959ad32d77f1318b9841' },
+]
+
+/** tag -> the weights file the committed manifest's data_file points at. */
+export const MODELS = {
+  '1.7b-gguf': { repo: 'prism-ml/Bonsai-1.7B-gguf', rev: '210a9e99f79cb184909d49595906526eb2b3dd9a', path: 'Bonsai-1.7B-Q1_0.gguf',
+    size: 248302272, sha256: '3d7c6c90dd98717a203adb22d5eacd2581850e40aa5327e144b97766cae5f7e3' },
+  '4b-gguf': { repo: 'prism-ml/Bonsai-4B-gguf', rev: '78f2c2bacd0904ffaba24b4873ed975e5818354a', path: 'Bonsai-4B-Q1_0.gguf',
+    size: 572270624, sha256: '4524b3f997f0f06444e568d1f26e2efd69effa3218c7ad3047432fb171e42168' },
+  '8b-gguf': { repo: 'prism-ml/Bonsai-8B-gguf', rev: '48516770dd04643643e9f9019a2a349cf26c5dbd', path: 'Bonsai-8B-Q1_0.gguf',
+    size: 1158654496, sha256: '284a335aa3fb2ced3b1b01fcb40b08aa783e3b70832767f0dd2e3fdfa134bd54' },
+  // ONNX container canary (the baseline tag; the driver also runs it with ?nosg=1)
+  '1.7b': { repo: 'onnx-community/Bonsai-1.7B-ONNX', rev: '89d9efdafdad2249a8c8f1568ecf2f1707866d31', path: 'onnx/model_q1.onnx_data',
+    size: 290552764, sha256: 'a0eab4c2b960f72f6061615c3094076e8bcb834871ddf7bdad14cd1d37839be0' },
+}
+
+const sha256 = async (file) => {
+  const h = createHash('sha256')
+  await pipeline(createReadStream(file), h)
+  return h.digest('hex')
+}
+
+const ATTEMPTS = 6
+
+/** Download `f` to `dest` (resuming a partial `.part`), then verify size + SHA-256. */
+async function fetchFile(f, dest) {
+  if (existsSync(dest) && statSync(dest).size === f.size && (await sha256(dest)) === f.sha256) {
+    console.log(`  kept  ${dest.slice(root.length + 1)} (hash ok)`)
+    return
+  }
+  const url = `${HUB}/${f.repo}/resolve/${f.rev}/${f.path}`
+  const part = `${dest}.part`
+  let lastErr
+  for (let attempt = 1; attempt <= ATTEMPTS; attempt++) {
+    try {
+      let have = existsSync(part) ? statSync(part).size : 0
+      if (have > f.size) { rmSync(part); have = 0 }
+      if (have < f.size) {
+        const res = await fetch(url, { headers: have ? { range: `bytes=${have}-` } : {}, redirect: 'follow' })
+        if (have && res.status === 200) { rmSync(part); have = 0 } // server ignored the Range: start over
+        else if (!res.ok) throw new Error(`HTTP ${res.status}`)
+        await pipeline(Readable.fromWeb(res.body), createWriteStream(part, { flags: have ? 'a' : 'w' }))
+      }
+      const size = statSync(part).size
+      if (size !== f.size) throw new Error(`got ${size} of ${f.size} bytes`)
+      const got = await sha256(part)
+      if (got !== f.sha256) {
+        rmSync(part)
+        throw new Error(`SHA-256 mismatch (got ${got})`)
+      }
+      renameSync(part, dest)
+      console.log(`  fetched ${dest.slice(root.length + 1)} (${(f.size / 1048576).toFixed(0)} MiB, hash ok)`)
+      return
+    } catch (e) {
+      lastErr = e
+      console.log(`  attempt ${attempt}/${ATTEMPTS} for ${f.path} failed: ${e.message}`)
+      if (attempt < ATTEMPTS) await new Promise((r) => setTimeout(r, 2000 * 2 ** (attempt - 1)))
+    }
+  }
+  throw new Error(`could not download ${url}: ${lastErr?.message}`)
+}
+
+async function stage(tag) {
+  const m = MODELS[tag]
+  if (!m) throw new Error(`unknown model tag "${tag}" (known: ${Object.keys(MODELS).join(', ')})`)
+  const src = join(root, 'models', `bonsai-${tag}`)
+  const dir = join(root, 'examples', `model-${tag}`)
+  console.log(`staging ${tag} -> examples/model-${tag}`)
+  if (existsSync(dir) && lstatSync(dir).isSymbolicLink()) {
+    console.log('  is a symlink (hand-staged): left alone')
+    return
+  }
+  mkdirSync(dir, { recursive: true })
+  // The small files always come from this commit, never from a cache.
+  const manifest = JSON.parse(readFileSync(join(src, 'manifest.json'), 'utf8'))
+  copyFileSync(join(src, 'manifest.json'), join(dir, 'manifest.json'))
+  copyFileSync(join(src, manifest.aux_file), join(dir, manifest.aux_file))
+  await fetchFile(m, join(dir, manifest.data_file))
+  for (const t of TOKENIZER) await fetchFile(t, join(dir, t.path))
+}
+
+const args = process.argv.slice(2)
+if (args[0] === '--list') {
+  console.log(Object.keys(MODELS).join('\n'))
+} else if (args[0] === '--key') {
+  const m = MODELS[args[1]]
+  if (!m) { console.error(`unknown model tag "${args[1]}"`); process.exit(2) }
+  // changes exactly when one of the tag's downloaded files does
+  console.log(createHash('sha256').update([m, ...TOKENIZER].map((f) => f.sha256).join(' ')).digest('hex').slice(0, 16))
+} else if (args.length === 0) {
+  console.error('usage: node scripts/stage-model.mjs <tag> [<tag> ...] | --list')
+  process.exit(2)
+} else {
+  for (const tag of args) await stage(tag)
+}

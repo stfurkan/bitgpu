@@ -1,0 +1,128 @@
+name: Model gate
+
+# The full bit-exactness gate (npm run verify:headless) on the real model weights, run on the
+# hosted Apple silicon runners instead of a developer machine. One job per model, in parallel.
+#
+# On demand only (it downloads/caches multi-GB weights and takes a while):
+#   gh workflow run model-gate.yml                      every model, on main
+#   gh workflow run model-gate.yml --ref my-branch      a branch
+#   gh workflow run model-gate.yml -f models=4b-gguf    one model (comma-separated tags)
+#   gh run watch
+# `npm run gate:level` says when a change needs this (anything touching the engine, loaders,
+# shaders, manifests or fixtures does).
+#
+# Not covered here: the real-Safari gate (npm run test:safari; hosted Safari has no WebGPU
+# adapter) and the 27B (too large for a hosted runner). Both stay local.
+#
+# Weights come from the Hugging Face Hub, pinned to a commit and SHA-256 checked by
+# scripts/stage-model.mjs, and are cached per model so a re-run downloads nothing.
+
+on:
+  workflow_dispatch:
+    inputs:
+      models:
+        description: 'Model tags, comma-separated (1.7b-gguf, 4b-gguf, 8b-gguf, 1.7b) or "all"'
+        default: all
+        required: false
+  workflow_call:
+    inputs:
+      models:
+        type: string
+        default: all
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: model-gate-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tags: ${{ steps.plan.outputs.tags }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .node-version
+      # The job list is the staging script's model table, so a model added there is gated here
+      # with no workflow edit. An unknown tag fails the run instead of silently gating nothing.
+      - id: plan
+        env:
+          MODELS_INPUT: ${{ inputs.models }}
+        run: |
+          node -e '
+            const known = require("node:child_process").execFileSync("node", ["scripts/stage-model.mjs", "--list"], { encoding: "utf8" }).trim().split("\n")
+            const want = (process.env.MODELS_INPUT || "all").split(",").map((t) => t.trim()).filter(Boolean)
+            const tags = want.includes("all") ? known : want
+            const bad = tags.filter((t) => !known.includes(t))
+            if (bad.length || tags.length === 0) { console.error(`unknown model tag(s): ${bad.join(", ")} (known: ${known.join(", ")})`); process.exit(1) }
+            console.log(`tags=${JSON.stringify(tags)}`)
+          ' | tee -a "$GITHUB_OUTPUT"
+
+  gate:
+    needs: plan
+    name: gate (${{ matrix.tag }})
+    runs-on: macos-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        tag: ${{ fromJSON(needs.plan.outputs.tags) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .node-version
+          cache: npm
+      - name: Runner
+        run: |
+          echo "memory: $(( $(sysctl -n hw.memsize) / 1048576 )) MiB, cpus: $(sysctl -n hw.ncpu), model: $(sysctl -n hw.model)"
+          df -h . | tail -1
+      - run: npm ci --ignore-scripts
+      - run: npm run build
+      # The downloads are cached per model, keyed by their recorded hashes, so re-pinning a model
+      # refreshes its cache and nothing else does. Saved right after staging (not at job end),
+      # so a failed gate run does not throw the download away.
+      - name: Cache key
+        id: key
+        env:
+          TAG: ${{ matrix.tag }}
+        run: echo "key=model-$TAG-$(node scripts/stage-model.mjs --key "$TAG")" >> "$GITHUB_OUTPUT"
+      - name: Restore the cached weights
+        id: weights
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: examples/model-${{ matrix.tag }}
+          key: ${{ steps.key.outputs.key }}
+      - name: Stage the model
+        env:
+          TAG: ${{ matrix.tag }}
+        run: node scripts/stage-model.mjs "$TAG"
+      - name: Save the weights to the cache
+        if: steps.weights.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: examples/model-${{ matrix.tag }}
+          key: ${{ steps.key.outputs.key }}
+      - name: Full gate
+        env:
+          MODELS: ${{ matrix.tag }}
+        run: |
+          start=$(date +%s)
+          node scripts/headless-verify.mjs
+          echo "gate time: $(( $(date +%s) - start )) s" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Memory after the run
+        if: always()
+        run: |
+          memory_pressure | tail -1 || true
+          vm_stat | head -12 || true
+          sysctl vm.swapusage || true
