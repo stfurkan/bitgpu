@@ -22,17 +22,24 @@ np.random.seed(0)
 WG = 64
 
 
-def dump(name, shader, params, inputs, expected, out_len, overrides=None, dispatch=None, out_len2=None):
+def dump(name, shader, params, inputs, expected, out_len, overrides=None, dispatch=None, out_len2=None, outs=None, sg=False):
+    """inputs: float arrays, or uint32 arrays (packed weights / token ids), bound in order.
+    outs: lengths of ALL outputs when there are several to compare; expected is then their
+    concatenation. sg: a subgroup kernel (the driver sets SG to the adapter's subgroup size)."""
     if dispatch is None:
         nwg = (out_len + WG - 1) // WG
         gx = min(nwg, 65535)
         dispatch = [gx, (nwg + gx - 1) // gx]
     case = {
         "name": name, "shader": shader, "params": params,
-        "inputs": [np.asarray(a, np.float32).ravel().tolist() for a in inputs],
+        "inputs": [({"u32": np.asarray(a).ravel().tolist()} if np.asarray(a).dtype == np.uint32 else np.asarray(a, np.float32).ravel().tolist()) for a in inputs],
         "expected": np.asarray(expected, np.float32).ravel().tolist(),
         "outLen": int(out_len), "dispatch": dispatch, "overrides": overrides or {},
     }
+    if outs:
+        case["outs"] = [int(o) for o in outs]
+    if sg:
+        case["sg"] = True
     if out_len2:
         case["outLen2"] = int(out_len2)
     json.dump(case, open(os.path.join(OUT, f"{name}.json"), "w"))
@@ -116,3 +123,133 @@ for hh in range(Ha):
 dump("attention", "attention_online.wgsl",
      [["u", Sa], ["u", Ha], ["u", KVa], ["u", Da], ["f", float(scale)], ["u", 0], ["u", 0], ["u", 0]],
      [qa2, ka2, va2], out, Sa * Ha * Da, overrides={"WGD": Da}, dispatch=[Sa * Ha, 1])
+
+
+# ───────────────────────── Ternary-Bonsai-2 kernels ─────────────────────────
+# Ternary weights: 2-bit codes, weight j of a row in bits (j % 16) * 2 of word j / 16, value
+# (code - 1) * scale with one f16 scale per `group` weights (ggml dequantize_row_q2_0 / pq2_0).
+def tern(N, K, group):
+    codes = np.random.randint(0, 3, (N, K)).astype(np.uint32)
+    codes[0, 5] = 3   # code 3 is +2 by the reference rule (ternary data never uses it; the kernel must not special-case it)
+    scales = (0.02 + 0.05 * np.random.rand(N, K // group)).astype(np.float16)
+    Wt = (codes.astype(np.float32) - 1.0) * np.repeat(scales.astype(np.float32), group, axis=1)
+    words = (codes.reshape(N, K // 16, 16).astype(np.uint64) << (2 * np.arange(16, dtype=np.uint64))).sum(-1).astype(np.uint32)
+    sc = scales.ravel()
+    if sc.size % 2:
+        sc = np.concatenate([sc, np.zeros(1, np.float16)])
+    return Wt, words.ravel(), np.frombuffer(sc.tobytes(), np.uint32).copy()
+
+
+def grid(n):
+    gx = min(n, 65535)
+    return [gx, (n + gx - 1) // gx]
+
+
+for group in (128, 64):   # PQ2_0 / PTQ1_0 and Q2_0
+    tag = f"g{group}"
+    # naive: 3 outputs
+    M, K, N0, N1, N2 = 3, 512, 24, 8, 8
+    Wt, words, sc = tern(N0 + N1 + N2, K, group)
+    x = np.random.randn(M, K).astype(np.float32)
+    y = x @ Wt.T
+    exp3 = np.concatenate([y[:, :N0].ravel(), y[:, N0:N0 + N1].ravel(), y[:, N0 + N1:].ravel()])
+    dump(f"t2_split_{tag}", "matmul_t2_split.wgsl", [["u", M], ["u", K], ["u", K // group], ["u", N0], ["u", N1], ["u", N2]],
+         [x, words, sc], exp3, M * (N0 + N1 + N2), overrides={"GROUP": group}, outs=[M * N0, M * N1, M * N2])
+    # multi-row: 13 rows from row 3 (8 rows per thread, a partly filled last group); rows < M0 stay 0
+    M, M0 = 13, 3
+    x = np.random.randn(M, K).astype(np.float32)
+    y = x @ Wt.T
+    y[:M0] = 0
+    exp3 = np.concatenate([y[:, :N0].ravel(), y[:, N0:N0 + N1].ravel(), y[:, N0 + N1:].ravel()])
+    dump(f"t2_split_mr8_{tag}", "matmul_t2_split_mr.wgsl", [["u", M], ["u", K], ["u", K // group], ["u", N0], ["u", N1], ["u", N2], ["u", M0], ["u", 0]],
+         [x, words, sc], exp3, 2 * (N0 + N1 + N2), overrides={"GROUP": group, "ROWS": 8}, outs=[M * N0, M * N1, M * N2])
+    # decode GEMVs (M = 1): subgroup and workgroup-reduction
+    x1 = np.random.randn(K).astype(np.float32)
+    y1 = Wt @ x1
+    exp3 = np.concatenate([y1[:N0], y1[N0:N0 + N1], y1[N0 + N1:]])
+    Nt = N0 + N1 + N2
+    for nm, shader, ov, sg in (("sg", "matmul_t2_split_sg.wgsl", {"GROUP": group}, True), ("wg", "matmul_t2_split_wg.wgsl", {"GROUP": group, "WG": 64}, False)):
+        dump(f"t2_split_{nm}_{tag}", shader, [["u", K], ["u", K // group], ["u", N0], ["u", N1], ["u", N2], ["u", Nt]],
+             [x1, words, sc], exp3, Nt, overrides=ov, dispatch=[Nt, 1], outs=[N0, N1, N2], sg=sg)
+    # residual-fused
+    N, M = 45, 5
+    Wt, words, sc = tern(N, K, group)
+    x = np.random.randn(M, K).astype(np.float32)
+    res = np.random.randn(M, N).astype(np.float32)
+    dump(f"t2_resid_{tag}", "matmul_t2_resid.wgsl", [["u", M], ["u", N], ["u", K], ["u", K // group], ["u", 0], ["u", 0]],
+         [x, words, sc, res], x @ Wt.T + res, M * N, overrides={"GROUP": group})
+    yr = x @ Wt.T + res
+    yr[:1] = 0   # M0 = 1: row 0 is not written
+    dump(f"t2_resid_mr4_{tag}", "matmul_t2_resid_mr.wgsl", [["u", M], ["u", N], ["u", K], ["u", K // group], ["u", 1], ["u", 0]],
+         [x, words, sc, res], yr, 1 * N, overrides={"GROUP": group, "ROWS": 4}, outs=[M * N])   # 4 rows = one thread group per column
+    r1 = np.random.randn(N).astype(np.float32)
+    nwg = (N + 3) // 4
+    dump(f"t2_resid_mr_sg_{tag}", "matmul_t2_resid_mr_sg.wgsl", [["u", N], ["u", K], ["u", K // group], ["u", nwg], ["u", 0], ["u", 0]],
+         [x1, words, sc, r1], Wt @ x1 + r1, N, overrides={"GROUP": group, "ROWS": 4}, dispatch=[nwg, 1], sg=True)
+    dump(f"t2_resid_wg_{tag}", "matmul_t2_resid_wg.wgsl", [["u", N], ["u", K], ["u", K // group], ["u", N], ["u", 0], ["u", 0]],
+         [x1, words, sc, r1], Wt @ x1 + r1, N, overrides={"GROUP": group, "WG": 64}, dispatch=[N, 1])
+    # embedding gather: one token, and a batch
+    V, Hh = 50, 384
+    Et, ewords, esc = tern(V, Hh, group)
+    ids = np.array([7, 49, 0, 23, 49], np.uint32)
+    dump(f"t2_gather_{tag}", "embed_gather_t2.wgsl", [["u", Hh], ["u", 1], ["u", 0], ["u", 0]], [ids, ewords, esc], Et[49], Hh,
+         overrides={"GROUP": group, "WG": 256}, dispatch=[1, 1])
+    dump(f"t2_gather_batch_{tag}", "embed_gather_t2_batch.wgsl", [["u", len(ids)], ["u", Hh], ["u", 0], ["u", 0]], [ids, ewords, esc], Et[ids], len(ids) * Hh,
+         overrides={"GROUP": group})
+
+# Hadamard rotation: y = H_B(D .* x) per B-element block, H the normalized natural-order
+# Sylvester matrix H[r][c] = (-1)^popcount(r & c) / sqrt(B) (llama.cpp load_tensors_hadamard).
+# The kernel runs it as one or two passes over the index bits; each pass is checked against its
+# own partial transform, and the two partials are asserted here to compose to the full matrix.
+def sylv(B):
+    r, c = np.indices((B, B))
+    par = np.vectorize(lambda v: bin(v).count("1") & 1)(r & c)
+    return np.where(par == 1, -1.0, 1.0)
+
+
+def hadamard_cases(tag, rows, Wd, B, inverse):
+    x = np.random.randn(rows, Wd)
+    D = np.where(np.random.rand(Wd) < 0.5, -1.0, 1.0)
+    R1 = min(B, 64)
+    R2 = B // R1
+    t = x if inverse else x * D
+    full = (t.reshape(rows, Wd // B, B) @ sylv(B).T / np.sqrt(B)).reshape(rows, Wd)
+    if inverse:
+        full = full * D          # embedding row: h = D .* H(z)
+    # pass 1: low bits, stride 1 (unnormalized unless it is the only pass)
+    u = (t.reshape(rows, Wd // R1, R1) @ sylv(R1).T).reshape(rows, Wd)
+    last1 = R2 == 1
+    exp1 = u / np.sqrt(B) * (D if inverse else 1.0) if last1 else u
+    fl1 = (0 if inverse else 1) | (2 if (inverse and last1) else 0)
+    dump(f"hadamard_{tag}_p1", "hadamard.wgsl", [["u", rows * Wd], ["u", Wd], ["u", R1], ["u", 1], ["u", fl1], ["f", float(1 / np.sqrt(B)) if last1 else 1.0], ["u", 0], ["u", 0]],
+         [x, D], exp1, rows * Wd)
+    if last1:
+        assert np.allclose(exp1, full)
+        return
+    # pass 2: high bits, stride 64, scale (and the output signs for the inverse)
+    v = np.einsum("ab,rgbl->rgal", sylv(R2), u.reshape(rows, Wd // B, R2, R1)).reshape(rows, Wd) / np.sqrt(B)
+    if inverse:
+        v = v * D
+    assert np.allclose(v, full), "two-pass Hadamard does not compose to the Sylvester matrix"
+    dump(f"hadamard_{tag}_p2", "hadamard.wgsl", [["u", rows * Wd], ["u", Wd], ["u", R2], ["u", R1], ["u", 2 if inverse else 0], ["f", float(1 / np.sqrt(B))], ["u", 0], ["u", 0]],
+         [u, D], v, rows * Wd)
+
+
+hadamard_cases("b512", 3, 1024, 512, False)       # 2B / 4B block, forward
+hadamard_cases("b512inv", 2, 1024, 512, True)     # embedding row (inverse)
+hadamard_cases("b4096", 1, 4096, 4096, False)     # 9B block
+hadamard_cases("b1024", 2, 2048, 1024, False)     # 27B block
+hadamard_cases("b64inv", 2, 256, 64, True)        # single pass, inverse (pre off, post on)
+hadamard_cases("b32", 2, 96, 32, False)           # single pass, forward
+
+# dense f32 matmul (the DeltaNet a/b projections: [value_heads, hidden])
+M, N, K = 6, 48, 320
+xd = np.random.randn(M, K).astype(np.float32)
+wd = (np.random.randn(N, K) * 0.05).astype(np.float32)
+dump("matmul_f32", "matmul_f32.wgsl", [["u", M], ["u", N], ["u", K], ["u", 0]], [xd, wd], xd @ wd.T, M * N)
+
+# value-head regroup: grouped[h + hd*(r + rep*k)] = tiled[h + hd*(k + nk*r)]
+rows, hd, nk, rep = 3, 32, 4, 3
+tiled = np.random.randn(rows, rep, nk, hd).astype(np.float32)            # tiled index = h + hd*(k + nk*r)
+grouped = tiled.transpose(0, 2, 1, 3)                                    # [rows, k, r, h] -> index h + hd*(r + rep*k)
+dump("gdn_regroup", "gdn_regroup.wgsl", [["u", rows * hd * nk * rep], ["u", hd], ["u", nk], ["u", rep]], [tiled], grouped, rows * hd * nk * rep)
