@@ -48,8 +48,11 @@ stream begins.
 - `binary` - a 1-bit linear layer. `{ kind, N, K, block: 128, bits: 2, lut: "tgt2", weight:
   <ref [N, K/8] u8>, scales: <ref [N, K/128] f32>, zp: <ref> }`. Each weight byte expands
   through `tgt2` to 8 sign bits ({-1,+1}); a column is `sum(x[k] * sign[k]) * scale[k/128]`.
-- `q2` - the 2-bit lm_head (`lm_head`). Same byte stream as the tied embedding; each byte
-  expands through `tgt2` to four 2-bit codes, dequantized `(code - zp) * scale`.
+- `q2` - the lm_head (`lm_head`), declared in the export as 2-bit codes: each byte expands
+  through `tgt2` to four 2-bit codes, dequantized `(code - zp) * scale`. In a 1-bit model only
+  two codes ever occur (one per weight bit), so the engine keeps the weights at 1 bit each on
+  the GPU and computes the same values. When the head is tied to the embedding (same weight and
+  scale ranges) it reads the embedding's GPU buffers and takes no memory of its own.
 - `q4` - the 4-bit input embedding (`embed_tokens`). `{ rows, cols, block: 128, bits: 4,
   lut: "tgt4", weight, scales, zp }`; rows are gathered and dequantized per prompt token.
 - `f32` - plain float tensors: RMSNorm gammas (`{ kind, weight: <ref> }`) and the baked RoPE
@@ -101,7 +104,8 @@ act, rope, tie_word_embeddings`. The engine validates what its kernels assume an
 otherwise: `act` must be `silu` (SwiGLU), `head_dim` <= 128, every quantized tensor's `block`
 must be 128, and a `q2` tensor's zero-points must be uniform (one value for the whole tensor;
 the q1 recipe always emits the 2-bit midpoint, 2; the engine reads the zp tensor and derives
-the value from it, so a non-uniform export fails at load instead of dequantizing wrong).
+the value from it, so a non-uniform export fails at load instead of dequantizing wrong). `luts.tgt2`
+must be a 1-bit table (exactly one 2-bit code per weight-bit value); anything else is refused.
 In practice that means **Qwen3-family models quantized with the onnx-community
 1-bit ("q1") recipe**. A different attention/MLP topology needs kernel work, not just a
 manifest.

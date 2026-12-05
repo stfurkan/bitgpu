@@ -14,8 +14,8 @@ contexts in less VRAM, conversation snapshots (save/restore across page reloads)
 optional rolling window with attention sinks for unbounded chats in fixed memory. Runs the
 fast subgroup path on Apple / NVIDIA /
 recent AMD and falls back to a workgroup-reduction path everywhere else WebGPU is available.
-Device limits are negotiated from the manifest, so the 8B's ~148 MiB lm_head binding is requested
-only when that model needs it and smaller models keep running at WebGPU's guaranteed minimums.
+Device limits are negotiated from the manifest: the dense models (1.7B, 4B, 8B) all run at WebGPU's
+guaranteed minimums, and the 27B's ~152 MiB lm_head binding is requested only for that model.
 
 **[DEMO](https://stfurkan.github.io/bitgpu/examples/chat.html)**: pick a model, let the weights
 stream once from the Hugging Face Hub, and chat with it on your own GPU.
@@ -593,7 +593,7 @@ known-good ids.
 The gate is model-parametric: `verify.html?model=<tag>` loads `examples/model-<tag>` against
 `test-fixtures/forward-<tag>`, and the headless driver automatically runs every staged variant.
 Committed fixture sets: `forward-1.7b` (1.7B, hidden 2048), `forward-4b` (4B, hidden 2560),
-`forward-8b` (8B, hidden 4096, untied lm_head, raised device limits), plus the GGUF-container
+`forward-8b` (8B, hidden 4096, untied lm_head), plus the GGUF-container
 twins `forward-{1.7b,4b,8b}-gguf` (q1_0 de-interleave, tied and untied, three synthesized-rope
 configurations) - so engine changes are checked against three geometries and both containers; stage
 the extra weights with `ln -s /path/to/bonsai-<size> examples/model-<size>`. The chat-layer checks need

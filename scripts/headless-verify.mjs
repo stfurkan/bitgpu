@@ -132,6 +132,13 @@ try {
     console.log(`\n===== ${url} =====`)
     const page = await browser.newPage()
     page.on('pageerror', (e) => console.log('[pageerror]', e.message))
+    // A WebGPU validation error (e.g. a binding over the negotiated limit) does not throw: the
+    // engine logs it and the kernel is skipped. Any such message fails the run.
+    let gpuErrors = 0
+    page.on('console', (m) => {
+      if (!m.text().includes('uncaptured WebGPU error')) return
+      if (gpuErrors++ < 5) console.log('[gpu error]', m.text())
+    })
     await page.goto(url, { waitUntil: 'load', timeout: 30000 })
     const gpu = await page.evaluate(async () => {
       if (!navigator.gpu) return 'NO navigator.gpu'
@@ -160,6 +167,10 @@ try {
     const transcript = await page.evaluate(() => document.getElementById('out').textContent)
     console.log(transcript)
     if (!/PACKAGE OK/.test(transcript)) allOk = false
+    if (gpuErrors) {
+      console.log(`${gpuErrors} WebGPU validation error(s) during the run`)
+      allOk = false
+    }
     await page.close()
   }
 } finally {

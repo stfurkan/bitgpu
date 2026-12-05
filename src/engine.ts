@@ -35,7 +35,6 @@ interface GpuWeight {
   buf?: GPUBuffer
   sign?: GPUBuffer
   scales?: GPUBuffer
-  codes?: GPUBuffer
   N?: number
   K?: number
   nb?: number
@@ -43,6 +42,9 @@ interface GpuWeight {
   N1?: number
   N2?: number
   zp?: number
+  /** 1-bit head dequant: a 0 bit is `lo`, a 1 bit is `hi` (see matmul_b1_sg.wgsl) */
+  lo?: number
+  hi?: number
 }
 
 interface RawGenResult {
@@ -81,7 +83,7 @@ interface EngineInternal extends Engine {
 
 type TypedArrayCtor = Float32ArrayConstructor | Uint8ArrayConstructor | Uint16ArrayConstructor
 const VIEW: Record<string, TypedArrayCtor> = { FLOAT: Float32Array, UINT8: Uint8Array, FLOAT16: Uint16Array }
-const WGSLS = ['matmul_split', 'matmul_resid', 'matmul_q2', 'rope', 'swiglu', 'copy']
+const WGSLS = ['matmul_split', 'matmul_resid', 'matmul_b1', 'rope', 'swiglu', 'copy']
 const DEFAULT_MAX_SEQ = 2048
 const PREFILL_SEG = 256 // prefill segment length; see runPrefill for why prefills are segmented
 // The hybrid recurrence scan is sub-chunked so its running state flushes through the f32 state
@@ -347,6 +349,37 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
   // are deferred VALIDATION errors, which no out-of-memory scope ever catches).
   const DEFAULT_BINDING = 134217728 // maxStorageBufferBindingSize guaranteed minimum (128 MiB)
   const DEFAULT_BUFFER = 268435456 // maxBufferSize guaranteed minimum (256 MiB)
+  if (manifest.luts.tgt2.src !== 'aux')
+    throw new Error('bitgpu: luts.tgt2 must live in the aux file (the streaming loader needs it before the weights arrive)')
+  // tgt2 expands a weight byte to eight 2-bit codes. Every kernel consumes the weights as 1 bit
+  // each (the code's high bit), so the table must describe a 1-bit recipe: exactly one code value
+  // per bit value. Derive the byte -> 8-sign-bits table and the two code values, and refuse a
+  // table that carries more than one bit per weight instead of silently dropping the rest.
+  const signTable = new Uint8Array(256)
+  const codeOf = [-1, -1] // the 2-bit code a 0 bit / a 1 bit stands for
+  {
+    const tgt2 = readU8(manifest.luts.tgt2) // load-time only
+    for (let b = 0; b < 256; b++) {
+      let bits = 0
+      for (let j = 0; j < 8; j++) {
+        const code = (tgt2[2 * b + (j >> 2)] >> (2 * (j & 3))) & 3
+        const bit = code >> 1
+        if (codeOf[bit] < 0) codeOf[bit] = code
+        else if (codeOf[bit] !== code) throw new Error('bitgpu: luts.tgt2 is not a 1-bit table (more than two distinct 2-bit codes); this engine runs 1-bit weights only')
+        bits |= bit << j
+      }
+      signTable[b] = bits
+    }
+  }
+  // Packed weight bytes are usually already LSB-first sign bits (true for the GGUF Q1_0 and the
+  // onnx-community q1 exports); then a stored byte IS its sign byte and tables can be shared.
+  const signIdentity = signTable.every((v, b) => v === b)
+  const sameRef = (a?: Ref, b?: Ref): boolean => !!a && !!b && a.src === b.src && a.off === b.off && a.len === b.len
+  // Tied lm_head: its weight and scale bytes are the embedding's. With identity sign bytes the
+  // embedding's GPU buffers already hold exactly what the head kernel reads, so the head binds
+  // them and owns no memory. (Container tensors carry the same synthesized planar refs for the
+  // same region, so one comparison covers both containers.)
+  const headShared = signIdentity && sameRef(T.lm_head?.weight, T.embed_tokens.weight) && sameRef(T.lm_head?.scales, T.embed_tokens.scales)
   let needBind = 0 // largest single storage buffer/binding the loader will create
   let weightBytes = 0 // total weight VRAM, for the OOM message
   const track = (bytes: number): void => {
@@ -356,7 +389,8 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
   }
   for (const t of Object.values(T)) {
     if (t.kind === 'q2') {
-      track(t.weight!.len * 2) // q2 codes expand 1 -> 2 bytes at load (wireQ2)
+      if (headShared) continue // bound to the embedding's buffers (tracked below)
+      track(t.weight!.len) // 1 bit per weight
       track(t.scales!.len)
     } else if (t.kind === 'f32' && t.weight) track(t.weight.len)
   }
@@ -440,11 +474,12 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
   const ROWS_MR = 4 // output rows per workgroup in the multi-row GEMV
   const specs: Array<[string, Record<string, number>?]> = [...WGSLS.map((n): [string] => [n]), ['matmul_split_tiled'], ['matmul_resid_tiled'], ['argmax'], ['embed_gather'], ['embed_gather_batch'], ['sampler_penalty'], ['argmax_masked'], ['logsumexp'], ['sampler_sigma']]
   if (useSG) {
-    for (const n of ['rmsnorm_sg', 'attention_sg', 'matmul_split_sg', 'matmul_q2_sg', 'rmsnorm_rope_sg']) specs.push([n, { SG: sgMax }])
-    for (const n of ['matmul_split_sm', 'matmul_resid_sm', 'matmul_q2_sm']) specs.push([n, { SG: sgMax }]) // small-batch (M=2..9) verify-pass GEMVs
+    for (const n of ['rmsnorm_sg', 'attention_sg', 'matmul_split_sg', 'rmsnorm_rope_sg']) specs.push([n, { SG: sgMax }])
+    specs.push(['matmul_b1_sg', { SG: sgMax, ROWS: ROWS_MR }])
+    for (const n of ['matmul_split_sm', 'matmul_resid_sm', 'matmul_b1_sm']) specs.push([n, { SG: sgMax }]) // small-batch (M=2..9) verify-pass GEMVs
     for (const n of ['matmul_resid_mr_sg', 'matmul_swiglu_mr_sg']) specs.push([n, { SG: sgMax, ROWS: ROWS_MR }])
   } else {
-    for (const n of ['matmul_split_wg', 'matmul_resid_wg', 'matmul_q2_wg', 'rmsnorm_wg']) specs.push([n, { WG: WG_NS }])
+    for (const n of ['matmul_split_wg', 'matmul_resid_wg', 'matmul_b1_wg', 'rmsnorm_wg']) specs.push([n, { WG: WG_NS }])
     specs.push(['attention_wg']) // fixed 64-thread workgroup (per-thread acc covers head_dim <= 128)
   }
   if (kv16) {
@@ -645,20 +680,9 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
     cacheLen = 0
   }
 
-  if (manifest.luts.tgt2.src !== 'aux')
-    throw new Error('bitgpu: luts.tgt2 must live in the aux file (the streaming loader needs it before the weights arrive)')
-  const tgt2 = readU8(manifest.luts.tgt2) // load-time only (sign table + q2 expansion); not captured by any closure
-  const signTable = new Uint8Array(256)
-  for (let b = 0; b < 256; b++) {
-    let bits = 0
-    for (let j = 0; j < 8; j++) bits |= ((((tgt2[2 * b + (j >> 2)] >> (2 * (j & 3))) & 3) >> 1) & 1) << j
-    signTable[b] = bits
-  }
-
   // ---- streaming weight loader ----
   // Every data-file tensor is wired as a ROUTE: a byte range of the file feeding a GPU buffer
-  // (optionally through a per-byte transform: the binary sign table, or the 1->2 q2 code
-  // expansion) and/or a CPU array. The file then streams through the routes in ONE sequential
+  // (optionally through a per-byte transform: the binary sign table) and/or a CPU array. The file then streams through the routes in ONE sequential
   // pass, so the ~290MB download never exists in memory at once. (The old path materialized the
   // whole file plus an expanded lm_head transient: a CPU peak that read as "loads fine, then the
   // OS kills the tab at the first keyboard" on phones.) aux-file refs are tiny and feed the same
@@ -712,23 +736,9 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
       for (let i = 0; i < b.length; i++) o[i] = signTable[b[i]]
       push(o)
     }
-  const xfQ2 =
-    (push: (b: Uint8Array) => void) =>
-    (b: Uint8Array): void => {
-      const o = new Uint8Array(b.length * 2)
-      for (let i = 0; i < b.length; i++) {
-        o[2 * i] = tgt2[2 * b[i]]
-        o[2 * i + 1] = tgt2[2 * b[i] + 1]
-      }
-      push(o)
-    }
   const wireSign = (ref: Ref, buf: GPUBuffer, base = 0): void => {
     const s = gpuSink(buf, base)
     wire(ref, xfSign(s.push), s.finish)
-  }
-  const wireQ2 = (ref: Ref, buf: GPUBuffer): void => {
-    const s = gpuSink(buf, 0)
-    wire(ref, xfQ2(s.push), s.finish)
   }
   // f16 -> f32, exact (every f16 value is exactly representable in f32)
   const f16f32 = (h: number): number => {
@@ -793,18 +803,26 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
   const zpChecks: Array<() => void> = []
   for (const [name, t] of Object.entries(T)) {
     if (t.kind === 'q2') {
-      const codes = gbuf(t.weight!.len * 2) // 1 byte of q2 data expands to 2 code bytes
-      const scales = gbuf(t.scales!.len)
-      if (t.q1_0) {
-        const cs = gpuSink(codes, 0)
-        const ss = gpuSink(scales, 0)
-        wireQ10(t.q1_0, xfQ2(cs.push), cs.finish, ss.push, ss.finish)
-      } else {
-        wireQ2(t.weight!, codes)
-        wireRaw(t.scales!, scales)
+      // The lm_head: 1 bit per weight on the GPU, in sign-byte layout (see matmul_b1_sg.wgsl).
+      // A tied head's buffers are the embedding's and are attached once those exist (below).
+      let sign: GPUBuffer | undefined
+      let scales: GPUBuffer | undefined
+      if (!headShared) {
+        sign = gbuf(t.weight!.len)
+        scales = gbuf(t.scales!.len)
+        if (t.q1_0) {
+          const ws = gpuSink(sign, 0)
+          const ss = gpuSink(scales, 0)
+          wireQ10(t.q1_0, xfSign(ws.push), ws.finish, ss.push, ss.finish)
+        } else {
+          wireSign(t.weight!, sign)
+          wireRaw(t.scales!, scales)
+        }
       }
-      const w: GpuWeight = { N: t.N!, K: t.K!, nb: t.K! / 128, zp: 2, codes, scales }
-      // The q2 kernels take ONE zero-point for the whole tensor (a uniform, not a per-block
+      // a weight is (code - zp) for the code its bit stands for
+      const dequant = (zp: number): { lo: number; hi: number } => ({ lo: codeOf[0] - zp, hi: codeOf[1] - zp })
+      const w: GpuWeight = { N: t.N!, K: t.K!, nb: t.K! / 128, zp: 2, sign, scales, ...dequant(2) }
+      // The head kernels take ONE zero-point for the whole tensor (a uniform, not a per-block
       // buffer read in the hottest GEMV): the q1 recipe always emits the 2-bit midpoint. Read
       // the manifest's zp tensor and derive the scalar from it, failing loudly on a non-uniform
       // export instead of silently dequantizing with the wrong zero-points.
@@ -813,10 +831,11 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
         zpChecks.push(() => {
           const b0 = zpBytes[0]
           for (let i = 1; i < zpBytes.length; i++)
-            if (zpBytes[i] !== b0) throw new Error(`bitgpu: tensor ${name} has non-uniform 2-bit zero-points (the q2 kernels assume one zp for the whole tensor)`)
+            if (zpBytes[i] !== b0) throw new Error(`bitgpu: tensor ${name} has non-uniform 2-bit zero-points (the lm_head kernels assume one zp for the whole tensor)`)
           const zp = b0 & 3
-          if (b0 !== zp * 0b01010101) throw new Error(`bitgpu: tensor ${name} has non-uniform 2-bit zero-points within a byte (the q2 kernels assume one zp for the whole tensor)`)
+          if (b0 !== zp * 0b01010101) throw new Error(`bitgpu: tensor ${name} has non-uniform 2-bit zero-points within a byte (the lm_head kernels assume one zp for the whole tensor)`)
           w.zp = zp
+          Object.assign(w, dequant(zp))
         })
       }
       W[name] = w
@@ -906,6 +925,10 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
     embZpG = wireGpu(T.embed_tokens.zp!)
   }
   const tgt4G = wireGpu(manifest.luts.tgt4)
+  if (headShared) {
+    W.lm_head.sign = embWqG
+    W.lm_head.scales = embScalesG
+  }
   let cosCache: Float32Array
   let sinCache: Float32Array
   if (T.cos_cache) {
@@ -1615,18 +1638,17 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
   }
   function lmHead(pass: GPUComputePassEncoder, fn: GPUBuffer, M: number, out: GPUBuffer): void {
     const lm = W.lm_head
-    if (useSG && M === 1) {
-      const gx = Math.min(lm.N!, 65535)
-      runWG(pass, 'matmul_q2_sg', [['u', lm.N!], ['u', lm.K!], ['u', lm.nb!], ['u', lm.zp!], ['u', gx], ['u', 0]], [fn, lm.codes!, lm.scales!], [out], gx, Math.ceil(lm.N! / gx))
-    } else if (M === 1) {
-      const gx = Math.min(lm.N!, 65535) // no-subgroup decode: workgroup-reduction 2-bit GEMV
-      runWG(pass, 'matmul_q2_wg', [['u', lm.N!], ['u', lm.K!], ['u', lm.nb!], ['u', lm.zp!], ['u', gx], ['u', 0]], [fn, lm.codes!, lm.scales!], [out], gx, Math.ceil(lm.N! / gx))
-    } else if (useSG && M === SMALLM) {
-      const gx = Math.min(lm.N!, 65535) // small-batch 2-bit GEMV: the code stream read once for all M rows
-      runWG(pass, 'matmul_q2_sm', [['u', lm.N!], ['u', lm.K!], ['u', lm.nb!], ['u', lm.zp!], ['u', gx], ['u', M]], [fn, lm.codes!, lm.scales!], [out], gx, Math.ceil(lm.N! / gx))
-    } else {
-      run(pass, 'matmul_q2', [['u', M], ['u', lm.N!], ['u', lm.K!], ['u', lm.nb!], ['u', 128], ['u', lm.zp!]], [fn, lm.codes!, lm.scales!], out, M * lm.N!)
+    const ins = [fn, lm.sign!, lm.scales!]
+    // the three GEMV kernels take [N, K, nb, gridX, lo, hi, M]; `rows` vocab rows per workgroup
+    const gemv = (name: string, m: number, rows = 1): void => {
+      const nwg = Math.ceil(lm.N! / rows)
+      const gx = Math.min(nwg, 65535)
+      runWG(pass, name, [['u', lm.N!], ['u', lm.K!], ['u', lm.nb!], ['u', gx], ['f', lm.lo!], ['f', lm.hi!], ['u', m], ['u', 0]], ins, [out], gx, Math.ceil(nwg / gx))
     }
+    if (useSG && M === 1) gemv('matmul_b1_sg', 0, ROWS_MR)
+    else if (M === 1) gemv('matmul_b1_wg', 0) // no-subgroup decode: workgroup-reduction GEMV
+    else if (useSG && M === SMALLM) gemv('matmul_b1_sm', M) // small batch: the weights read once for all M rows
+    else run(pass, 'matmul_b1', [['u', M], ['u', lm.N!], ['u', lm.K!], ['u', lm.nb!], ['u', 128], ['f', lm.lo!], ['f', lm.hi!], ['u', 0]], ins, out, M * lm.N!)
   }
 
   function stack(enc: GPUCommandEncoder, h: GPUBuffer, S: number, posBase: number): { fn: GPUBuffer; layer0: GPUBuffer | null } {

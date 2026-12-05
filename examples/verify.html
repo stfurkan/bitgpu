@@ -87,7 +87,7 @@
       log('\nin-context per-kernel breakdown...');
       const groups = {
         'layer matmul': ['matmul_split_sg', 'matmul_resid_mr_sg', 'matmul_swiglu_mr_sg', 'matmul_split_wg', 'matmul_resid_wg'],
-        'lm_head': ['matmul_q2_sg', 'matmul_q2', 'matmul_q2_wg'],
+        'lm_head': ['matmul_b1_sg', 'matmul_b1', 'matmul_b1_wg'],
         attention: ['attention_sg', 'attention_cache'],
         'norm+rope': ['rmsnorm_rope_sg', 'rope'],
         rmsnorm: ['rmsnorm_sg', 'rmsnorm'],
@@ -939,7 +939,7 @@
       log(`timestamp-query: ${cap.timestampQuery ? 'AVAILABLE (true GPU time)' : 'UNAVAILABLE (CPU wall-clock fallback)'}\n`);
       const groups = {
         'layer matmul': ['matmul_split_sg', 'matmul_resid_mr_sg', 'matmul_swiglu_mr_sg', 'matmul_split_wg', 'matmul_resid_wg'],
-        'lm_head': ['matmul_q2_sg', 'matmul_q2', 'matmul_q2_wg'],
+        'lm_head': ['matmul_b1_sg', 'matmul_b1', 'matmul_b1_wg'],
         attention: ['attention_sg', 'attention_cache'],
         'norm+rope': ['rmsnorm_rope_sg', 'rope'],
         rmsnorm: ['rmsnorm_sg', 'rmsnorm'],
