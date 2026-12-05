@@ -1,6 +1,6 @@
 // Fused binary matmul writing to up to 3 output buffers (qkv or gate/up in one dispatch).
 // Weights for the outputs are concatenated along N (rows N0 | N1 | N2). One thread per
-// output column n routes its result to out0/out1/out2 by range. Vectorized like matmul_binary_vec4.
+// output column n routes its result to out0/out1/out2 by range. Activations are read as vec4 and dotted 4 weights at a time.
 struct Params { M: u32, K: u32, nb: u32, N0: u32, N1: u32, N2: u32 };
 
 @group(0) @binding(0) var<uniform> p: Params;
