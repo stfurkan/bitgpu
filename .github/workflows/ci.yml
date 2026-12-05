@@ -30,7 +30,11 @@ jobs:
       - run: npm run check:publish
       # The full GPU bit-exactness gate (npm run verify:headless) needs the multi-GB model
       # weights; run it locally before every release (see README). The weight-free GPU
-      # gates run in CI below (gpu-smoke).
+      # gates run in CI below (gpu-smoke). The real-Safari gate (npm run test:safari) is local
+      # too: Safari on the hosted macOS runners finds no WebGPU adapter (tried 2026-12-05, Safari
+      # 27.2: "No suitable WebGPU adapter was found"), so it cannot run here. The time-sized
+      # submission logic it guards is still exercised in gpu-smoke: test:hybrid forces the WebKit
+      # time budget in Chrome.
 
   gpu-smoke:
     # Real-WebGPU smoke on the hosted Apple silicon runners: the macOS VMs expose Metal,
@@ -57,39 +61,3 @@ jobs:
       - run: npm ci --ignore-scripts
       - run: npm run test:kernels
       - run: npm run test:hybrid
-
-  safari-smoke:
-    # The built engine in the real Safari (safaridriver) on the real Bonsai-1.7B (~250 MB, downloaded
-    # from the Hugging Face Hub once and cached): a long prompt with default settings. Chrome
-    # cannot stand in for this - WebKit crashes its GPU process when one command buffer is still
-    # running 3 s after commit, which broke long prompts in 0.19.2 (see scripts/verify-safari.mjs).
-    # If this job fails with "navigator.gpu is missing", the runner image's Safari has no WebGPU:
-    # an image problem, not an engine regression.
-    runs-on: macos-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version-file: .node-version
-          cache: npm
-      - run: npm ci --ignore-scripts
-      # The weights are fetched once and cached, with retries: a release gate must not hang on a
-      # single unretried 250 MB stream.
-      - name: Cache the model weights
-        id: weights
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/bitgpu-models
-          key: bonsai-1.7b-q1_0-gguf-v1
-      - name: Download the model weights
-        if: steps.weights.outputs.cache-hit != 'true'
-        run: |
-          mkdir -p ~/bitgpu-models
-          curl -fSL --retry 3 --retry-delay 5 -o ~/bitgpu-models/Bonsai-1.7B-Q1_0.gguf https://huggingface.co/prism-ml/Bonsai-1.7B-gguf/resolve/main/Bonsai-1.7B-Q1_0.gguf
-      - name: Allow Safari remote automation
-        run: sudo safaridriver --enable
-      - name: Safari gate
-        run: BITGPU_MODEL_DIR="$HOME/bitgpu-models" npm run test:safari

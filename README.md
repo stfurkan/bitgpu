@@ -556,7 +556,8 @@ npm run test:27b                             # LIVE Bonsai-27B gate: streams the
                                              #   only exists at ~31.5 MB/token). Run before releases touching the hybrid.
 npm run test:safari                          # the real Safari via safaridriver: a long prompt on the real Bonsai-1.7B with
                                              #   default settings (WebKit kills GPU jobs that run 3 s - Chrome gates cannot
-                                             #   see that). Needs Safari 26+ and "Allow remote automation"; also runs in CI.
+                                             #   see that). Needs Safari 26+ and "Allow remote automation". Local only (Safari
+                                             #   on hosted CI Macs has no WebGPU adapter): run before every release.
 ```
 
 Or serve the repo root (`python3 -m http.server 8000`) and open
@@ -583,22 +584,20 @@ engine's greedy continuation as `known_good` in that set's `params.json`.
 ### Releasing
 
 Publishing runs through GitHub Actions with npm trusted publishing (OIDC + provenance, no token).
-After the GPU gate passes locally: bump `version` in package.json, commit, then
+After the GPU gate (`verify:headless`) and the Safari gate (`test:safari`) pass locally: bump `version` in package.json, commit, then
 
 ```sh
 git tag v0.1.1 && git push origin main v0.1.1
 ```
 
-The release workflow then runs four jobs, each holding only the permission it needs:
+The release workflow then runs three jobs, each holding only the permission it needs:
 
 1. `gpu-smoke` - the two weight-free real-GPU gates (`test:kernels`, `test:hybrid`) on a hosted
    Mac runner, on the tagged commit.
-2. `safari-smoke` - the real-Safari gate (`test:safari`) on a hosted Mac runner, on the tagged
-   commit.
-3. `publish` - re-runs the CPU checks, verifies the tag matches the package version, and
-   publishes. It waits for both smoke jobs and for a reviewer's approval on the `npm-release`
+2. `publish` - re-runs the CPU checks, verifies the tag matches the package version, and
+   publishes. It waits for `gpu-smoke` and for a reviewer's approval on the `npm-release`
    environment (Actions tab -> the run -> Review deployments).
-4. `github-release` - creates the matching GitHub Release.
+3. `github-release` - creates the matching GitHub Release.
 
 To rehearse without publishing, run the workflow manually (Actions tab -> Release -> Run
 workflow): it does everything except the publish and the GitHub Release. Actions are pinned to
