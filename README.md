@@ -515,7 +515,7 @@ load, prefill, and decode.
 ## Development
 
 ```sh
-npm run gen:shaders   # inline shaders/*.wgsl -> src/shaders.generated.ts
+npm run gen:shaders   # inline shaders/*.wgsl (+ generated f16 variants) -> src/shaders.generated.ts
 npm run build         # tsdown -> dist (ESM + .d.ts)
 npm run typecheck
 npm run test:sampler  # sampler parity vs transformers.js v4.2.0
@@ -619,7 +619,11 @@ The npm Trusted Publisher entry is tied to this repo, the file name `release.yml
 `npm-release` environment - renaming any of them breaks publishing.
 
 The WGSL kernels live in `shaders/` and are inlined into the bundle at build time (no runtime
-`fetch`). `scripts/gen-shaders.ts` does the inlining.
+`fetch`). `scripts/gen-shaders.ts` does the inlining. It also generates the two families that
+differ from a base kernel only in a storage type - the f16 K/V cache (`_kv16`) and f16 decode
+activations (`_af16`) - by re-pointing the base's `alias kv_t = f32;` / `alias act_t = f32;`
+line; the generated WGSL is written to `shaders/.generated/` for reading, and
+`npm run test:kernels` runs every generated kernel against its base.
 
 ## License
 

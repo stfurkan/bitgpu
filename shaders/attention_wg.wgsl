@@ -5,12 +5,13 @@
 // with conversation length and prefill attention was latency-bound. Mirrors attention_sg with
 // subgroupAdd swapped for the shared-memory reduction. Fixed workgroup of 64: the per-thread
 // accumulator covers head_dim <= 128 (enforced at manifest validation) in 2 strides.
+alias kv_t = f32; // K/V cache storage type; the _kv16 variant (scripts/gen-shaders.ts) stores f16
 struct Params { S: u32, H: u32, KV: u32, D: u32, posBase: u32, Ltot: u32 };
 
 @group(0) @binding(0) var<uniform> p: Params;
 @group(0) @binding(1) var<storage, read> q: array<f32>;        // [S, H, D]
-@group(0) @binding(2) var<storage, read> Kc: array<f32>;       // [Ltot, KV, D]
-@group(0) @binding(3) var<storage, read> Vc: array<f32>;       // [Ltot, KV, D]
+@group(0) @binding(2) var<storage, read> Kc: array<kv_t>;      // [Ltot, KV, D]
+@group(0) @binding(3) var<storage, read> Vc: array<kv_t>;      // [Ltot, KV, D]
 @group(0) @binding(4) var<storage, read_write> out: array<f32>; // [S, H, D]
 var<workgroup> red: array<f32, 64>;
 
@@ -36,7 +37,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
     var part = 0.0;
     for (var t = 0u; t < 2u; t = t + 1u) {
       let d = tid + t * 64u;
-      if (d < p.D) { part = part + q[qb + d] * Kc[kb + d]; }
+      if (d < p.D) { part = part + q[qb + d] * f32(Kc[kb + d]); }
     }
     red[tid] = part;
     workgroupBarrier();
@@ -52,7 +53,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
     l = l * corr + w;
     for (var t = 0u; t < 2u; t = t + 1u) {
       let d = tid + t * 64u;
-      if (d < p.D) { acc[t] = acc[t] * corr + w * Vc[kb + d]; }
+      if (d < p.D) { acc[t] = acc[t] * corr + w * f32(Vc[kb + d]); }
     }
     m = mnew;
   }

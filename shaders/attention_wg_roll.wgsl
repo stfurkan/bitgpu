@@ -3,12 +3,13 @@
 // attention_wg.wgsl: the ONLY differences are the shared-memory K stage (kk) - the rotate
 // partner d±D/2 may live in another thread's stride - and the rotation in the score loop,
 // written as `k*cos + rot*sin` with the same operand order as rmsnorm_rope_sg.
+alias kv_t = f32; // K/V cache storage type; the _kv16 variant (scripts/gen-shaders.ts) stores f16
 struct Params { S: u32, H: u32, KV: u32, D: u32, posBase: u32, Ltot: u32 };
 
 @group(0) @binding(0) var<uniform> p: Params;
 @group(0) @binding(1) var<storage, read> q: array<f32>;        // [S, H, D] (roped, cache-relative)
-@group(0) @binding(2) var<storage, read> Kc: array<f32>;       // [Ltot, KV, D] UNROPED
-@group(0) @binding(3) var<storage, read> Vc: array<f32>;       // [Ltot, KV, D]
+@group(0) @binding(2) var<storage, read> Kc: array<kv_t>;      // [Ltot, KV, D] UNROPED
+@group(0) @binding(3) var<storage, read> Vc: array<kv_t>;      // [Ltot, KV, D]
 @group(0) @binding(4) var<storage, read> cosT: array<f32>;     // [positions, D/2]
 @group(0) @binding(5) var<storage, read> sinT: array<f32>;     // [positions, D/2]
 @group(0) @binding(6) var<storage, read_write> out: array<f32>; // [S, H, D]
@@ -37,7 +38,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
     let kb = (j * p.KV + kvh) * p.D;
     for (var t = 0u; t < 2u; t = t + 1u) {
       let d = tid + t * 64u;
-      if (d < p.D) { kk[d] = Kc[kb + d]; }
+      if (d < p.D) { kk[d] = f32(Kc[kb + d]); }
     }
     workgroupBarrier();
     var part = 0.0;
@@ -64,7 +65,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
     l = l * corr + w;
     for (var t = 0u; t < 2u; t = t + 1u) {
       let d = tid + t * 64u;
-      if (d < p.D) { acc[t] = acc[t] * corr + w * Vc[kb + d]; }
+      if (d < p.D) { acc[t] = acc[t] * corr + w * f32(Vc[kb + d]); }
     }
     m = mnew;
   }

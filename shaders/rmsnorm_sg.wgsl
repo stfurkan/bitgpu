@@ -4,12 +4,13 @@
 // subgroup size at pipeline creation; requires workgroup_size == subgroup size.
 enable subgroups;
 override SG: u32 = 32u;
+alias act_t = f32; // output type; the _af16 variant (scripts/gen-shaders.ts) feeds the f16-activation matmuls
 struct Params { R: u32, D: u32, eps: f32, _pad: u32 };
 
 @group(0) @binding(0) var<uniform> p: Params;
 @group(0) @binding(1) var<storage, read> x: array<f32>;
 @group(0) @binding(2) var<storage, read> gamma: array<f32>;
-@group(0) @binding(3) var<storage, read_write> y: array<f32>;
+@group(0) @binding(3) var<storage, read_write> y: array<act_t>;
 
 @compute @workgroup_size(SG)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(subgroup_invocation_id) lane: u32) {
@@ -20,5 +21,5 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(subgroup_invocation_id) l
   for (var i = lane; i < p.D; i = i + SG) { let v = x[base + i]; s = s + v * v; }
   let total = subgroupAdd(s);                 // sum across the subgroup, broadcast to all lanes
   let inv = inverseSqrt(total / f32(p.D) + p.eps);
-  for (var i = lane; i < p.D; i = i + SG) { y[base + i] = x[base + i] * inv * gamma[i]; }
+  for (var i = lane; i < p.D; i = i + SG) { y[base + i] = act_t(x[base + i] * inv * gamma[i]); }
 }

@@ -2,12 +2,17 @@
 // column; lanes split the K dimension and reduce with subgroupAdd (register-only, no barriers).
 // Cuts each matmul's latency ~SG-fold vs one-thread-per-output (the real decode bottleneck:
 // kernels run at full latency in the dependent chain). Routes to out0/out1/out2 by range (qkv / gate-up).
+// The activation x may be f16 (act_t): the per-group dot then runs in f16 and is widened before
+// the scale, so the accumulation stays f32. Weights and outputs do not change type.
 enable subgroups;
 override SG: u32 = 32u;
+alias act_t = f32; // activation type; the _af16 variant (scripts/gen-shaders.ts) uses f16
+const NEG: act_t = -1.0; // a 0 sign bit
+const POS: act_t = 1.0; //  a 1 sign bit
 struct Params { K: u32, nb: u32, N0: u32, N1: u32, N2: u32, gridX: u32 };
 
 @group(0) @binding(0) var<uniform> p: Params;
-@group(0) @binding(1) var<storage, read> x: array<vec4<f32>>;   // [K/4]
+@group(0) @binding(1) var<storage, read> x: array<vec4<act_t>>; // [K/4]
 @group(0) @binding(2) var<storage, read> signbits: array<u32>;  // [N0+N1+N2, K/32]
 @group(0) @binding(3) var<storage, read> scales: array<u32>;    // [N0+N1+N2, nb] packed f16
 @group(0) @binding(4) var<storage, read_write> out0: array<f32>;
@@ -32,9 +37,9 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(subgroup_invocation_id) l
     let k = gi * 4u;
     let word = signbits[wRow + (k >> 5u)];
     let bits4 = (word >> (k & 31u)) & 0xfu;
-    let sv = vec4<f32>(select(-1.0, 1.0, (bits4 & 1u) != 0u), select(-1.0, 1.0, (bits4 & 2u) != 0u),
-                       select(-1.0, 1.0, (bits4 & 4u) != 0u), select(-1.0, 1.0, (bits4 & 8u) != 0u));
-    acc = acc + dot(x[gi], sv) * scale_at(sbase + (k / 128u));
+    let sv = vec4<act_t>(select(NEG, POS, (bits4 & 1u) != 0u), select(NEG, POS, (bits4 & 2u) != 0u),
+                         select(NEG, POS, (bits4 & 4u) != 0u), select(NEG, POS, (bits4 & 8u) != 0u));
+    acc = acc + f32(dot(x[gi], sv)) * scale_at(sbase + (k / 128u));
   }
   let total = subgroupAdd(acc);
   if (lane == 0u) {

@@ -1,6 +1,11 @@
-// Per-kernel WebGPU validation for the Qwen3.5 hybrid kernels: runs each shaders/<file>.wgsl
-// against the numpy-oracle cases (tools/gen-kernel-cases.py -> .kernel-cases/*.json) headlessly
-// and reports max|Δ| / cosine vs expected. Isolates each kernel before the end-to-end gate.
+// Per-kernel WebGPU validation, headless. Isolates each kernel before the end-to-end gate.
+//
+// 1. Oracle cases: the Qwen3.5 hybrid kernels run against numpy-oracle cases
+//    (tools/gen-kernel-cases.py -> .kernel-cases/*.json); reports max|Δ| / cosine vs expected.
+// 2. Generated variants: every kernel scripts/gen-shaders.ts generates from a base kernel
+//    (shaders/.generated/, the _kv16 and _af16 families) runs on the same random inputs as its
+//    base. A variant that only changes how a buffer is STORED must reproduce the base exactly on
+//    the f16-rounded values; one that computes in f16 must stay within f16 rounding of it.
 // Binding convention (matches bitgpu shaders): 0 = Params uniform, 1..k = input storage (read),
 // k+1 = output storage (read_write). Needs system Chrome + WebGPU (a LOCAL gate, like verify:headless).
 //   python tools/gen-kernel-cases.py && node scripts/verify-kernels.mjs   (== npm run test:kernels)
@@ -105,9 +110,156 @@ try {
     console.log(`  [${ok ? 'PASS' : 'FAIL'}] ${c.name.padEnd(16)} max|Δ|=${mad.toExponential(2)} cos=${cos.toFixed(6)} (n=${c.expected.length})`)
     if (!ok) fails++
   }
-} finally {
+} catch (e) {
   await browser.close()
   server.close()
+  throw e
 }
+
+// ── generated variants vs their base kernel ────────────────────────────────────────────────
+// Buffer kinds: 'f32' / 'u32' are the same bytes for both kernels. 't' is a buffer of the
+// family's alias type: the variant gets f16 values, the base gets the SAME values widened to
+// f32 (so a kernel that only stores narrower sees identical numbers). 'f16u32' is packed f16
+// weight scales. Output checks: 'exact' = bitwise equal f32; 'round' = the variant's f16 output
+// is the base's f32 output rounded to f16 (at most 1 ulp apart: WGSL leaves the rounding
+// direction to the implementation); 'close' = the kernel computes its dots in f16, so the output
+// (f32, or f16 for a 't' output) is held to cosine and max-error bounds against the base.
+const S_ = 3, H_ = 4, KVH = 2, D_ = 128, POS0 = 5, LTOT = S_ + POS0
+const attn = (roll) => ({
+  params: [['u', S_], ['u', H_], ['u', KVH], ['u', D_], ['u', POS0], ['u', LTOT]],
+  ins: [['f32', S_ * H_ * D_], ['t', LTOT * KVH * D_], ['t', LTOT * KVH * D_], ...(roll ? [['f32', LTOT * (D_ / 2)], ['f32', LTOT * (D_ / 2)]] : [])],
+  outs: [['f32', S_ * H_ * D_, 'exact']],
+  dispatch: [S_ * H_, 1],
+})
+const K_ = 1024, NB = K_ / 128
+const VARIANT_CASES = {
+  copy_kv16: { params: [['u', 1000], ['u', 24], ['u', 0], ['u', 0]], ins: [['f32', 1000]], outs: [['t', 1024, 'round']], dispatch: [16, 1] },
+  rmsnorm_rope_sg_kv16: { sg: true, params: [['u', 4], ['u', D_], ['f', 1e-6], ['u', 256], ['u', D_], ['u', 0]], ins: [['f32', 4 * D_], ['f32', D_], ['f32', D_], ['f32', D_]], outs: [['t', 256 + 4 * D_, 'round']], dispatch: [4, 1] },
+  attention_sg_kv16: { sg: true, ...attn(false) },
+  attention_sg_kv16_roll: { sg: true, ...attn(true) },
+  attention_wg_kv16: attn(false),
+  attention_wg_kv16_roll: attn(true),
+  rmsnorm_sg_af16: { sg: true, params: [['u', 3], ['u', K_], ['f', 1e-6], ['u', 0]], ins: [['f32', 3 * K_], ['f32', K_]], outs: [['t', 3 * K_, 'round']], dispatch: [3, 1] },
+  matmul_split_sg_af16: { sg: true, params: [['u', K_], ['u', NB], ['u', 40], ['u', 24], ['u', 24], ['u', 88]], ins: [['t', K_], ['u32', 88 * (K_ / 32)], ['f16u32', 88 * NB]], outs: [['f32', 40, 'close'], ['f32', 24, 'close'], ['f32', 24, 'close']], dispatch: [88, 1] },
+  matmul_resid_mr_sg_af16: { sg: true, rows: 4, params: [['u', 90], ['u', K_], ['u', NB], ['u', 23], ['u', 0], ['u', 0]], ins: [['t', K_], ['u32', 90 * (K_ / 32)], ['f16u32', 90 * NB], ['f32', 90]], outs: [['f32', 90, 'close']], dispatch: [23, 1] },
+  matmul_swiglu_mr_sg_af16: { sg: true, rows: 4, params: [['u', K_], ['u', NB], ['u', 70], ['u', 18], ['u', 0], ['u', 0]], ins: [['t', K_], ['u32', 140 * (K_ / 32)], ['f16u32', 140 * NB]], outs: [['t', 70, 'close']], dispatch: [18, 1] },
+}
+
+// runs entirely in the page: base and variant on the same inputs, returns per-output stats
+const runPair = async ({ baseSrc, varSrc, pbytes, ins, outs, dispatch, sg, rows, seed }) => {
+  const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' })
+  if (!adapter) return { err: 'no adapter' }
+  if (!adapter.features.has('shader-f16')) return { skip: 'no shader-f16' }
+  const info = adapter.info ?? {}
+  const sgSize = info.subgroupMaxSize ?? 32
+  if (sg && (!adapter.features.has('subgroups') || (info.subgroupMinSize ?? sgSize) !== sgSize)) return { skip: 'no uniform subgroups' }
+  const device = await adapter.requestDevice({ requiredFeatures: sg ? ['shader-f16', 'subgroups'] : ['shader-f16'] })
+  let rs = seed >>> 0
+  const rnd = () => { rs = (rs + 0x6d2b79f5) >>> 0; let t = rs; t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296 }
+  // one data set, materialized per kernel: [base bytes, variant bytes]
+  const data = ins.map(([kind, n]) => {
+    if (kind === 'u32') { const u = new Uint32Array(n); for (let i = 0; i < n; i++) u[i] = (rnd() * 4294967296) >>> 0; return [u, u] }
+    if (kind === 'f16u32') { const h = new Float16Array(n + (n & 1)); for (let i = 0; i < n; i++) h[i] = 0.02 + rnd() * 0.05; const u = new Uint32Array(h.buffer); return [u, u] }
+    const f = new Float32Array(n); for (let i = 0; i < n; i++) f[i] = rnd() * 4 - 2
+    if (kind === 'f32') return [f, f]
+    const h = new Float16Array(f) // 't': the variant's f16 values; the base reads them widened
+    const hp = new Uint8Array((h.byteLength + 3) & ~3); hp.set(new Uint8Array(h.buffer))
+    return [new Float32Array(h), hp]
+  })
+  const U = GPUBufferUsage
+  const run = async (src, which) => {
+    device.pushErrorScope('validation')
+    const module = device.createShaderModule({ code: src })
+    const ci = await module.getCompilationInfo()
+    const errs = ci.messages.filter((m) => m.type === 'error')
+    if (errs.length) return { err: 'compile: ' + errs.map((m) => `${m.lineNum}:${m.message}`).join(' | ') }
+    const constants = {}
+    if (sg) constants.SG = sgSize
+    if (rows) constants.ROWS = rows
+    const pipeline = device.createComputePipeline({ layout: 'auto', compute: { module, entryPoint: 'main', constants } })
+    const pbuf = device.createBuffer({ size: Math.max(pbytes.length, 16), usage: U.UNIFORM | U.COPY_DST })
+    device.queue.writeBuffer(pbuf, 0, new Uint8Array(pbytes))
+    const entries = [{ binding: 0, resource: { buffer: pbuf } }]
+    data.forEach((d, i) => {
+      const a = d[which]
+      const b = device.createBuffer({ size: Math.max((a.byteLength + 3) & ~3, 4), usage: U.STORAGE | U.COPY_DST })
+      device.queue.writeBuffer(b, 0, a)
+      entries.push({ binding: i + 1, resource: { buffer: b } })
+    })
+    const obufs = outs.map(([kind, n], i) => {
+      const bytes = (((kind === 't' && which === 1 ? 2 : 4) * n) + 3) & ~3
+      const b = device.createBuffer({ size: bytes, usage: U.STORAGE | U.COPY_SRC })
+      entries.push({ binding: data.length + 1 + i, resource: { buffer: b } })
+      return [b, bytes]
+    })
+    const enc = device.createCommandEncoder()
+    const pass = enc.beginComputePass()
+    pass.setPipeline(pipeline)
+    pass.setBindGroup(0, device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries }))
+    pass.dispatchWorkgroups(dispatch[0], dispatch[1] || 1, 1)
+    pass.end()
+    const rbs = obufs.map(([b, bytes]) => { const rb = device.createBuffer({ size: bytes, usage: U.MAP_READ | U.COPY_DST }); enc.copyBufferToBuffer(b, 0, rb, 0, bytes); return rb })
+    device.queue.submit([enc.finish()])
+    const res = []
+    for (const rb of rbs) { await rb.mapAsync(GPUMapMode.READ); res.push(rb.getMappedRange().slice(0)) }
+    const val = await device.popErrorScope()
+    return val ? { err: val.message } : { res }
+  }
+  const a = await run(baseSrc, 0)
+  if (a.err) return { err: 'base: ' + a.err }
+  const b = await run(varSrc, 1)
+  if (b.err) return { err: 'variant: ' + b.err }
+  const stats = outs.map(([kind, n, check], i) => {
+    const base = new Float32Array(a.res[i], 0, n)
+    if (check === 'exact') {
+      const x = new Uint32Array(a.res[i], 0, n), y = new Uint32Array(b.res[i], 0, n)
+      let diff = 0, nz = 0
+      for (let j = 0; j < n; j++) { if (x[j] !== y[j]) diff++; if (base[j] !== 0) nz++ }
+      return { check, ok: diff === 0 && nz > n / 2, msg: `${diff} of ${n} values differ` }
+    }
+    if (check === 'round') {
+      const want = new Uint16Array(new Float16Array(base).buffer), got = new Uint16Array(b.res[i], 0, n)
+      let exact = 0, worst = 0, nz = 0
+      for (let j = 0; j < n; j++) { const d = Math.abs(want[j] - got[j]); if (d === 0) exact++; worst = Math.max(worst, d); if (base[j] !== 0) nz++ }
+      return { check, ok: worst <= 1 && nz > n / 4, msg: `${exact} of ${n} equal the base rounded to f16, worst ${worst} ulp` }
+    }
+    const v = kind === 't' ? new Float32Array(new Float16Array(b.res[i], 0, n)) : new Float32Array(b.res[i], 0, n)
+    let mad = 0, dot = 0, na = 0, nb = 0
+    for (let j = 0; j < n; j++) { mad = Math.max(mad, Math.abs(v[j] - base[j])); dot += v[j] * base[j]; na += v[j] * v[j]; nb += base[j] * base[j] }
+    const rms = Math.sqrt(nb / n), cos = dot / (Math.sqrt(na) * Math.sqrt(nb) + 1e-30)
+    return { check, ok: cos > 0.999999 && mad < 5e-3 * rms && rms > 0, msg: `cos=${cos.toFixed(7)} max|Δ|=${mad.toExponential(2)} (rms ${rms.toExponential(2)})` }
+  })
+  device.destroy()
+  return { stats }
+}
+
+const variantDir = join(REPO, 'shaders', '.generated')
+if (!existsSync(join(variantDir, 'variants.json'))) { console.log('no shaders/.generated (run: npm run gen:shaders)'); process.exit(1) }
+const variants = JSON.parse(readFileSync(join(variantDir, 'variants.json'), 'utf8'))
+console.log('\ngenerated variants vs base kernel')
+{
+  const page = await browser.newPage()
+  page.on('console', (m) => { if (m.type() === 'error') console.log('  [page error]', m.text()) })
+  await page.goto(`http://127.0.0.1:${port}/`)
+  await page.waitForFunction(() => !!navigator.gpu, { timeout: 10000 })
+  let seed = 1
+  for (const [name, { base }] of Object.entries(variants)) {
+    const c = VARIANT_CASES[name]
+    if (!c) { console.log(`  [FAIL] ${name}: generated from ${base} but has no case in VARIANT_CASES`); fails++; continue }
+    const r = await page.evaluate(runPair, {
+      baseSrc: readFileSync(join(REPO, 'shaders', `${base}.wgsl`), 'utf8'), varSrc: readFileSync(join(variantDir, `${name}.wgsl`), 'utf8'),
+      pbytes: paramBytes(c.params), ins: c.ins, outs: c.outs, dispatch: c.dispatch, sg: !!c.sg, rows: c.rows, seed: seed++,
+    })
+    if (r.skip) { console.log(`  [SKIP] ${name.padEnd(26)} ${r.skip} on this adapter`); continue }
+    if (r.err) { console.log(`  [FAIL] ${name}: ${r.err}`); fails++; continue }
+    const ok = r.stats.every((x) => x.ok)
+    if (!ok) fails++
+    console.log(`  [${ok ? 'PASS' : 'FAIL'}] ${name.padEnd(26)} vs ${base}: ${r.stats.map((x) => `${x.check} - ${x.msg}`).join('; ')}`)
+  }
+  for (const name of Object.keys(VARIANT_CASES)) if (!variants[name]) { console.log(`  [FAIL] ${name}: has a case but is not a generated variant`); fails++ }
+  await page.close()
+}
+await browser.close()
+server.close()
 console.log(fails === 0 ? '\nALL KERNELS PASS' : `\n${fails} KERNEL(S) FAILED`)
 process.exit(fails === 0 ? 0 : 1)

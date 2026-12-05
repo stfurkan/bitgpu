@@ -1,6 +1,7 @@
 dist
 node_modules
 src/shaders.generated.ts
+shaders/.generated
 examples/model-*
 examples/staged-*
 __pycache__

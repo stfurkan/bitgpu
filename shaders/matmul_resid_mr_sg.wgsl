@@ -3,13 +3,18 @@
 // loads before the dots, giving the memory system more in-flight requests (memory-level
 // parallelism) to hide latency on the bandwidth-bound decode GEMV. One subgroup per workgroup;
 // lanes split K; ROWS accumulators reduced with subgroupAdd. value = sign * per-block scale.
+// The activation x may be f16 (act_t): the per-group dot then runs in f16 and is widened before
+// the scale, so the accumulation stays f32. Weights and outputs do not change type.
 enable subgroups;
 override SG: u32 = 32u;
 override ROWS: u32 = 4u;
+alias act_t = f32; // activation type; the _af16 variant (scripts/gen-shaders.ts) uses f16
+const NEG: act_t = -1.0; // a 0 sign bit
+const POS: act_t = 1.0; //  a 1 sign bit
 struct Params { N: u32, K: u32, nb: u32, gridX: u32, _p0: u32, _p1: u32 };
 
 @group(0) @binding(0) var<uniform> p: Params;
-@group(0) @binding(1) var<storage, read> x: array<vec4<f32>>;   // [K/4]
+@group(0) @binding(1) var<storage, read> x: array<vec4<act_t>>; // [K/4]
 @group(0) @binding(2) var<storage, read> signbits: array<u32>;  // [N, K/32]
 @group(0) @binding(3) var<storage, read> scales: array<u32>;    // [N, nb] packed f16
 @group(0) @binding(4) var<storage, read> resid: array<f32>;     // [N]
@@ -37,9 +42,9 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(subgroup_invocation_id) l
       let n = rowBase + r;
       if (n < p.N) {
         let w = (signbits[n * wStride + widx] >> sh) & 0xfu;
-        let sv = vec4<f32>(select(-1.0, 1.0, (w & 1u) != 0u), select(-1.0, 1.0, (w & 2u) != 0u),
-                           select(-1.0, 1.0, (w & 4u) != 0u), select(-1.0, 1.0, (w & 8u) != 0u));
-        acc[r] = acc[r] + dot(xv, sv) * scale_at(n * p.nb + sc);
+        let sv = vec4<act_t>(select(NEG, POS, (w & 1u) != 0u), select(NEG, POS, (w & 2u) != 0u),
+                             select(NEG, POS, (w & 4u) != 0u), select(NEG, POS, (w & 8u) != 0u));
+        acc[r] = acc[r] + f32(dot(xv, sv)) * scale_at(n * p.nb + sc);
       }
     }
   }
