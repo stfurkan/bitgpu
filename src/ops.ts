@@ -25,12 +25,17 @@ export interface OpsEnv {
   prefillTiling: EngineOptions['prefillTiling']
   rollCosT: GPUBuffer | null
   rollSinT: GPUBuffer | null
+  /** Hadamard sign vectors by input width (Ternary-Bonsai-2), f32 +1/-1 */
+  hadamardSigns: Record<number, GPUBuffer>
+  /** unused-output sinks (two: writable bindings may not alias) */
+  dummy: GPUBuffer
+  dummy2: GPUBuffer
 }
 
 export function createOps(env: OpsEnv) {
   const { A, W, rt, useSG, kv8, roll, COPY_KV, ROWS_MR } = env
   const { Kc, Vc, Ksc, Vsc } = env.kv
-  const { setup, run, runIO, runN, runWG, isFull } = rt
+  const { setup, run, runIO, runN, runWG, isFull, actBuf } = rt
   const Dh = A.head_dim
   const NOTILE = env.prefillTiling === 'never' // force the scalar prefill GEMM (A/B)
   const FORCETILE = env.prefillTiling === 'always' // use tiled even for short prompts (validation)
@@ -61,8 +66,79 @@ export function createOps(env: OpsEnv) {
       : useSG
         ? runN(pass, 'rmsnorm_sg', [['u', R], ['u', Dn], ['f', A.rms_eps], ['u', 0]], [x, W[g].buf!], out, R)
         : runN(pass, 'rmsnorm_wg', [['u', R], ['u', Dn], ['f', A.rms_eps], ['u', 0]], [x, W[g].buf!], out, R)
+  // ── Ternary weights (Ternary-Bonsai-2): the matmul_t2 kernel family ──
+  // Rows per thread of the multi-row prefill kernels for an S-row pass (0 = one row per thread).
+  const t2Rows = (S: number): number => ((globalThis as { __PREFILL_MR?: boolean }).__PREFILL_MR === false ? 0 : S >= 8 ? 8 : S >= 4 ? 4 : 0)
+  function fusedT2(pass: GPUComputePassEncoder, w: GpuWeight, inBuf: GPUBuffer, S: number, outs: GPUBuffer[]): void {
+    const Ntot = w.N0! + w.N1! + w.N2!
+    const ins = [inBuf, w.sign!, w.scales!]
+    if (S === 1) {
+      const gx = Math.min(Ntot, 65535) // decode GEMV: one workgroup per output column
+      runWG(pass, useSG ? 'matmul_t2_split_sg' : 'matmul_t2_split_wg', [['u', w.K!], ['u', w.nb!], ['u', w.N0!], ['u', w.N1!], ['u', w.N2!], ['u', gx]], ins, outs, gx, Math.ceil(Ntot / gx))
+    } else if (t2Rows(S)) {
+      const rows = t2Rows(S) // prefill: several rows per thread, bit-identical to matmul_t2_split
+      runIO(pass, `matmul_t2_split_mr${rows}`, [['u', S], ['u', w.K!], ['u', w.nb!], ['u', w.N0!], ['u', w.N1!], ['u', w.N2!], ['u', 0], ['u', 0]], ins, outs, Math.ceil(S / rows) * Ntot)
+    } else {
+      runIO(pass, 'matmul_t2_split', [['u', S], ['u', w.K!], ['u', w.nb!], ['u', w.N0!], ['u', w.N1!], ['u', w.N2!]], ins, outs, S * Ntot)
+    }
+  }
+  function residT2(pass: GPUComputePassEncoder, w: GpuWeight, inBuf: GPUBuffer, resid: GPUBuffer, S: number, out: GPUBuffer): void {
+    const ins = [inBuf, w.sign!, w.scales!, resid]
+    if (S === 1 && useSG) {
+      const nwg = Math.ceil(w.N! / ROWS_MR) // multi-row GEMV: ROWS_MR output cols per workgroup
+      const gx = Math.min(nwg, 65535)
+      runWG(pass, 'matmul_t2_resid_mr_sg', [['u', w.N!], ['u', w.K!], ['u', w.nb!], ['u', gx], ['u', 0], ['u', 0]], ins, [out], gx, Math.ceil(nwg / gx))
+    } else if (S === 1) {
+      const gx = Math.min(w.N!, 65535)
+      runWG(pass, 'matmul_t2_resid_wg', [['u', w.N!], ['u', w.K!], ['u', w.nb!], ['u', gx], ['u', 0], ['u', 0]], ins, [out], gx, Math.ceil(w.N! / gx))
+    } else if (t2Rows(S)) {
+      const rows = t2Rows(S)
+      runIO(pass, `matmul_t2_resid_mr${rows}`, [['u', S], ['u', w.N!], ['u', w.K!], ['u', w.nb!], ['u', 0], ['u', 0]], ins, [out], Math.ceil(S / rows) * w.N!)
+    } else {
+      runIO(pass, 'matmul_t2_resid', [['u', S], ['u', w.N!], ['u', w.K!], ['u', w.nb!], ['u', 0], ['u', 0]], ins, [out], S * w.N!)
+    }
+  }
+  // The Hadamard rotation of an activation [rows, width] (see shaders/hadamard.wgsl): forward is
+  // H(D .* x), what a rotated matrix is fed; inverse is D .* H(x), an embedding row brought back.
+  // One pass for blocks up to 64, two beyond (low index bits, then high). Returns the rotated
+  // buffer - `dst` if given, else fresh scratch.
+  const HB = A.hadamard?.block_size ?? 0
+  function rotate(pass: GPUComputePassEncoder, x: GPUBuffer, rows: number, width: number, inverse = false, dst?: GPUBuffer): GPUBuffer {
+    const signs = env.hadamardSigns[width]
+    if (!signs) throw new Error(`bitgpu: internal - no Hadamard sign vector for width ${width}`)
+    const n = rows * width
+    const R1 = Math.min(HB, 64)
+    const R2 = HB / R1
+    const norm = 1 / Math.sqrt(HB)
+    const pre = inverse ? 0 : 1 // input signs on the first pass
+    const post = inverse ? 2 : 0 // output signs on the last
+    if (R2 === 1) {
+      const out = dst ?? actBuf(n)
+      run(pass, 'hadamard', [['u', n], ['u', width], ['u', R1], ['u', 1], ['u', pre | post], ['f', norm], ['u', 0], ['u', 0]], [x, signs], out, n)
+      return out
+    }
+    const mid = actBuf(n)
+    run(pass, 'hadamard', [['u', n], ['u', width], ['u', R1], ['u', 1], ['u', pre], ['f', 1], ['u', 0], ['u', 0]], [x, signs], mid, n)
+    const out = dst ?? actBuf(n)
+    run(pass, 'hadamard', [['u', n], ['u', width], ['u', R2], ['u', R1], ['u', post], ['f', norm], ['u', 0], ['u', 0]], [mid, signs], out, n)
+    return out
+  }
+  /** The input a projection reads: rotated when its stored weight is in the Hadamard basis. */
+  const rotIn = (pass: GPUComputePassEncoder, w: GpuWeight, x: GPUBuffer, rows: number): GPUBuffer => (w.rot ? rotate(pass, x, rows, w.K!) : x)
+  /** A dense f32 projection y[S, N] = x @ W^T (the Ternary-Bonsai-2 DeltaNet a/b inputs). */
+  const denseMM = (pass: GPUComputePassEncoder, w: GpuWeight, inBuf: GPUBuffer, S: number, out: GPUBuffer): void =>
+    run(pass, 'matmul_f32', [['u', S], ['u', w.N!], ['u', w.K!], ['u', 0]], [inBuf, w.buf!], out, S * w.N!)
+  /** Value heads tiled -> grouped (gdn_v_grouped), on an activation [rows, hd * nk * rep]. */
+  const regroup = (pass: GPUComputePassEncoder, x: GPUBuffer, rows: number, hd: number, nk: number, rep: number): GPUBuffer => {
+    const n = rows * hd * nk * rep
+    const out = actBuf(n)
+    run(pass, 'gdn_regroup', [['u', n], ['u', hd], ['u', nk], ['u', rep]], [x], out, n)
+    return out
+  }
+
   // fused q/k/v or gate/up matmul
   function fusedMM(pass: GPUComputePassEncoder, w: GpuWeight, inBuf: GPUBuffer, S: number, outs: GPUBuffer[], af = false): void {
+    if (w.ternary) return fusedT2(pass, w, inBuf, S, outs)
     const Ntot = w.N0! + w.N1! + w.N2!
     if (useSG && S === 1) {
       const gx = Math.min(Ntot, 65535)
@@ -90,6 +166,7 @@ export function createOps(env: OpsEnv) {
   // o_proj / down_proj matmul with fused residual add. in16: the activation inBuf is f16 (the
   // f16 SwiGLU intermediate for down_proj); decode subgroup path only.
   function residMM(pass: GPUComputePassEncoder, w: GpuWeight, inBuf: GPUBuffer, resid: GPUBuffer, S: number, out: GPUBuffer, in16 = false): void {
+    if (w.ternary) return residT2(pass, w, inBuf, resid, S, out)
     if (useSG && S === 1) {
       const nwg = Math.ceil(w.N! / ROWS_MR) // multi-row GEMV: ROWS_MR output cols per workgroup
       const gx = Math.min(nwg, 65535)
@@ -132,6 +209,11 @@ export function createOps(env: OpsEnv) {
   }
   function lmHead(pass: GPUComputePassEncoder, fn: GPUBuffer, M: number, out: GPUBuffer): void {
     const lm = W.lm_head
+    if (lm.ternary) {
+      // A ternary head is a plain projection [vocab, hidden]; a Hadamard-basis head (a folded
+      // output.weight, or the tied embedding table) reads the rotated final hidden state.
+      return fusedT2(pass, { ...lm, N0: lm.N!, N1: 0, N2: 0 }, rotIn(pass, lm, fn, M), M, [out, env.dummy, env.dummy2])
+    }
     const ins = [fn, lm.sign!, lm.scales!]
     // the three GEMV kernels take [N, K, nb, gridX, lo, hi, M]; `rows` vocab rows per workgroup
     const gemv = (name: string, m: number, rows = 1): void => {
@@ -144,7 +226,7 @@ export function createOps(env: OpsEnv) {
     else if (useSG && M === rt.SMALLM) gemv('matmul_b1_sm', M) // small batch: the weights read once for all M rows
     else run(pass, 'matmul_b1', [['u', M], ['u', lm.N!], ['u', lm.K!], ['u', lm.nb!], ['u', 128], ['f', lm.lo!], ['f', lm.hi!], ['u', 0]], ins, out, M * lm.N!)
   }
-  return { rms, fusedMM, residMM, appendKV, attIns, lmHead }
+  return { rms, fusedMM, residMM, appendKV, attIns, lmHead, rotate, rotIn, denseMM, regroup }
 }
 export type Ops = ReturnType<typeof createOps>
 

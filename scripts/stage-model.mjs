@@ -39,6 +39,11 @@ export const MODELS = {
     size: 572270624, sha256: '4524b3f997f0f06444e568d1f26e2efd69effa3218c7ad3047432fb171e42168' },
   '8b-gguf': { repo: 'prism-ml/Bonsai-8B-gguf', rev: '48516770dd04643643e9f9019a2a349cf26c5dbd', path: 'Bonsai-8B-Q1_0.gguf',
     size: 1158654496, sha256: '284a335aa3fb2ced3b1b01fcb40b08aa783e3b70832767f0dd2e3fdfa134bd54' },
+  // Ternary-Bonsai-2 (qwen35 hybrid, Hadamard basis). `gate: 'ternary'`: gated by
+  // scripts/verify-t2.mjs (numpy + llama.cpp references), not the dense verify page. `dir`:
+  // its folder under models/. No tokenizer: the gate feeds token ids.
+  't2-2b-gguf': { repo: 'prism-ml/Ternary-Bonsai-2-2B-gguf', rev: 'a6032a5089ac27e96be3a80c7b42d1ad0bd89887', path: 'Ternary-Bonsai-2-2B-PQ2_0.gguf',
+    size: 517312992, sha256: 'd5f01a4ecaf49239653308ee732ad1a0c5f802c0ddb997549fc7b694c8b45928', dir: 'ternary-bonsai-2-2b-gguf', gate: 'ternary', tokenizer: false },
 }
 
 const sha256 = async (file) => {
@@ -90,7 +95,7 @@ async function fetchFile(f, dest) {
 async function stage(tag) {
   const m = MODELS[tag]
   if (!m) throw new Error(`unknown model tag "${tag}" (known: ${Object.keys(MODELS).join(', ')})`)
-  const src = join(root, 'models', `bonsai-${tag}`)
+  const src = join(root, 'models', m.dir ?? `bonsai-${tag}`)
   const dir = join(root, 'examples', `model-${tag}`)
   console.log(`staging ${tag} -> examples/model-${tag}`)
   if (existsSync(dir) && lstatSync(dir).isSymbolicLink()) {
@@ -103,7 +108,7 @@ async function stage(tag) {
   copyFileSync(join(src, 'manifest.json'), join(dir, 'manifest.json'))
   copyFileSync(join(src, manifest.aux_file), join(dir, manifest.aux_file))
   await fetchFile(m, join(dir, manifest.data_file))
-  for (const t of TOKENIZER) await fetchFile(t, join(dir, t.path))
+  if (m.tokenizer !== false) for (const t of TOKENIZER) await fetchFile(t, join(dir, t.path))
 }
 
 // CLI only when run directly, so importing MODELS has no side effects.
@@ -115,7 +120,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === realpathSync(process.a
     const m = MODELS[args[1]]
     if (!m) { console.error(`unknown model tag "${args[1]}"`); process.exit(2) }
     // changes exactly when one of the tag's downloaded files does
-    console.log(createHash('sha256').update([m, ...TOKENIZER].map((f) => f.sha256).join(' ')).digest('hex').slice(0, 16))
+    console.log(createHash('sha256').update([m, ...(m.tokenizer !== false ? TOKENIZER : [])].map((f) => f.sha256).join(' ')).digest('hex').slice(0, 16))
   } else if (args.length === 0) {
     console.error('usage: node scripts/stage-model.mjs <tag> [<tag> ...] | --list')
     process.exit(2)

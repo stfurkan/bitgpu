@@ -9,3 +9,4 @@ __pycache__
 .kernel-cases
 *.gguf
 .DS_Store
+test-fixtures/forward-synth-qwen35-*

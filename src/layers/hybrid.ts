@@ -36,9 +36,12 @@ export function hybridScratchPerTok(A: ManifestArch): number {
     H = A.heads,
     F = A.intermediate
     if (!A.hybrid) return 0
-    const shared = 3 * Hd + 3 * F // n1/n2 norms, gate/up/swiglu MLP, resid out
-    const linear = 2 * CONVDIM + 2 * KEYDIM + 4 * VALDIM + 4 * NV + Hd // mixed/convd, q/k, v/core/z/normed, a/b/gbeta, h2
-    const full = 8 * H * Dh + 4 * KV * Dh + Hd // qg+query/gate/qn/qr+att/gated, kk/kn/kr/vv, h2
+    // A Hadamard-basis model (Ternary-Bonsai-2) also holds the rotated copy of every projection
+    // input, and the first-pass buffer of a two-pass rotation: 2 buffers per rotated input.
+    const rot = A.hadamard ? 2 : 0
+    const shared = 3 * Hd + 3 * F + rot * (2 * Hd + F) // n1/n2 norms, gate/up/swiglu MLP, resid out (+ rotated n1, n2, swiglu)
+    const linear = 2 * CONVDIM + 2 * KEYDIM + 4 * VALDIM + 4 * NV + Hd + (rot + 1) * VALDIM // mixed/convd, q/k, v/core/z/normed, a/b/gbeta, h2 (+ regrouped, rotated out_proj input)
+    const full = 8 * H * Dh + 4 * KV * Dh + Hd + rot * H * Dh // qg+query/gate/qn/qr+att/gated, kk/kn/kr/vv, h2 (+ rotated o_proj input)
     // With the prefill scratch ARENA, live scratch is ~2 layers' worth (the layer being encoded +
     // the not-yet-released previous hidden/pinned buffers), not sum-over-layers; 3x the largest
     // layer leaves margin for the protected buffers (embed batch, layer0, fn) and the KV appends.
@@ -49,7 +52,7 @@ export function createHybridLayer(env: LayerEnv) {
   const { device, A, W, rt, kv8, actF16, ROPE_D, dummy, dummy2 } = env
   const { Kc, Vc, Ksc, Vsc } = env.kv
   const { actBuf, actBuf16, setup, run, runN, grid2d } = rt
-  const { rms, fusedMM, residMM, appendKV } = env.ops
+  const { rms, fusedMM, residMM, appendKV, rotIn, denseMM, regroup } = env.ops
   const hy = A.hybrid!
   const KV = A.kv_heads,
     Dh = A.head_dim,
@@ -95,10 +98,14 @@ export function createHybridLayer(env: LayerEnv) {
     const af = actF16 && S === 1 && !rt.FORCE_SLOW
     const n1 = af ? actBuf16(S * Hd) : actBuf(S * Hd)
     rms(pass, h, `layers.${li}.input_layernorm`, S, Hd, n1, af)
+    // Hadamard-basis weights (Ternary-Bonsai-2) read the rotated activation; the rotation depends
+    // only on the input width, so every projection of the normed hidden shares one rotated copy.
+    // rotIn is the identity for weights in the plain basis (the 1-bit 27B).
     let h2: GPUBuffer
     if (hy.layer_types[li] === 'linear') {
+      const n1r = rotIn(pass, w('linear.in_qkv'), n1, S)
       const mixed = actBuf(S * CONVDIM)
-      fusedMM(pass, w('linear.in_qkv'), n1, S, [mixed, dummy, dummy2], af) // hidden -> q|k|v
+      fusedMM(pass, w('linear.in_qkv'), n1r, S, [mixed, dummy, dummy2], af) // hidden -> q|k|v
       const convd = actBuf(S * CONVDIM)
       const cvSt = (CONVK - 1) * CONVDIM
       setup(pass, 'conv1d_causal', [['u', S], ['u', CONVDIM], ['u', CONVK], ['u', ls]], [mixed, w('linear.conv1d').buf!, hyCS[li][par]], [convd, hyCS[li][par ^ 1]])
@@ -114,8 +121,12 @@ export function createHybridLayer(env: LayerEnv) {
       run(pass, 'slice_cols', [['u', S], ['u', VALDIM], ['u', CONVDIM], ['u', 2 * KEYDIM]], [convd], v, S * VALDIM)
       const a = actBuf(S * NV),
         b = actBuf(S * NV)
-      fusedMM(pass, w('linear.a'), n1, S, [a, dummy, dummy2], af)
-      fusedMM(pass, w('linear.b'), n1, S, [b, dummy, dummy2], af)
+      // decay / beta inputs: 1-bit projections on the 27B, dense f32 on Ternary-Bonsai-2 (stored
+      // F32 or BF16, never rotated: they read the plain normed hidden)
+      for (const [role, o] of [['linear.a', a], ['linear.b', b]] as const) {
+        if (w(role).buf) denseMM(pass, w(role), n1, S, o)
+        else fusedMM(pass, w(role), n1, S, [o, dummy, dummy2], af)
+      }
       const gb = actBuf(2 * S * NV) // [g (S*NV) ; beta (S*NV)]
       run(pass, 'deltanet_gbeta', [['u', S], ['u', NV], ['u', 0], ['u', 0]], [a, b, w('linear.A_log').buf!, w('linear.dt_bias').buf!], gb, S * NV)
       const core = actBuf(S * VALDIM)
@@ -139,14 +150,19 @@ export function createHybridLayer(env: LayerEnv) {
         }
       }
       const z = actBuf(S * VALDIM)
-      fusedMM(pass, w('linear.z'), n1, S, [z, dummy, dummy2], af)
+      fusedMM(pass, w('linear.z'), n1r, S, [z, dummy, dummy2], af)
       const normed = actBuf(S * VALDIM)
       runN(pass, 'deltanet_norm_gate', [['u', S * NV], ['u', DKV], ['f', A.rms_eps], ['u', 0]], [core, z, w('linear.norm').buf!], normed, S * NV)
+      // out_proj reads the value heads grouped when the file says so (its folded columns could
+      // not be reordered at conversion); then the rotation, like every other projection input
+      const wo = w('linear.out_proj')
+      const oin = wo.rot && A.hadamard?.gdn_v_grouped && NV !== NK ? regroup(pass, normed, S, DKV, NK, NV / NK) : normed
       h2 = actBuf(S * Hd)
-      residMM(pass, w('linear.out_proj'), normed, h, S, h2)
+      residMM(pass, wo, rotIn(pass, wo, oin, S), h, S, h2)
     } else {
+      const n1r = rotIn(pass, w('attn.q_proj'), n1, S)
       const qg = actBuf(S * H * Dh * 2)
-      fusedMM(pass, w('attn.q_proj'), n1, S, [qg, dummy, dummy2], af) // doubled: query | gate
+      fusedMM(pass, w('attn.q_proj'), n1r, S, [qg, dummy, dummy2], af) // doubled: query | gate
       const query = actBuf(S * H * Dh),
         gate = actBuf(S * H * Dh)
       run(pass, 'split_head', [['u', S], ['u', H], ['u', Dh], ['u', 0]], [qg], query, S * H * Dh)
@@ -156,13 +172,13 @@ export function createHybridLayer(env: LayerEnv) {
       rms(pass, query, `layers.${li}.attn.q_norm`, S * H, Dh, qn)
       run(pass, 'rope_partial', [['u', S], ['u', H], ['u', Dh], ['u', ROPE_D]], [qn, cos, sin], qr, S * H * Dh)
       const kk = actBuf(S * KV * Dh)
-      fusedMM(pass, w('attn.k_proj'), n1, S, [kk, dummy, dummy2], af)
+      fusedMM(pass, w('attn.k_proj'), n1r, S, [kk, dummy, dummy2], af)
       const kn = actBuf(S * KV * Dh),
         kr = actBuf(S * KV * Dh)
       rms(pass, kk, `layers.${li}.attn.k_norm`, S * KV, Dh, kn)
       run(pass, 'rope_partial', [['u', S], ['u', KV], ['u', Dh], ['u', ROPE_D]], [kn, cos, sin], kr, S * KV * Dh)
       const vv = actBuf(S * KV * Dh)
-      fusedMM(pass, w('attn.v_proj'), n1, S, [vv, dummy, dummy2], af)
+      fusedMM(pass, w('attn.v_proj'), n1r, S, [vv, dummy, dummy2], af)
       appendKV(pass, kr, 0, li, S * KV, posBase * KV) // roped K + V into the KV cache (f32 or q8)
       appendKV(pass, vv, 1, li, S * KV, posBase * KV)
       const att = actBuf(S * H * Dh)
@@ -172,18 +188,19 @@ export function createHybridLayer(env: LayerEnv) {
       const gated = actBuf(S * H * Dh)
       run(pass, 'gate_sigmoid', [['u', S * H * Dh], ['u', 0], ['u', 0], ['u', 0]], [att, gate], gated, S * H * Dh)
       h2 = actBuf(S * Hd)
-      residMM(pass, w('attn.o_proj'), gated, h, S, h2)
+      residMM(pass, w('attn.o_proj'), rotIn(pass, w('attn.o_proj'), gated, S), h, S, h2)
     }
     const n2 = af ? actBuf16(S * Hd) : actBuf(S * Hd)
     rms(pass, h2, `layers.${li}.post_attention_layernorm`, S, Hd, n2, af)
     const g = actBuf(S * F),
       u = actBuf(S * F)
-    fusedMM(pass, w('mlp.gate_proj'), n2, S, [g, dummy, dummy2], af)
-    fusedMM(pass, w('mlp.up_proj'), n2, S, [u, dummy, dummy2], af)
+    const n2r = rotIn(pass, w('mlp.gate_proj'), n2, S)
+    fusedMM(pass, w('mlp.gate_proj'), n2r, S, [g, dummy, dummy2], af)
+    fusedMM(pass, w('mlp.up_proj'), n2r, S, [u, dummy, dummy2], af)
     const sw = actBuf(S * F)
     run(pass, 'swiglu', [['u', S * F], ['u', 0], ['u', 0], ['u', 0]], [g, u], sw, S * F)
     const hn = actBuf(S * Hd)
-    residMM(pass, w('mlp.down_proj'), sw, h2, S, hn)
+    residMM(pass, w('mlp.down_proj'), rotIn(pass, w('mlp.down_proj'), sw, S), h2, S, hn)
     return hn
   }
   const layer: LayerFn = hybridLayer

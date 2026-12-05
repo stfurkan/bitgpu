@@ -239,6 +239,109 @@ try {
   console.log(`  [${hugeOk ? 'PASS' : 'FAIL'}] huge budget: segments grow 4x per step from the probe  sizes ${huge.join(',')}`)
   if (!hugeOk) fail++
   if (!segOk) fail++
+
+  // ── Ternary-Bonsai-2 layouts ──────────────────────────────────────────────────────────────
+  // Three synthetic models (tools/gen-synth-qwen35.py --variant), one per packing, between them
+  // covering both Hadamard versions, one- and two-pass rotations, the value-head regroup, and
+  // F32 and BF16 decay projections. The golden comes from the numpy oracle on UNROTATED weights
+  // (W_f H D), so agreeing with it checks the engine's activation rotation, sign vectors,
+  // embedding inverse and tied head against an independent formulation.
+  for (const [variant, what] of [
+    ['pq2', 'PQ2_0, Hadamard v1 (untied), block 128 (two passes), F32 a/b, gdn_v_grouped'],
+    ['ptq1', 'PTQ1_0 (expanded at load), Hadamard v2 (tied head), block 256, BF16 a/b'],
+    ['q2', 'Q2_0 (64 weights per scale), Hadamard v1, block 64 (one pass), F32 a/b'],
+  ]) {
+    const name = `synth-qwen35-${variant}`
+    const fx = join(REPO, 'test-fixtures', `forward-${name}`)
+    if (!existsSync(join(REPO, 'examples', `model-${name}`, 'manifest.json'))) { console.log(`  [FAIL] ${name}: not staged (python tools/gen-synth-qwen35.py --variant ${variant})`); fail++; continue }
+    const tp = JSON.parse(readFileSync(join(fx, 'params.json'), 'utf8'))
+    const tg = (n) => new Float32Array(readFileSync(join(fx, n)).buffer.slice(0))
+    const gold = { embed: tg('embed.bin'), layer0: tg('layer0.bin'), finalnorm: tg('finalnorm.bin'), logits: tg('logits.bin') }
+    console.log(`\n===== ternary ${variant}: ${what} =====`)
+    const t = await page.evaluate(async ({ base, name, ids }) => {
+      try {
+        const { createEngine } = await import(`${base}/dist/index.js`)
+        const url = `${base}/examples/model-${name}`
+        const greedyRef = async (e, prompt, n) => { // teacher-forced greedy through forward()
+          const seq = prompt.slice(), ref = []
+          for (let i = 0; i < n; i++) {
+            const fr = await e.forward(seq), V = fr.logits.length / seq.length
+            const last = fr.logits.slice((seq.length - 1) * V)
+            let am = 0; for (let j = 1; j < V; j++) if (last[j] > last[am]) am = j
+            ref.push(am); seq.push(am)
+          }
+          return ref
+        }
+        const out = {}
+        const engine = await createEngine({ modelUrl: url })
+        out.sg = engine.capabilities.useSubgroups
+        const r = await engine.forward(ids)
+        Object.assign(out, { embed: [...r.embed], layer0: [...r.layer0], finalnorm: [...r.finalnorm], logits: [...r.logits] })
+        const K = 4, N = 6
+        out.gen = (await engine.generate(ids.slice(0, K), { maxTokens: N })).tokens
+        out.ref = await greedyRef(engine, ids.slice(0, K), N)
+        out.samp = (await engine.generate(ids.slice(0, K), { maxTokens: N, temperature: 0.01, topK: 1, seed: 1 })).tokens
+        // long prompt: the default (memory-bounded) segments vs pinned 16-token segments, and a
+        // 510-token prompt across the KV grow boundary
+        const pad = Array.from({ length: 510 }, (_, i) => ids[i % ids.length])
+        out.long = (await engine.generate(pad, { maxTokens: 8 })).tokens
+        out.longRef = await greedyRef(engine, pad, 8)
+        globalThis.__SEG = 16
+        out.long16 = (await engine.generate(pad, { maxTokens: 8 })).tokens
+        delete globalThis.__SEG
+        // snapshot: save, restore into a fresh engine, continue == cold full prefill
+        const sp = ids.slice(0, 3), delta = [ids[1] % 256]
+        const g1 = (await engine.generate(sp, { maxTokens: 6 })).tokens
+        const snap = await engine.saveCache()
+        const eR = await createEngine({ modelUrl: url })
+        await eR.restoreCache(snap)
+        out.snapRestored = (await eR.generate(delta, { maxTokens: 5, reuseCache: true })).tokens
+        eR.dispose()
+        engine.resetCache()
+        out.snapFull = (await engine.generate([...sp, ...g1, ...delta], { maxTokens: 5 })).tokens
+        engine.dispose()
+        // no-subgroup path (the _wg decode kernels)
+        const eN = await createEngine({ modelUrl: url, forceNoSubgroups: true })
+        out.nosgLogits = [...(await eN.forward(ids)).logits]
+        out.nosgGen = (await eN.generate(ids.slice(0, K), { maxTokens: N })).tokens
+        eN.dispose()
+        // q8 KV cache on the full-attention layers
+        const e8 = await createEngine({ modelUrl: url, kvCache: 'q8' })
+        out.q8mode = e8.capabilities.kvCache
+        out.q8Gen = (await e8.generate(ids.slice(0, K), { maxTokens: N })).tokens
+        out.q8Ref = await greedyRef(e8, ids.slice(0, K), N)
+        e8.dispose()
+        // activation 'f16' is not implemented for ternary models: it must fall back, not corrupt
+        const eA = await createEngine({ modelUrl: url, activation: 'f16' })
+        out.actMode = eA.capabilities.activation
+        out.actGen = (await eA.generate(ids.slice(0, K), { maxTokens: N })).tokens
+        eA.dispose()
+        return { ok: true, ...out }
+      } catch (e) { return { ok: false, error: String(e && e.stack || e) } }
+    }, { base: `http://127.0.0.1:${port}`, name, ids: tp.ids })
+    if (!t.ok) { console.log(`  [FAIL] ${name} threw: ${t.error}`); fail++; continue }
+    const cmp = (a, b) => { let mad = 0, dot = 0, na = 0, nb = 0; for (let i = 0; i < b.length; i++) { mad = Math.max(mad, Math.abs(a[i] - b[i])); dot += a[i] * b[i]; na += a[i] * a[i]; nb += b[i] * b[i] } return { mad, cos: dot / (Math.sqrt(na) * Math.sqrt(nb) + 1e-9) } }
+    const stage = (label, got, want, tol) => { const c = cmp(got, want); const ok = got.length === want.length && c.mad < tol && c.cos > 0.9999; console.log(`  [${ok ? 'PASS' : 'FAIL'}] ${label.padEnd(11)} max|Δ|=${c.mad.toExponential(2)} cos=${c.cos.toFixed(6)}`); if (!ok) fail++ }
+    const same = (label, a, b) => { const ok = JSON.stringify(a) === JSON.stringify(b); console.log(`  [${ok ? 'PASS' : 'FAIL'}] ${label}  ${JSON.stringify(a)}${ok ? '' : ' != ' + JSON.stringify(b)}`); if (!ok) fail++ }
+    stage('embed', t.embed, gold.embed, 1e-4) //       gathered row rotated back: D .* H(row)
+    stage('layer0', t.layer0, gold.layer0, 2e-3)
+    stage('finalnorm', t.finalnorm, gold.finalnorm, 2e-3)
+    stage('logits', t.logits, gold.logits, 5e-3)
+    let am = 0, gm = 0
+    const V = tp.vocab, o = (tp.S - 1) * V
+    for (let j = 1; j < V; j++) { if (t.logits[o + j] > t.logits[o + am]) am = j; if (gold.logits[o + j] > gold.logits[o + gm]) gm = j }
+    same('argmax(last) == golden', am, gm)
+    same('decode == prefill', t.gen, t.ref)
+    same('sampled path == greedy', t.samp, t.gen)
+    same('510-token prompt: decode == prefill', t.long, t.longRef)
+    same('default segments == 16-token segments', t.long, t.long16)
+    same('snapshot restore + continue == cold prefill', t.snapRestored, t.snapFull)
+    stage('no-subgroup', t.nosgLogits, gold.logits, 5e-3)
+    same('no-subgroup decode == subgroup decode', t.nosgGen, t.gen)
+    same('q8 KV engaged', t.q8mode, 'q8')
+    same('q8 decode == q8 prefill', t.q8Gen, t.q8Ref)
+    same("activation 'f16' falls back to f32 for ternary", [t.actMode, t.actGen], ['f32', t.gen])
+  }
 } finally {
   await browser.close(); server.close()
 }

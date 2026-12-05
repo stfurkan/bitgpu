@@ -28,13 +28,19 @@ export interface KernelCfg {
   kv8: boolean
   actF16: boolean
   roll: boolean
+  /** ternary weights (Ternary-Bonsai-2): compile the matmul_t2 family for `group` weights per scale */
+  ternary: boolean
+  group: number
 }
+/** A pipeline to compile: kernel, pipeline constants, and the name it is looked up by when one
+ *  kernel is compiled more than once with different constants. */
+export type KernelSpec = [name: string, constants?: Record<string, number>, as?: string]
 
 /** The pipelines to compile for this configuration, and the kernel names that depend on it. */
 export function planKernels(cfg: KernelCfg) {
-  const { A, useSG, sgMax, WG_NS, kv16, kv8, actF16, roll } = cfg
+  const { A, useSG, sgMax, WG_NS, kv16, kv8, actF16, roll, ternary, group } = cfg
   const ROWS_MR = 4 // output rows per workgroup in the multi-row GEMV
-  const specs: Array<[string, Record<string, number>?]> = [...WGSLS.map((n): [string] => [n]), ['matmul_split_tiled'], ['matmul_resid_tiled'], ['argmax'], ['embed_gather'], ['embed_gather_batch'], ['sampler_penalty'], ['argmax_masked'], ['logsumexp'], ['sampler_sigma']]
+  const specs: KernelSpec[] = [...WGSLS.map((n): [string] => [n]), ['matmul_split_tiled'], ['matmul_resid_tiled'], ['argmax'], ['embed_gather'], ['embed_gather_batch'], ['sampler_penalty'], ['argmax_masked'], ['logsumexp'], ['sampler_sigma']]
   if (useSG) {
     for (const n of ['rmsnorm_sg', 'attention_sg', 'matmul_split_sg', 'rmsnorm_rope_sg']) specs.push([n, { SG: sgMax }])
     specs.push(['matmul_b1_sg', { SG: sgMax, ROWS: ROWS_MR }])
@@ -93,11 +99,27 @@ export function planKernels(cfg: KernelCfg) {
     specs.push(['attention_online', { WGD: A.head_dim }])
     specs.push([kv8 ? 'attention_online_cache_kv8' : 'attention_online_cache', { WGD: A.head_dim }])
   }
+  // short-segment prefill GEMMs: the multi-row scalar kernels at 4 and 8 rows per thread
+  for (const n of ['matmul_split_mr', 'matmul_resid_mr']) for (const rows of [4, 8]) specs.push([n, { ROWS: rows }, `${n}${rows}`])
+  if (ternary) {
+    // The Ternary-Bonsai-2 family: its own matmul kernels (GROUP = weights per f16 scale), the
+    // embedding gather, the Hadamard rotation, the dense a/b projection and the value-head regroup.
+    const G = { GROUP: group }
+    for (const n of ['matmul_t2_split', 'matmul_t2_resid', 'embed_gather_t2', 'embed_gather_t2_batch']) specs.push([n, G])
+    for (const n of ['matmul_t2_split_mr', 'matmul_t2_resid_mr']) for (const rows of [4, 8]) specs.push([n, { ...G, ROWS: rows }, `${n}${rows}`])
+    if (useSG) {
+      specs.push(['matmul_t2_split_sg', { ...G, SG: sgMax }])
+      specs.push(['matmul_t2_resid_mr_sg', { ...G, SG: sgMax, ROWS: ROWS_MR }])
+    } else {
+      for (const n of ['matmul_t2_split_wg', 'matmul_t2_resid_wg']) specs.push([n, { ...G, WG: WG_NS }])
+    }
+    for (const n of ['hadamard', 'matmul_f32', 'gdn_regroup']) specs.push([n])
+  }
   return { specs, ROWS_MR, ATT, ROPE_K, COPY_KV }
 }
 
 /** Compile every planned pipeline in parallel. `scaleF16`: read weight scales as a native f16 array. */
-export async function compilePipelines(device: GPUDevice, specs: Array<[string, Record<string, number>?]>, scaleF16: boolean): Promise<Record<string, GPUComputePipeline>> {
+export async function compilePipelines(device: GPUDevice, specs: KernelSpec[], scaleF16: boolean): Promise<Record<string, GPUComputePipeline>> {
   const pipelines: Record<string, GPUComputePipeline> = {}
   // async pipeline creation: compile in parallel, non-blocking -> faster, stall-free cold start (MDN-recommended)
   const mkPipe = async (name: string, constants?: Record<string, number>, as = name): Promise<void> => {
@@ -110,10 +132,6 @@ export async function compilePipelines(device: GPUDevice, specs: Array<[string, 
     if (err) throw new Error(`WGSL compile error in ${name} (L${err.lineNum}:${err.linePos}): ${err.message}`)
     pipelines[as] = await device.createComputePipelineAsync({ layout: 'auto', compute: { module, entryPoint: 'main', constants } })
   }
-  await Promise.all([
-    ...specs.map(([n, c]) => mkPipe(n, c)), // parallel compile of all pipelines
-    // short-segment prefill GEMMs: the multi-row scalar kernels at 4 and 8 rows per thread
-    ...['matmul_split_mr', 'matmul_resid_mr'].flatMap((n) => [4, 8].map((rows) => mkPipe(n, { ROWS: rows }, `${n}${rows}`))),
-  ])
+  await Promise.all(specs.map(([n, c, as]) => mkPipe(n, c, as))) // parallel compile of all pipelines
   return pipelines
 }

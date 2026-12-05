@@ -11,6 +11,8 @@
 // planned model (use before releases that touch the _wg kernels or dispatch/geometry code).
 // Exits non-zero unless every run prints PACKAGE OK. PLAN=1 prints the planned runs and
 // exits (driver self-check).
+// A Ternary-Bonsai-2 model (stage-model's gate: 'ternary') is not run on the verify page: this
+// driver starts scripts/verify-t2.mjs for it and counts its exit code.
 // MODELS=<tag>,<tag> limits the plan to those tags (the model-gate workflow runs one tag per
 // job; examples/model-<tag> for the known tags can be created with scripts/stage-model.mjs).
 //
@@ -22,6 +24,8 @@ import { createReadStream, existsSync, readdirSync, statSync } from 'node:fs'
 import { extname, join, normalize, sep } from 'node:path'
 import { dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { spawnSync } from 'node:child_process'
+import { MODELS } from './stage-model.mjs'
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 const BASELINE = '1.7b-gguf' // verify.html's default model; also gets the no-subgroup run
@@ -82,13 +86,18 @@ if (process.argv[2]) {
       console.log(`[skip] examples/${d.name}: no test-fixtures/forward-${m[1]}`)
       continue
     }
+    // A Ternary-Bonsai-2 model has its own gate (numpy + llama.cpp references), not the dense page.
+    if (MODELS[m[1]]?.gate === 'ternary') {
+      urls.push(`t2:${m[1]}`)
+      continue
+    }
     urls.push(`${BASE}?model=${encodeURIComponent(m[1])}`)
     // release-gate the no-subgroup fallback path on the baseline model (all models with NOSG=all)
     if (m[1] === BASELINE || nosgAll) urls.push(`${BASE}?model=${encodeURIComponent(m[1])}&nosg=1`)
   }
   if (only) {
     // An explicit list must run in full: a tag that is not staged is an error, not a skip.
-    const planned = new Set(urls.map((u) => new URL(u).searchParams.get('model')))
+    const planned = new Set(urls.map((u) => (u.startsWith('t2:') ? u.slice(3) : new URL(u).searchParams.get('model'))))
     const missing = [...only].filter((t) => !planned.has(t))
     if (missing.length) {
       console.error(`MODELS names ${missing.join(', ')} but no gate run was planned for it (not staged, or no fixtures)`)
@@ -121,6 +130,12 @@ let allOk = true
 try {
   for (const url of urls) {
     console.log(`\n===== ${url} =====`)
+    if (url.startsWith('t2:')) {
+      // its own driver and browser; it prints its checks and exits non-zero on any failure
+      const r = spawnSync(process.execPath, [join(root, 'scripts', 'verify-t2.mjs'), url.slice(3)], { stdio: 'inherit' })
+      if (r.status !== 0) allOk = false
+      continue
+    }
     const page = await browser.newPage()
     page.on('pageerror', (e) => console.log('[pageerror]', e.message))
     // A WebGPU validation error (e.g. a binding over the negotiated limit) does not throw: the

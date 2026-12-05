@@ -1,0 +1,215 @@
+// Gate for a real Ternary-Bonsai-2 model (`npm run test:t2`): the built engine against two
+// independent references.
+//
+//   numpy   test-fixtures/forward-<tag>: embed / layer 0 / final norm / logits from
+//           tools/reference-qwen35.py, which evaluates the model in the PLAIN basis (it unrotates
+//           the weights; the engine rotates activations)
+//   llama.cpp   the greedy continuation recorded in the fixture's params.json (known_good)
+//
+// What it checks, on examples/model-<tag> (the committed manifest + the PQ2_0 weights):
+//   1. forward() stages against the numpy fixture, and the same argmax
+//   2. greedy decode == the llama.cpp tokens, with subgroups and on the no-subgroup path
+//   3. decode == teacher-forced prefill; the sampled path == greedy
+//   4. a long prompt: default segments == pinned 16-token segments
+//   5. q8 KV cache: engaged, and the greedy tokens still follow the reference
+//   6. snapshot: restore into a fresh engine and continue == a cold full prefill
+//   7. fromGguf() on the staged .gguf deep-equals the committed manifest and aux, and an engine
+//      built from it produces the same tokens
+//   8. other packings of the same weights, when the files are staged next to it (they are not on
+//      CI): Q2_0 through fromGguf == the llama.cpp tokens; PTQ1_0 (expanded to 2-bit at load)
+//      == the PQ2_0 logits bit for bit
+//
+//   node scripts/verify-t2.mjs [tag]        default tag: t2-2b-gguf
+// Needs system Chrome + WebGPU and a staged model (node scripts/stage-model.mjs <tag>).
+import { chromium } from 'playwright-core'
+import { createServer } from 'node:http'
+import { createReadStream, existsSync, readFileSync, realpathSync, statSync } from 'node:fs'
+import { dirname, extname, join, normalize, sep } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const root = join(dirname(fileURLToPath(import.meta.url)), '..')
+const tag = process.argv[2] ?? 't2-2b-gguf'
+const modelDir = join(root, 'examples', `model-${tag}`)
+const fx = join(root, 'test-fixtures', `forward-${tag}`)
+if (!existsSync(join(root, 'dist', 'index.js'))) { console.log('build first: npm run build'); process.exit(1) }
+if (!existsSync(join(modelDir, 'manifest.json'))) { console.log(`stage the model first: node scripts/stage-model.mjs ${tag}`); process.exit(1) }
+const manifest = JSON.parse(readFileSync(join(modelDir, 'manifest.json'), 'utf8'))
+const params = JSON.parse(readFileSync(join(fx, 'params.json'), 'utf8'))
+const f32 = (n) => new Float32Array(readFileSync(join(fx, n)).buffer.slice(0))
+const gold = { embed: f32('embed.bin'), layer0: f32('layer0.bin'), finalnorm: f32('finalnorm.bin'), logits: f32('logits.bin') }
+// other packings of the same weights, if staged beside the gated file
+const sibling = (pack) => manifest.data_file.replace(/-(PQ2_0|Q2_0|PTQ1_0)\.gguf$/, `-${pack}.gguf`)
+const extra = ['Q2_0', 'PTQ1_0'].map(sibling).filter((f) => f !== manifest.data_file && existsSync(join(modelDir, f)))
+
+const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.json': 'application/json' }
+const server = createServer((req, res) => {
+  const rel = normalize(decodeURIComponent(new URL(req.url, 'http://x').pathname)).replace(/^([/\\])+/, '')
+  let path = join(root, rel)
+  if (rel === 'blank.html') return void res.writeHead(200, { 'content-type': 'text/html' }).end('<!doctype html><title>t2 gate</title>')
+  if (rel.split(sep).includes('..') || !existsSync(path)) return void res.writeHead(404).end()
+  path = realpathSync(path) // a hand-staged model dir is a symlink
+  if (!statSync(path).isFile()) return void res.writeHead(404).end()
+  const size = statSync(path).size
+  const range = /bytes=(\d+)-(\d+)?/.exec(req.headers.range ?? '') // fromGguf reads the header by range
+  if (range) {
+    const a = Number(range[1])
+    const b = Math.min(range[2] ? Number(range[2]) : size - 1, size - 1)
+    res.writeHead(206, { 'content-type': 'application/octet-stream', 'content-length': b - a + 1, 'content-range': `bytes ${a}-${b}/${size}` })
+    return void createReadStream(path, { start: a, end: b }).pipe(res)
+  }
+  res.writeHead(200, { 'content-type': MIME[extname(path)] ?? 'application/octet-stream', 'content-length': size, 'cache-control': 'no-store' })
+  createReadStream(path).pipe(res)
+})
+await new Promise((r) => server.listen(0, '127.0.0.1', r))
+const base = `http://127.0.0.1:${server.address().port}`
+
+// Runs in the page. One engine alive at a time (the gate also runs on 7 GB hosted runners).
+const pageRun = async ({ base, tag, ids, nGen, extra }) => {
+  const errors = []
+  try {
+    const { createEngine } = await import(`${base}/dist/index.js`)
+    const { fromGguf } = await import(`${base}/dist/gguf.js`)
+    const url = `${base}/examples/model-${tag}`
+    const out = { errors }
+    const watch = (e) => e.device?.addEventListener?.('uncapturederror', (ev) => errors.push(String(ev.error?.message ?? ev)))
+    const bits = (f) => { const u = new Uint32Array(f.buffer, f.byteOffset, f.length); let h = 2166136261; for (let i = 0; i < u.length; i++) h = Math.imul(h ^ u[i], 16777619); return (h >>> 0).toString(16) }
+    const greedyRef = async (e, prompt, n) => { // teacher-forced greedy through forward()
+      const seq = prompt.slice(), ref = []
+      for (let i = 0; i < n; i++) {
+        const fr = await e.forward(seq), V = fr.logits.length / seq.length
+        const last = fr.logits.subarray((seq.length - 1) * V)
+        let am = 0; for (let j = 1; j < V; j++) if (last[j] > last[am]) am = j
+        ref.push(am); seq.push(am)
+      }
+      return ref
+    }
+    const t0 = performance.now()
+    const engine = await createEngine({ modelUrl: url })
+    watch(engine)
+    out.loadMs = performance.now() - t0
+    out.sg = engine.capabilities.useSubgroups
+    const r = await engine.forward(ids)
+    const V = r.vocab
+    out.embed = [...r.embed]; out.layer0 = [...r.layer0]; out.finalnorm = [...r.finalnorm]
+    out.logitsLast2 = [...r.logits.subarray((ids.length - 2) * V)]
+    out.logitsHash = bits(r.logits)
+    engine.resetCache()
+    const g = await engine.generate(ids, { maxTokens: nGen })
+    out.gen = g.tokens; out.tps = g.tokensPerSecond; out.prefillMs = g.prefillMs
+    out.ref6 = await greedyRef(engine, ids, 6)
+    engine.resetCache()
+    out.samp = (await engine.generate(ids, { maxTokens: 12, temperature: 0.01, topK: 1, seed: 1 })).tokens
+    // long prompt (the reply fed back as context): default segments vs pinned 16-token segments
+    const long = []
+    while (long.length < 200) long.push(...ids, ...g.tokens)
+    engine.resetCache()
+    out.long = (await engine.generate(long.slice(0, 200), { maxTokens: 8 })).tokens
+    globalThis.__SEG = 16
+    engine.resetCache()
+    out.long16 = (await engine.generate(long.slice(0, 200), { maxTokens: 8 })).tokens
+    delete globalThis.__SEG
+    // snapshot: save after a turn, restore into a fresh engine, continue with reuse
+    engine.resetCache()
+    const g1 = (await engine.generate(ids, { maxTokens: 6 })).tokens
+    const snap = await engine.saveCache()
+    out.snapBytes = snap.data.byteLength
+    const delta = ids.slice(0, 3)
+    engine.resetCache()
+    out.snapFull = (await engine.generate([...ids, ...g1, ...delta], { maxTokens: 6 })).tokens
+    engine.dispose()
+    const eR = await createEngine({ modelUrl: url })
+    watch(eR)
+    await eR.restoreCache(snap)
+    out.snapRestored = (await eR.generate(delta, { maxTokens: 6, reuseCache: true })).tokens
+    eR.dispose()
+    // no-subgroup path
+    const eN = await createEngine({ modelUrl: url, forceNoSubgroups: true })
+    watch(eN)
+    const gN = await eN.generate(ids, { maxTokens: nGen })
+    out.nosgGen = gN.tokens; out.nosgTps = gN.tokensPerSecond
+    eN.dispose()
+    // q8 KV cache
+    const e8 = await createEngine({ modelUrl: url, kvCache: 'q8' })
+    watch(e8)
+    out.q8mode = e8.capabilities.kvCache
+    out.q8Gen = (await e8.generate(ids, { maxTokens: nGen })).tokens
+    e8.dispose()
+    // the same file through fromGguf (header parse in the page): manifest + aux, and an engine
+    const m = await (await fetch(`${url}/manifest.json`)).json()
+    const parsed = await fromGguf(`${url}/${m.data_file}`)
+    out.ggufManifestEq = JSON.stringify(parsed.manifest) === JSON.stringify(m)
+    const auxWant = new Uint8Array(await (await fetch(`${url}/${m.aux_file}`)).arrayBuffer())
+    out.ggufAuxEq = parsed.aux.length === auxWant.length && parsed.aux.every((v, i) => v === auxWant[i])
+    const eG = await createEngine({ ...parsed })
+    watch(eG)
+    out.ggufGen = (await eG.generate(ids, { maxTokens: 16 })).tokens
+    eG.dispose()
+    // other packings of the same weights
+    out.extra = []
+    for (const f of extra) {
+      const p = await fromGguf(`${url}/${f}`)
+      const eX = await createEngine({ ...p })
+      watch(eX)
+      const rx = await eX.forward(ids)
+      eX.resetCache()
+      const gx = (await eX.generate(ids, { maxTokens: nGen })).tokens
+      out.extra.push({ file: f, container: p.manifest.tensors.embed_tokens.container, hash: bits(rx.logits), gen: gx })
+      eX.dispose()
+    }
+    return { ok: true, ...out }
+  } catch (e) { return { ok: false, error: String(e && e.stack || e), errors } }
+}
+
+const browser = await chromium.launch({
+  executablePath: process.env.CHROME_BIN || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+  headless: true, args: ['--enable-unsafe-webgpu', '--enable-gpu', '--use-angle=metal'],
+})
+let fail = 0
+const check = (name, ok, detail = '') => { console.log(`  [${ok ? 'PASS' : 'FAIL'}] ${name}${detail ? '  ' + detail : ''}`); if (!ok) fail++ }
+try {
+  const page = await browser.newPage()
+  page.on('pageerror', (e) => console.log('  [pageerror]', String(e)))
+  await page.goto(`${base}/blank.html`)
+  const KG = params.known_good
+  const t = await page.evaluate(pageRun, { base, tag, ids: params.ids, nGen: KG.length, extra })
+  const A = manifest.arch
+  console.log(`===== ${tag}: ${manifest.data_file} (${manifest.tensors.embed_tokens.container}, ${A.layers} layers, hidden ${A.hidden}, Hadamard v${A.hadamard?.version} block ${A.hadamard?.block_size}) =====`)
+  if (!t.ok) {
+    console.log(`  [FAIL] the run threw: ${t.error}`)
+    fail++
+  } else {
+    console.log(`  load ${(t.loadMs / 1000).toFixed(1)} s, subgroups=${t.sg}, prefill ${t.prefillMs.toFixed(0)} ms (${params.ids.length} tokens), decode ${t.tps.toFixed(1)} tok/s (no-subgroup ${t.nosgTps.toFixed(1)})`)
+    const cmp = (a, b) => { let mad = 0, dot = 0, na = 0, nb = 0; for (let i = 0; i < b.length; i++) { mad = Math.max(mad, Math.abs(a[i] - b[i])); dot += a[i] * b[i]; na += a[i] * a[i]; nb += b[i] * b[i] } return { mad, cos: dot / (Math.sqrt(na) * Math.sqrt(nb) + 1e-9) } }
+    const stage = (label, got, want, tol) => { const c = cmp(got, want); check(`${label.padEnd(10)} vs numpy  max|Δ|=${c.mad.toExponential(2)} cos=${c.cos.toFixed(6)}`, got.length === want.length && c.mad < tol && c.cos > 0.9999) }
+    stage('embed', t.embed, gold.embed, 1e-4)
+    stage('layer0', t.layer0, gold.layer0, 1e-3) //       measured on an M1: 5e-6
+    stage('finalnorm', t.finalnorm, gold.finalnorm, 1e-2) // 1e-4
+    stage('logits', t.logitsLast2, gold.logits, 1e-2) //    4e-5; the fixture keeps the last two positions
+    let am = 0
+    const o = t.logitsLast2.length - A.vocab
+    for (let j = 1; j < A.vocab; j++) if (t.logitsLast2[o + j] > t.logitsLast2[o + am]) am = j
+    check('argmax(last) == numpy', am === params.argmax_last, `${am}`)
+    const lead = (a) => { let n = 0; while (n < KG.length && a[n] === KG[n]) n++; return n }
+    check(`greedy decode == llama.cpp (${KG.length} tokens)`, lead(t.gen) === KG.length, `${lead(t.gen)}/${KG.length}`)
+    check('no-subgroup greedy decode == llama.cpp', lead(t.nosgGen) === KG.length, `${lead(t.nosgGen)}/${KG.length}`)
+    check('decode == teacher-forced prefill', JSON.stringify(t.ref6) === JSON.stringify(t.gen.slice(0, 6)), JSON.stringify(t.ref6))
+    check('sampled path == greedy', JSON.stringify(t.samp) === JSON.stringify(t.gen.slice(0, 12)))
+    check('200-token prompt: default segments == 16-token segments', JSON.stringify(t.long) === JSON.stringify(t.long16), JSON.stringify(t.long))
+    check('snapshot restore + continue == cold prefill', JSON.stringify(t.snapRestored) === JSON.stringify(t.snapFull), `${JSON.stringify(t.snapRestored)} (${t.snapBytes} B)`)
+    // q8 rounds K/V to 8 bits: the tokens follow the reference until the first near-tie
+    check(`q8 KV cache engaged, greedy tokens follow the reference`, t.q8mode === 'q8' && lead(t.q8Gen) >= 16, `${lead(t.q8Gen)}/${KG.length}`)
+    check('fromGguf(staged .gguf) == committed manifest and aux', t.ggufManifestEq && t.ggufAuxEq)
+    check('engine from fromGguf: same tokens', JSON.stringify(t.ggufGen) === JSON.stringify(t.gen.slice(0, 16)))
+    for (const x of t.extra) {
+      if (x.container === 'ptq1_0') check(`${x.file}: trits expanded at load == PQ2_0 logits bit for bit, same tokens`, x.hash === t.logitsHash && JSON.stringify(x.gen) === JSON.stringify(t.gen))
+      else check(`${x.file} (${x.container}): greedy decode == llama.cpp`, lead(x.gen) === KG.length, `${lead(x.gen)}/${KG.length}`)
+    }
+    if (extra.length === 0) console.log('  [skip] no other packings staged beside the gated file (Q2_0 / PTQ1_0 run locally)')
+    check('no uncaptured WebGPU error', t.errors.length === 0, t.errors.slice(0, 3).join(' | '))
+  }
+} finally {
+  await browser.close()
+  server.close()
+}
+console.log(fail === 0 ? '\nTERNARY MODEL GATE PASS' : `\n${fail} CHECK(S) FAILED`)
+process.exit(fail === 0 ? 0 : 1)

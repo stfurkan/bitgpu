@@ -184,9 +184,8 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   const T = manifest.tensors
   const FINAL_NORM = finalNormName(A)
   checkManifest(manifest)
-  // TEMPORARY (Phase 5a, steps 2-3): the loader reads ternary models, the kernels that run them
-  // land with the layer runner.
-  if (weightFormat(manifest).ternary) throw new Error('bitgpu: ternary (Ternary-Bonsai-2) weights are not runnable yet')
+  // 1-bit (Bonsai) or ternary (Ternary-Bonsai-2): each format runs its own kernel family.
+  const fmt = weightFormat(manifest)
   // Rotary dims actually rotated: full head_dim for dense qwen3, the partial rotary_dim for hybrid.
   const ROPE_D = A.hybrid?.rotary_dim ?? A.head_dim
 
@@ -229,7 +228,8 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   const KVB = kv16 ? 2 : kv8 ? 1 : 4 // bytes per cached K/V element (q8 block scales tracked separately)
   // f16 activation-compute for the decode matmuls: needs shader-f16 AND the subgroup path; falls
   // back to f32 without them (like kvCache:'f16'). Decode-only precision mode; residual stream f32.
-  const actF16 = opts.activation === 'f16' && useSG && adapter.features.has('shader-f16' as GPUFeatureName)
+  // (Ternary models run f32 activations: their kernels and the rotation have no f16 variants yet.)
+  const actF16 = opts.activation === 'f16' && useSG && !fmt.ternary && adapter.features.has('shader-f16' as GPUFeatureName)
   const features: GPUFeatureName[] = []
   if (useSG) features.push('subgroups' as GPUFeatureName)
   // Weight scales are f16 on the GPU. With shader-f16 the kernels read them as a native f16
@@ -295,7 +295,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   })
 
   opts.onProgress?.({ phase: 'pipelines' })
-  const kernels = planKernels({ A, useSG, sgMax, WG_NS, kv16, kv8, actF16, roll })
+  const kernels = planKernels({ A, useSG, sgMax, WG_NS, kv16, kv8, actF16, roll, ternary: fmt.ternary, group: fmt.group })
   const { ROWS_MR, ATT, ROPE_K, COPY_KV } = kernels
   // Cold-start overlap, part 2: compilation is not awaited here. It runs while the weights
   // stream into their buffers below, and both are awaited together.
@@ -336,7 +336,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   device.pushErrorScope('validation')
   device.pushErrorScope('out-of-memory')
   const loader = createWeightLoader(device, manifest, auxReader.readRef, tables, headShared)
-  const { W, embWqG, embScalesG, embZpG, tgt4G } = loader
+  const { W, embWqG, embScalesG, embZpG, tgt4G, hadamardSigns } = loader
   // RoPE: synthesize f32 cos/sin for exactly maxSeqLen positions from arch.rope (plain or
   // YaRN) - the same recipe tools/reference.py runs when it generates fixtures, so the
   // reference forward uses the tables the engine uses.
@@ -359,10 +359,21 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
 
   // The embedding gather, by weight format. gatherOne dequantizes the row of token `idx` of the
   // GPU-resident id buffer (decode); gatherBatch the rows of `n` uploaded ids (prefill).
-  const gatherOne = (pass: GPUComputePassEncoder, tokBuf: GPUBuffer, idx: number, out: GPUBuffer): void =>
-    runN(pass, 'embed_gather', [['u', Hd], ['u', idx], ['u', 0], ['u', 0]], [tokBuf, embWqG, tgt4G!, embScalesG, embZpG!], out, 1)
-  const gatherBatch = (pass: GPUComputePassEncoder, idBuf: GPUBuffer, n: number, out: GPUBuffer): void =>
-    run(pass, 'embed_gather_batch', [['u', n], ['u', Hd], ['u', 0], ['u', 0]], [idBuf, embWqG, tgt4G!, embScalesG, embZpG!], out, n * Hd)
+  // A ternary table in the Hadamard basis yields the row rotated: it is gathered into scratch
+  // and rotated back (D .* H(row)) into `out`.
+  const embInverse = T.embed_tokens.hadamard === 'inverse'
+  const gatherOne = (pass: GPUComputePassEncoder, tokBuf: GPUBuffer, idx: number, out: GPUBuffer): void => {
+    if (!fmt.ternary) return runN(pass, 'embed_gather', [['u', Hd], ['u', idx], ['u', 0], ['u', 0]], [tokBuf, embWqG, tgt4G!, embScalesG, embZpG!], out, 1)
+    const row = embInverse ? actBuf(Hd) : out
+    runN(pass, 'embed_gather_t2', [['u', Hd], ['u', idx], ['u', 0], ['u', 0]], [tokBuf, embWqG, embScalesG], row, 1)
+    if (embInverse) ops.rotate(pass, row, 1, Hd, true, out)
+  }
+  const gatherBatch = (pass: GPUComputePassEncoder, idBuf: GPUBuffer, n: number, out: GPUBuffer): void => {
+    if (!fmt.ternary) return run(pass, 'embed_gather_batch', [['u', n], ['u', Hd], ['u', 0], ['u', 0]], [idBuf, embWqG, tgt4G!, embScalesG, embZpG!], out, n * Hd)
+    const rows = embInverse ? actBuf(n * Hd) : out
+    run(pass, 'embed_gather_t2_batch', [['u', n], ['u', Hd], ['u', 0], ['u', 0]], [idBuf, embWqG, embScalesG], rows, n * Hd)
+    if (embInverse) ops.rotate(pass, rows, n, Hd, true, out)
+  }
   // GPU embedding gather for a batch of prompt tokens: upload S u32 ids (bytes, not S*H floats)
   // and dequantize the rows on the GPU (embed_gather_batch.wgsl - same math as the decode
   // gather). The returned activation holds [S, H] and belongs to the caller's transient scope.
@@ -454,7 +465,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   }
   // The model ops and the layer runner for this architecture (src/ops.ts, src/layers/).
   const kv: KvCache = { Kc, Vc, Ksc, Vsc }
-  const ops = createOps({ A, W, rt, kv, useSG, kv8, roll, COPY_KV, ROWS_MR, prefillTiling: opts.prefillTiling, rollCosT, rollSinT })
+  const ops = createOps({ A, W, rt, kv, useSG, kv8, roll, COPY_KV, ROWS_MR, prefillTiling: opts.prefillTiling, rollCosT, rollSinT, hadamardSigns, dummy, dummy2 })
   const { rms, lmHead } = ops
   const layerEnv: LayerEnv = { device, A, W, rt, ops, kv, useSG, kv8, roll, actF16, ATT, ROPE_K, ROWS_MR, ROPE_D, rollOnes, rollZeros, dummy, dummy2 }
   const hybrid = A.hybrid ? createHybridLayer(layerEnv) : null

@@ -2,6 +2,8 @@ name: Model gate
 
 # The full bit-exactness gate (npm run verify:headless) on the real model weights, run on the
 # hosted Apple silicon runners instead of a developer machine. One job per model, in parallel.
+# The 1-bit models run the verify page; a Ternary-Bonsai-2 model (t2-*) runs its own gate
+# (scripts/verify-t2.mjs: numpy and llama.cpp references), which the same driver starts.
 #
 # On demand only (it downloads/caches multi-GB weights and takes a while):
 #   gh workflow run model-gate.yml                      every model, on main
@@ -21,7 +23,7 @@ on:
   workflow_dispatch:
     inputs:
       models:
-        description: 'Model tags, comma-separated (1.7b-gguf, 4b-gguf, 8b-gguf) or "all"'
+        description: 'Model tags, comma-separated (1.7b-gguf, 4b-gguf, 8b-gguf, t2-2b-gguf) or "all"'
         default: all
         required: false
   workflow_call:
