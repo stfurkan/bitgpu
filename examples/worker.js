@@ -2,8 +2,8 @@
 // page never janks during prefill or decode (WebGPU is available in workers in every browser
 // bitgpu supports). The protocol is four messages in (load / send / stop / reset) and four out
 // (progress / delta / result / error) - copy this file and adjust.
-import { createEngine } from 'https://esm.sh/bitgpu@0.19.3'
-import { createChat } from 'https://esm.sh/bitgpu@0.19.3/chat'
+import { createEngine } from 'https://esm.sh/bitgpu@0.20.0'
+import { createChat } from 'https://esm.sh/bitgpu@0.20.0/chat'
 
 const REPO = 'https://cdn.jsdelivr.net/gh/stfurkan/bitgpu@main/models/bonsai-1.7b-gguf'
 const GGUF = 'https://huggingface.co/prism-ml/Bonsai-1.7B-gguf/resolve/main/Bonsai-1.7B-Q1_0.gguf'
