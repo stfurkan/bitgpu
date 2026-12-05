@@ -11,7 +11,7 @@ import { extname, join, normalize, sep, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
-const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/javascript', '.json': 'application/json', '.map': 'application/json', '.bin': 'application/octet-stream', '.onnx_data': 'application/octet-stream', '.gguf': 'application/octet-stream', '.css': 'text/css', '.wgsl': 'text/plain' }
+const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/javascript', '.json': 'application/json', '.map': 'application/json', '.bin': 'application/octet-stream', '.gguf': 'application/octet-stream', '.css': 'text/css', '.wgsl': 'text/plain' }
 const server = await new Promise((resolve) => {
   const s = createServer((req, res) => {
     const rel = normalize(decodeURIComponent(new URL(req.url, 'http://x').pathname)).replace(/^([/\\])+/, '')

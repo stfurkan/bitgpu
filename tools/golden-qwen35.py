@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Transformers oracle + validation gate for the clean-room qwen3_5 numpy reference.
 
-ONNX Runtime cannot express the gated delta rule, so (unlike tools/golden.py) the oracle for
+The oracle for
 the Qwen3.5 hybrid arch is HF transformers itself, run deterministically on CPU in fp32 with the
 pure-PyTorch DeltaNet fallback (do NOT install flash-linear-attention / causal-conv1d). This
 script loads Qwen/Qwen3.5-0.8B (the small architectural twin of the 1-bit Bonsai-27B), extracts

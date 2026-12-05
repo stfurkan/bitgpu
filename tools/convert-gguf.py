@@ -1,19 +1,16 @@
 #!/usr/bin/env python3
 """Convert a 1-bit GGUF (PrismML Q1_0) into a bitgpu model (manifest.json + aux file).
 
-Like convert-onnx.py, this walks the container ONCE, offline, and writes the two small
+Walks the container ONCE, offline, and writes the two small
 files the engine loads - while the GGUF itself is used byte-for-byte unchanged as the
 data file, so it can keep streaming from wherever it is already hosted (e.g. the
 Hugging Face Hub).
 
 GGUF Q1_0 stores each 128-weight block as 18 interleaved bytes ([f16 scale] then
-[16 sign bytes], LSB-first, bit=1 -> +1), where bitgpu's kernels want planar sign bytes
-and planar f32 scales (the layout the ONNX exports carry). Instead of repacking the
-weights offline (which would force rehosting), the manifest marks these tensors
-`container: "q1_0"` (manifest version 2) and the ENGINE de-interleaves the stream
-in-flight at load into exactly the buffers the ONNX path builds. The sign bit stream
-is identical across the two containers (verified bit-for-bit on Bonsai-8B), so a
-GGUF-derived model carries the same weights as its ONNX-derived sibling.
+[16 sign bytes], LSB-first, bit=1 -> +1), where bitgpu's kernels want the sign bytes and
+the scales in separate buffers. Instead of repacking the weights offline (which would
+force rehosting), the manifest marks these tensors `container: "q1_0"` (manifest
+version 2) and the ENGINE de-interleaves the stream in-flight at load.
 
 GGUF bakes no RoPE tables; the manifest carries the rope parameters (YaRN or plain)
 from the GGUF metadata instead, and the engine (and tools/reference.py) synthesize the
@@ -108,7 +105,7 @@ def read_gguf_header(path: str):
 def luts() -> tuple[np.ndarray, np.ndarray]:
     """The two expansion tables the kernels use, generated from their defining property:
     LSB-first sign bits -> per-weight codes around the recipe midpoints (2-bit: {1,3},
-    4-bit: {7,9}). Byte-identical to the tables the ONNX exports carry."""
+    4-bit: {7,9})."""
     tgt2 = np.zeros((256, 2), np.uint8)
     tgt4 = np.zeros((256, 4), np.uint8)
     for b in range(256):

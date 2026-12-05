@@ -32,9 +32,9 @@
 
     // ?model=<tag> selects a staged model + fixture set: ./model-<tag> with
     // ../test-fixtures/forward-<tag>. Default is the reference Bonsai-1.7B
-    // (tag "1.7b"). Each fixture set's params.json carries its own known-good
+    // (tag "1.7b-gguf"). Each fixture set's params.json carries its own known-good
     // greedy continuation (bit-exact gate).
-    const MODEL_TAG = new URLSearchParams(location.search).get('model') || '1.7b';
+    const MODEL_TAG = new URLSearchParams(location.search).get('model') || '1.7b-gguf';
     // ?fast=1: development iteration mode - the bit-exact core (sections 1-7) only; the
     // KV-mode/snapshot/sinks sections are release-gate material (npm run verify:headless
     // without FAST=1 runs everything on every staged model).

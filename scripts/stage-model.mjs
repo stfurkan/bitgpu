@@ -22,7 +22,7 @@ const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 const HUB = 'https://huggingface.co'
 
 // The chat-layer checks need the tokenizer next to the manifest. GGUF repos carry none; all
-// three Bonsai sizes share this one (same file in the 4B and 8B ONNX repos).
+// three Bonsai sizes share this one (standard Hugging Face tokenizer files).
 const TOKENIZER = [
   { repo: 'onnx-community/Bonsai-4B-ONNX', rev: '584f02f4ca20c85ff8b5d38d2323cef2d24decd0', path: 'tokenizer.json',
     size: 9117036, sha256: '40ae5d1ee027b985684a3bbeef4ee16b2b5697d1d90658bec5bc5d2a73018bd7' },
@@ -32,15 +32,13 @@ const TOKENIZER = [
 
 /** tag -> the weights file the committed manifest's data_file points at. */
 export const MODELS = {
+  // the baseline tag: the driver also runs it with ?nosg=1 (no-subgroups fallback)
   '1.7b-gguf': { repo: 'prism-ml/Bonsai-1.7B-gguf', rev: '210a9e99f79cb184909d49595906526eb2b3dd9a', path: 'Bonsai-1.7B-Q1_0.gguf',
     size: 248302272, sha256: '3d7c6c90dd98717a203adb22d5eacd2581850e40aa5327e144b97766cae5f7e3' },
   '4b-gguf': { repo: 'prism-ml/Bonsai-4B-gguf', rev: '78f2c2bacd0904ffaba24b4873ed975e5818354a', path: 'Bonsai-4B-Q1_0.gguf',
     size: 572270624, sha256: '4524b3f997f0f06444e568d1f26e2efd69effa3218c7ad3047432fb171e42168' },
   '8b-gguf': { repo: 'prism-ml/Bonsai-8B-gguf', rev: '48516770dd04643643e9f9019a2a349cf26c5dbd', path: 'Bonsai-8B-Q1_0.gguf',
     size: 1158654496, sha256: '284a335aa3fb2ced3b1b01fcb40b08aa783e3b70832767f0dd2e3fdfa134bd54' },
-  // ONNX container canary (the baseline tag; the driver also runs it with ?nosg=1)
-  '1.7b': { repo: 'onnx-community/Bonsai-1.7B-ONNX', rev: '89d9efdafdad2249a8c8f1568ecf2f1707866d31', path: 'onnx/model_q1.onnx_data',
-    size: 290552764, sha256: 'a0eab4c2b960f72f6061615c3094076e8bcb834871ddf7bdad14cd1d37839be0' },
 }
 
 const sha256 = async (file) => {

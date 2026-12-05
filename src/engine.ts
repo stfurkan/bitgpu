@@ -41,7 +41,6 @@ interface GpuWeight {
   N0?: number
   N1?: number
   N2?: number
-  zp?: number
   /** 1-bit head dequant: a 0 bit is `lo`, a 1 bit is `hi` (see matmul_b1_sg.wgsl) */
   lo?: number
   hi?: number
@@ -253,21 +252,24 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
   const ROPE_D = A.hybrid?.rotary_dim ?? A.head_dim
   if (A.heads % A.kv_heads !== 0) throw new Error(`bitgpu: heads ${A.heads} not divisible by kv_heads ${A.kv_heads} (GQA kernels assume an integer group size)`)
   if (!T[FINAL_NORM]) throw new Error(`bitgpu: manifest is missing the final norm tensor '${FINAL_NORM}'`)
-  if (manifest.version !== undefined && manifest.version !== 1 && manifest.version !== 2)
-    throw new Error(`bitgpu: unsupported manifest version ${manifest.version} (this engine reads versions 1 and 2)`)
-  // Rope comes either baked (cos_cache/sin_cache refs, ONNX exports: exact parity with the
-  // exporter) or synthesized at load from arch.rope (v2/GGUF manifests, which bake no tables).
-  if (!T.cos_cache !== !T.sin_cache) throw new Error('bitgpu: manifest has only one of cos_cache/sin_cache')
-  if (!T.cos_cache && !(A.rope && A.rope.rope_theta))
-    throw new Error('bitgpu: manifest has neither baked cos_cache/sin_cache RoPE tensors nor arch.rope parameters')
+  // Version 2 is the GGUF-derived manifest (bitgpu/gguf, tools/convert-gguf.py). Version 1 was
+  // the ONNX-derived planar layout, removed in 0.20.0.
+  if (manifest.version !== 2)
+    throw new Error(
+      manifest.version === 1 || manifest.version === undefined
+        ? 'bitgpu: this is an ONNX-derived (version 1) manifest, which bitgpu no longer reads (removed in 0.20.0). Load the GGUF instead: fromGguf() from bitgpu/gguf, or a manifest written by tools/convert-gguf.py'
+        : `bitgpu: unsupported manifest version ${manifest.version} (this engine reads version 2)`,
+    )
+  // RoPE tables are synthesized at load from arch.rope; manifests bake none.
+  if (!(A.rope && A.rope.rope_theta)) throw new Error('bitgpu: manifest is missing the arch.rope parameters')
   for (const [name, t] of Object.entries(T)) {
     if (t.block !== undefined && t.block !== 128) throw new Error(`bitgpu: tensor ${name} has block ${t.block} (kernels assume 128)`)
-    // v2 container tensors: keep the raw interleaved region aside (q1_0) and synthesize
-    // PLANAR weight/scales refs carrying the byte lengths the kernels consume, so all the
-    // size computations below (limits, buffer creation, fusion) stay container-blind. The
-    // streaming loader demuxes the region into both sinks in-flight (see wireQ10).
-    if (t.container === undefined) continue
-    if (t.container !== 'q1_0') throw new Error(`bitgpu: tensor ${name} has unknown container '${t.container}'`)
+    if (t.kind === 'f32') continue
+    // Every 1-bit tensor is a GGUF Q1_0 region. Keep the raw interleaved region aside (q1_0)
+    // and synthesize weight/scales refs carrying the byte lengths of the two GPU buffers it
+    // demuxes into, so the size computations below (limits, buffer creation, fusion) work on
+    // buffer sizes. The streaming loader splits the region into both sinks in-flight (wireQ10).
+    if (t.container !== 'q1_0') throw new Error(`bitgpu: tensor ${name} has ${t.container === undefined ? 'no container' : `unknown container '${t.container}'`} (1-bit tensors must be GGUF 'q1_0' regions)`)
     const N = t.N ?? t.rows
     const K = t.K ?? t.cols
     if (!N || !K || K % 128 !== 0) throw new Error(`bitgpu: tensor ${name}: q1_0 container needs N/K (or rows/cols) with K a multiple of 128`)
@@ -277,7 +279,6 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
     t.q1_0 = r
     t.weight = { dtype: 'UINT8', src: r.src, off: r.off, len: N * (K / 8) }
     t.scales = { dtype: 'FLOAT', src: r.src, off: r.off, len: N * (K / 128) * 4 }
-    t.zp = undefined // no zp tensor in the container; the 1-bit recipe's midpoints are constants
   }
 
   const readRef = (ref: Ref): Float32Array | Uint8Array | Uint16Array => {
@@ -371,14 +372,13 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
       signTable[b] = bits
     }
   }
-  // Packed weight bytes are usually already LSB-first sign bits (true for the GGUF Q1_0 and the
-  // onnx-community q1 exports); then a stored byte IS its sign byte and tables can be shared.
+  // Q1_0 weight bytes are already LSB-first sign bits with the standard table; then a stored
+  // byte IS its sign byte and tables can be shared.
   const signIdentity = signTable.every((v, b) => v === b)
   const sameRef = (a?: Ref, b?: Ref): boolean => !!a && !!b && a.src === b.src && a.off === b.off && a.len === b.len
   // Tied lm_head: its weight and scale bytes are the embedding's. With identity sign bytes the
   // embedding's GPU buffers already hold exactly what the head kernel reads, so the head binds
-  // them and owns no memory. (Container tensors carry the same synthesized planar refs for the
-  // same region, so one comparison covers both containers.)
+  // them and owns no memory. (Tied tensors carry the same synthesized refs for the same region.)
   const headShared = signIdentity && sameRef(T.lm_head?.weight, T.embed_tokens.weight) && sameRef(T.lm_head?.scales, T.embed_tokens.scales)
   let needBind = 0 // largest single storage buffer/binding the loader will create
   let weightBytes = 0 // total weight VRAM, for the OOM message
@@ -416,8 +416,8 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
       track(fusedLen(g, 'scales'))
     }
   }
-  // embed zp: from the manifest ref, or synthesized for container tensors (2 blocks/byte)
-  const embZpLen = T.embed_tokens.zp?.len ?? (T.embed_tokens.rows! * (T.embed_tokens.cols! / 128)) / 2
+  // embed zero-points: a synthesized constant table, one 4-bit value per block (2 blocks/byte)
+  const embZpLen = (T.embed_tokens.rows! * (T.embed_tokens.cols! / 128)) / 2
   for (const r of [T.embed_tokens.weight!, T.embed_tokens.scales!, manifest.luts.tgt4]) track(r.len)
   track(embZpLen)
   if (kv8 && A.head_dim % 32 !== 0)
@@ -727,8 +727,7 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
     const s = gpuSink(buf, base)
     wire(ref, s.push, s.finish)
   }
-  // Per-byte weight transforms, shared by the planar (ONNX) and q1_0-container (GGUF)
-  // routes - the sign-byte stream is identical across the two containers.
+  // Per-byte weight transform: stored byte -> its eight sign bits (identity for the standard table).
   const xfSign =
     (push: (b: Uint8Array) => void) =>
     (b: Uint8Array): void => {
@@ -736,10 +735,6 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
       for (let i = 0; i < b.length; i++) o[i] = signTable[b[i]]
       push(o)
     }
-  const wireSign = (ref: Ref, buf: GPUBuffer, base = 0): void => {
-    const s = gpuSink(buf, base)
-    wire(ref, xfSign(s.push), s.finish)
-  }
   // f16 -> f32, exact (every f16 value is exactly representable in f32)
   const f16f32 = (h: number): number => {
     const s = h & 0x8000 ? -1 : 1
@@ -749,9 +744,9 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
     if (e === 31) return m ? NaN : s * Infinity
     return s * (1024 + m) * 2 ** (e - 25)
   }
-  // container 'q1_0' (GGUF): ONE region streams BOTH planar outputs. Each 18-byte block is
+  // container 'q1_0' (GGUF): ONE region streams BOTH GPU buffers. Each 18-byte block is
   // [f16 scale][16 sign bytes]; the scale converts to f32 into the scales sink, the sign
-  // bytes feed the weight sink (through the same transform the planar path uses). Block
+  // bytes feed the weight sink. Block
   // phase carries across pushed chunks, which split anywhere - including mid-scale.
   const wireQ10 = (region: Ref, signPush: (b: Uint8Array) => void, signFinish: () => void, scalePush: (b: Uint8Array) => void, scaleFinish: () => void): void => {
     let phase = 0 // byte position inside the current 18-byte block
@@ -778,19 +773,6 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
     }
     routes.push({ off: region.off, len: region.len, push, finish: () => { signFinish(); scaleFinish() } })
   }
-  const wireCpu = (ref: Ref): Uint8Array => {
-    const dst = new Uint8Array(ref.len)
-    let w = 0
-    wire(
-      ref,
-      (b) => {
-        dst.set(b, w)
-        w += b.length
-      },
-      () => undefined,
-    )
-    return dst
-  }
   // WebGPU allocation errors are DEFERRED: without an error scope the ~300 MB of weight buffers
   // "succeed" as invalid buffers on VRAM-poor devices and every later generate returns garbage.
   // The validation scope backstops the limits negotiation above: any load-time validation error
@@ -798,9 +780,6 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
   device.pushErrorScope('validation')
   device.pushErrorScope('out-of-memory')
   const W: Record<string, GpuWeight> = {}
-  // Deferred zero-point checks: q2 zp tensors stream with the weights, so their bytes are only
-  // complete after the streaming pass; each closure then validates and installs the real value.
-  const zpChecks: Array<() => void> = []
   for (const [name, t] of Object.entries(T)) {
     if (t.kind === 'q2') {
       // The lm_head: 1 bit per weight on the GPU, in sign-byte layout (see matmul_b1_sg.wgsl).
@@ -810,34 +789,13 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
       if (!headShared) {
         sign = gbuf(t.weight!.len)
         scales = gbuf(t.scales!.len)
-        if (t.q1_0) {
-          const ws = gpuSink(sign, 0)
-          const ss = gpuSink(scales, 0)
-          wireQ10(t.q1_0, xfSign(ws.push), ws.finish, ss.push, ss.finish)
-        } else {
-          wireSign(t.weight!, sign)
-          wireRaw(t.scales!, scales)
-        }
+        const ws = gpuSink(sign, 0)
+        const ss = gpuSink(scales, 0)
+        wireQ10(t.q1_0!, xfSign(ws.push), ws.finish, ss.push, ss.finish)
       }
-      // a weight is (code - zp) for the code its bit stands for
-      const dequant = (zp: number): { lo: number; hi: number } => ({ lo: codeOf[0] - zp, hi: codeOf[1] - zp })
-      const w: GpuWeight = { N: t.N!, K: t.K!, nb: t.K! / 128, zp: 2, sign, scales, ...dequant(2) }
-      // The head kernels take ONE zero-point for the whole tensor (a uniform, not a per-block
-      // buffer read in the hottest GEMV): the q1 recipe always emits the 2-bit midpoint. Read
-      // the manifest's zp tensor and derive the scalar from it, failing loudly on a non-uniform
-      // export instead of silently dequantizing with the wrong zero-points.
-      if (t.zp) {
-        const zpBytes = wireCpu(t.zp)
-        zpChecks.push(() => {
-          const b0 = zpBytes[0]
-          for (let i = 1; i < zpBytes.length; i++)
-            if (zpBytes[i] !== b0) throw new Error(`bitgpu: tensor ${name} has non-uniform 2-bit zero-points (the lm_head kernels assume one zp for the whole tensor)`)
-          const zp = b0 & 3
-          if (b0 !== zp * 0b01010101) throw new Error(`bitgpu: tensor ${name} has non-uniform 2-bit zero-points within a byte (the lm_head kernels assume one zp for the whole tensor)`)
-          w.zp = zp
-          Object.assign(w, dequant(zp))
-        })
-      }
+      // A weight is (code - midpoint) for the 2-bit code its bit stands for; the 1-bit recipe's
+      // midpoint is 2, so the two values are -1 and +1 with the standard table.
+      const w: GpuWeight = { N: t.N!, K: t.K!, nb: t.K! / 128, sign, scales, lo: codeOf[0] - 2, hi: codeOf[1] - 2 }
       W[name] = w
     } else if (t.kind === 'f32' && t.weight) {
       const buf = gbuf(t.weight.len)
@@ -853,14 +811,9 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
     let so = 0
     let co = 0
     for (const p of parts) {
-      if (p.q1_0) {
-        const ws = gpuSink(sign, so)
-        const ss = gpuSink(scales, co)
-        wireQ10(p.q1_0, xfSign(ws.push), ws.finish, ss.push, ss.finish)
-      } else {
-        wireSign(p.weight!, sign, so)
-        wireRaw(p.scales!, scales, co)
-      }
+      const ws = gpuSink(sign, so)
+      const ss = gpuSink(scales, co)
+      wireQ10(p.q1_0!, xfSign(ws.push), ws.finish, ss.push, ss.finish)
       so += p.weight!.len
       co += p.scales!.len
     }
@@ -905,51 +858,29 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
     wireRaw(ref, buf)
     return buf
   }
-  let embWqG: GPUBuffer
-  let embScalesG: GPUBuffer
-  let embZpG: GPUBuffer
-  if (T.embed_tokens.q1_0) {
-    embWqG = gbuf(T.embed_tokens.weight!.len)
-    embScalesG = gbuf(T.embed_tokens.scales!.len)
+  const embWqG = gbuf(T.embed_tokens.weight!.len)
+  const embScalesG = gbuf(T.embed_tokens.scales!.len)
+  {
     const ws = gpuSink(embWqG, 0)
     const ss = gpuSink(embScalesG, 0)
-    wireQ10(T.embed_tokens.q1_0, ws.push, ws.finish, ss.push, ss.finish)
-    // q4 zero-points: the 1-bit recipe's 4-bit codes sit at {7,9} around the midpoint 8. A
-    // q1_0 container carries no zp tensor, so synthesize the constant table the gather
-    // kernels read (two 4-bit 8s per byte, one nibble per 128-wide block).
-    embZpG = gbuf(embZpLen)
-    device.queue.writeBuffer(embZpG, 0, new Uint8Array((embZpLen + 3) & ~3).fill(0x88))
-  } else {
-    embWqG = wireGpu(T.embed_tokens.weight!)
-    embScalesG = wireGpu(T.embed_tokens.scales!)
-    embZpG = wireGpu(T.embed_tokens.zp!)
+    wireQ10(T.embed_tokens.q1_0!, ws.push, ws.finish, ss.push, ss.finish)
   }
+  // q4 zero-points: the 1-bit recipe's 4-bit codes sit at {7,9} around the midpoint 8. A Q1_0
+  // region carries no zp tensor, so synthesize the constant table the gather kernels read
+  // (two 4-bit 8s per byte, one nibble per 128-wide block).
+  const embZpG = gbuf(embZpLen)
+  device.queue.writeBuffer(embZpG, 0, new Uint8Array((embZpLen + 3) & ~3).fill(0x88))
   const tgt4G = wireGpu(manifest.luts.tgt4)
   if (headShared) {
     W.lm_head.sign = embWqG
     W.lm_head.scales = embScalesG
   }
-  let cosCache: Float32Array
-  let sinCache: Float32Array
-  if (T.cos_cache) {
-    const cosBytes = wireCpu(T.cos_cache as Ref)
-    const sinBytes = wireCpu(T.sin_cache as Ref)
-    cosCache = new Float32Array(cosBytes.buffer)
-    sinCache = new Float32Array(sinBytes.buffer)
-    // The caches are baked per export ([positions, head_dim/2]); positions beyond them would read
-    // undefined -> NaN into every rope buffer, silent garbage. Cap maxSeqLen at load, loudly.
-    const ropePositions = cosCache.length / (ROPE_D / 2)
-    if (maxSeqLen > ropePositions)
-      throw new Error(`bitgpu: maxSeqLen ${maxSeqLen} exceeds the model's baked RoPE cache (${ropePositions} positions); lower maxSeqLen or re-export with a longer cache`)
-  } else {
-    // v2/GGUF manifests bake no rope tables: synthesize f32 cos/sin for exactly maxSeqLen
-    // positions from arch.rope (plain or YaRN) - the same recipe tools/reference.py runs
-    // when it generates fixtures, so the reference forward uses the tables the engine uses.
-    const cap = A.max_positions ?? 40960
-    if (maxSeqLen > cap)
-      throw new Error(`bitgpu: maxSeqLen ${maxSeqLen} exceeds the model's max_positions (${cap})`)
-    ;[cosCache, sinCache] = synthRope(A, maxSeqLen, ROPE_D)
-  }
+  // RoPE: synthesize f32 cos/sin for exactly maxSeqLen positions from arch.rope (plain or
+  // YaRN) - the same recipe tools/reference.py runs when it generates fixtures, so the
+  // reference forward uses the tables the engine uses.
+  const ropeCap = A.max_positions ?? 40960
+  if (maxSeqLen > ropeCap) throw new Error(`bitgpu: maxSeqLen ${maxSeqLen} exceeds the model's max_positions (${ropeCap})`)
+  const [cosCache, sinCache] = synthRope(A, maxSeqLen, ROPE_D)
 
   // ONE sequential pass of the data file through the routes. Tied tensors (e.g. lm_head sharing
   // the embedding bytes) produce EXACT-duplicate ranges: those fan out to every consumer; partial
@@ -1016,8 +947,6 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
   }
   if (cursor < needed)
     throw new Error(`bitgpu: the data file ended at ${cursor} bytes but tensors extend to ${needed}; the download is truncated or the manifest does not match it`)
-  for (const check of zpChecks) check()
-  zpChecks.length = 0
   aux = null as unknown as ArrayBuffer
 
   // GPU embedding gather for a batch of prompt tokens: upload S u32 ids (bytes, not S*H floats)

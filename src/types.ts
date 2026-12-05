@@ -18,20 +18,15 @@ export interface ManifestTensor {
   block?: number
   bits?: number
   lut?: string
-  /** v2 manifests: 'q1_0' marks a tensor whose weight ref covers an interleaved GGUF
-   *  Q1_0 region ([f16 scale][16 sign bytes] per 128-weight block); the loader demuxes
-   *  it in-flight into the planar sign/scale buffers the kernels consume. */
+  /** `'q1_0'` on every 1-bit tensor: its weight ref covers an interleaved GGUF Q1_0 region
+   *  ([f16 scale][16 sign bytes] per 128-weight block), which the loader splits in-flight
+   *  into the sign and scale buffers the kernels consume. */
   container?: string
-  /** normalized at load: the raw interleaved region of a container tensor */
-  q1_0?: ManifestRef
   weight?: ManifestRef
+  /** set by the loader, not by manifests: the raw interleaved region of a container tensor */
+  q1_0?: ManifestRef
+  /** set by the loader, not by manifests: the size of the tensor's scale buffer */
   scales?: ManifestRef
-  zp?: ManifestRef
-  // cos_cache / sin_cache are stored as bare refs:
-  src?: string
-  dtype?: string
-  off?: number
-  len?: number
 }
 /** The architecture contract of a manifest. */
 export interface ManifestArch {
@@ -47,7 +42,7 @@ export interface ManifestArch {
   eos: number
   act: string
   tie_word_embeddings?: boolean
-  /** rope parameters for manifests without baked cos/sin caches (v2/GGUF) */
+  /** RoPE parameters; the engine synthesizes its cos/sin tables from these at load */
   rope?: { rope_theta: number; rope_type?: string; factor?: number; original_max_position_embeddings?: number }
   /** position cap for synthesized rope (GGUF context_length) */
   max_positions?: number
@@ -137,8 +132,7 @@ export interface EngineOptions {
   prefillTiling?: 'auto' | 'always' | 'never'
   /** Max KV-cache length (prompt + generated positions). Caps VRAM (~`maxSeqLen` x 224 KB at f32,
    *  half that with `kvCache: 'f16'`, ~a quarter with `'q8'`). Default `2048`. Capped by the
-   *  model's RoPE range: the baked cache length for ONNX-derived manifests, `max_positions`
-   *  (the GGUF context length) for GGUF-derived ones - exceeding it fails loudly at load. */
+   *  model's `max_positions` (the GGUF context length) - exceeding it fails loudly at load. */
   maxSeqLen?: number
   /** KV-cache STORAGE precision. `'f16'` halves KV memory (all arithmetic stays f32; each cached
    *  K/V value is rounded once at cache-write); it falls back to `'f32'` silently when the

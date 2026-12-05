@@ -10,8 +10,8 @@
 // This is tools/convert-gguf.py running in the browser: the same header walk, the same
 // tensor mapping, the same validations, producing a manifest deep-equal to the converter's
 // output (verified by scripts/verify-gguf.ts against the committed models/ manifests). The
-// aux LUTs are derived, not stored (generated from their defining property, byte-identical
-// to the tables the ONNX exports carry), so a GGUF model needs zero side files.
+// aux LUTs are derived, not stored (generated from their defining property), so a GGUF
+// model needs zero side files.
 //
 // Compatibility envelope (identical to the converter): architecture `qwen3` (dense) or `qwen35`
 // (the Bonsai-27B hybrid: 3:1 gated-DeltaNet linear + gated full attention), every projection +
@@ -187,7 +187,7 @@ async function fetchRangeHttp(url: string, off: number, len: number): Promise<Ar
 
 /** The two expansion tables the kernels use, generated from their defining property:
  *  LSB-first sign bits -> per-weight codes around the recipe midpoints (2-bit: {1,3},
- *  4-bit: {7,9}). Byte-identical to the tables the ONNX exports carry. */
+ *  4-bit: {7,9}). */
 export function ggufLuts(): Uint8Array {
   const aux = new Uint8Array(512 + 1024) // tgt2 [256,2] then tgt4 [256,4]
   for (let b = 0; b < 256; b++) {

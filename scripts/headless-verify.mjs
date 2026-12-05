@@ -4,17 +4,13 @@
 //
 //   node scripts/headless-verify.mjs [url]
 //
-// With no url argument, runs the gate once per locally staged model that the default plan
-// covers: every GGUF-container model (examples/model-<tag>-gguf) with a matching
-// test-fixtures/forward-<tag>, plus the baseline ONNX model ("1.7b") as a container canary,
-// plus one no-subgroup fallback run (?nosg=1) on the baseline, so the workgroup-reduction
-// path (Firefox and older adapters) is release-gated too. GGUF is the primary ingestion
-// path; the ONNX loader is frozen code whose geometries were all proven at 0.11.0, so one
-// ONNX canary catches regressions in the shared machinery. Set FULL=1 to run EVERY staged
-// model in both containers (use before releases that touch the loader/container code), and
-// NOSG=all to add the fallback run to every planned model too (use before releases that
-// touch the _wg kernels or dispatch/geometry code). Exits non-zero unless every run
-// prints PACKAGE OK. PLAN=1 prints the planned runs and exits (driver self-check).
+// With no url argument, runs the gate once per locally staged model (examples/model-<tag>)
+// that has a matching test-fixtures/forward-<tag>, plus one no-subgroup fallback run
+// (?nosg=1) on the baseline model ("1.7b-gguf"), so the workgroup-reduction path (Firefox
+// and older adapters) is release-gated too. Set NOSG=all to add the fallback run to every
+// planned model (use before releases that touch the _wg kernels or dispatch/geometry code).
+// Exits non-zero unless every run prints PACKAGE OK. PLAN=1 prints the planned runs and
+// exits (driver self-check).
 // MODELS=<tag>,<tag> limits the plan to those tags (the model-gate workflow runs one tag per
 // job; examples/model-<tag> for the known tags can be created with scripts/stage-model.mjs).
 //
@@ -28,11 +24,12 @@ import { dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
+const BASELINE = '1.7b-gguf' // verify.html's default model; also gets the no-subgroup run
 
 const MIME = {
   '.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/javascript',
   '.json': 'application/json', '.map': 'application/json',
-  '.bin': 'application/octet-stream', '.onnx_data': 'application/octet-stream',
+  '.bin': 'application/octet-stream', '.gguf': 'application/octet-stream',
   '.css': 'text/css', '.wgsl': 'text/plain',
 }
 
@@ -70,7 +67,6 @@ if (process.argv[2]) {
   server = started.server
   const BASE = `http://127.0.0.1:${started.port}/examples/verify.html`
   const nosgAll = process.env.NOSG === 'all'
-  const full = process.env.FULL === '1'
   const only = process.env.MODELS ? new Set(process.env.MODELS.split(',').map((t) => t.trim()).filter(Boolean)) : null
   urls = []
   for (const d of readdirSync(join(root, 'examples'), { withFileTypes: true })) {
@@ -86,14 +82,9 @@ if (process.argv[2]) {
       console.log(`[skip] examples/${d.name}: no test-fixtures/forward-${m[1]}`)
       continue
     }
-    // default plan: every GGUF model + the baseline ONNX canary; FULL=1 runs everything
-    if (!full && !m[1].endsWith('-gguf') && m[1] !== '1.7b') {
-      console.log(`[skip] examples/${d.name}: ONNX non-baseline (default plan runs GGUF + the 1.7b canary; FULL=1 to include)`)
-      continue
-    }
     urls.push(`${BASE}?model=${encodeURIComponent(m[1])}`)
     // release-gate the no-subgroup fallback path on the baseline model (all models with NOSG=all)
-    if (m[1] === '1.7b' || nosgAll) urls.push(`${BASE}?model=${encodeURIComponent(m[1])}&nosg=1`)
+    if (m[1] === BASELINE || nosgAll) urls.push(`${BASE}?model=${encodeURIComponent(m[1])}&nosg=1`)
   }
   if (only) {
     // An explicit list must run in full: a tag that is not staged is an error, not a skip.
@@ -103,8 +94,8 @@ if (process.argv[2]) {
       console.error(`MODELS names ${missing.join(', ')} but no gate run was planned for it (not staged, or no fixtures)`)
       process.exit(2)
     }
-  } else if (!existsSync(join(root, 'examples/model-1.7b/manifest.json')))
-    console.log('[skip] examples/model-1.7b not staged: the baseline 1.7B gate (and the nosg fallback run) WILL NOT RUN')
+  } else if (!existsSync(join(root, `examples/model-${BASELINE}/manifest.json`)))
+    console.log(`[skip] examples/model-${BASELINE} not staged: the baseline 1.7B gate (and the nosg fallback run) WILL NOT RUN`)
   if (urls.length === 0) {
     console.error('no staged models found (examples/model-<tag>)')
     process.exit(2)

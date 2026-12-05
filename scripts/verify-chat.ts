@@ -944,7 +944,7 @@ console.log('(D) JSON constrained decoding')
 
 // ── (C) parity vs transformers.js on a real model (auto-skips when not staged) ───────────────
 console.log('(C) parity vs @huggingface/transformers (real model tokenizer)')
-const staged = ['model-1.7b', 'model-4b', 'model-8b'].find((d) => existsSync(join(root, 'examples', d, 'tokenizer.json')))
+const staged = ['model-1.7b-gguf', 'model-4b-gguf', 'model-8b-gguf'].find((d) => existsSync(join(root, 'examples', d, 'tokenizer.json')))
 if (!staged) {
   console.log('  [skip] no staged model has tokenizer.json; run locally with a staged model for the parity tier')
 } else {

@@ -21,7 +21,7 @@ on:
   workflow_dispatch:
     inputs:
       models:
-        description: 'Model tags, comma-separated (1.7b-gguf, 4b-gguf, 8b-gguf, 1.7b) or "all"'
+        description: 'Model tags, comma-separated (1.7b-gguf, 4b-gguf, 8b-gguf) or "all"'
         default: all
         required: false
   workflow_call:

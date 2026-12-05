@@ -61,7 +61,7 @@ const engine = await createEngine({
   dataUrl: 'https://huggingface.co/prism-ml/Bonsai-1.7B-gguf/resolve/main/Bonsai-1.7B-Q1_0.gguf',
 })
 const chat = await createChat(engine, {
-  tokenizerJsonUrl: `${TOK}/tokenizer.json`, // tokenizer from the ONNX repo (same base model)
+  tokenizerJsonUrl: `${TOK}/tokenizer.json`, // the GGUF repo hosts no tokenizer files
   tokenizerConfigUrl: `${TOK}/tokenizer_config.json`,
 })
 await chat.send([{ role: 'user', content: 'Hi!' }], { onText: (t) => process.stdout.write(t) })
@@ -429,17 +429,15 @@ engine built from it must reproduce the known-good greedy ids bit-exactly on GPU
 committed [`models/`](models/) manifests when one exists (a `manifest.json` is smaller than a
 GGUF header and caches better); `fromGguf` is for models nobody has converted yet.
 
-### Offline converters
+### Offline converter
 
-bitgpu loads its own small format instead of parsing ONNX (or re-parsing GGUF) at runtime: a
-`manifest.json` (the architecture contract + every tensor mapped to a byte range) and a small
-aux file, both produced ONCE from a standard export - while the big weights file is
-used byte-for-byte unchanged, so it can keep streaming from wherever it already lives (e.g.
-the Hugging Face Hub). Same one-time-conversion model as llama.cpp or MLX. Two converters:
+bitgpu loads its own small format instead of re-parsing the GGUF at every load: a
+`manifest.json` (the architecture contract + every tensor mapped to a byte range) and a tiny
+aux file, both produced ONCE from the GGUF - while the `.gguf` itself is used byte-for-byte
+unchanged, so it can keep streaming from wherever it already lives (e.g. the Hugging Face Hub):
 
 ```sh
 python tools/convert-gguf.py --gguf <a 1-bit Q1_0 .gguf>   # the .gguf itself stays the data file
-python tools/convert-onnx.py --model <dir with config.json + the q1 .onnx + its data file>
 ```
 
 Host the two small files anywhere (they're static), point `createEngine` at them, done:
@@ -447,26 +445,21 @@ Host the two small files anywhere (they're static), point `createEngine` at them
 ```ts
 createEngine({
   manifestUrl: 'https://your-site.example/model/manifest.json',
-  auxUrl: 'https://your-site.example/model/model_q1.aux.bin',
-  dataUrl: 'https://huggingface.co/<repo>/resolve/main/<model>.gguf', // or .../onnx/model_q1.onnx_data
+  auxUrl: 'https://your-site.example/model/<model>.aux.bin',
+  dataUrl: 'https://huggingface.co/<repo>/resolve/main/<model>.gguf',
 })
 ```
 
 Compatibility envelope: Qwen3-family models quantized with the 1-bit recipe (silu/SwiGLU,
-head_dim <= 128, 128-wide scale blocks, tied or untied lm_head), in either container: GGUFs
-with PrismML's Q1_0 tensor type (the primary path), or ONNX exports with the onnx-community
-"q1" recipe - the engine validates the manifest loudly at load. The Qwen3.5 **hybrid** backbone
+head_dim <= 128, 128-wide scale blocks, tied or untied lm_head), as GGUFs with PrismML's Q1_0
+tensor type - the engine validates the manifest loudly at load. The Qwen3.5 **hybrid** backbone
 (Bonsai-27B: a 3:1 mix of gated-DeltaNet linear attention and gated full attention, head_dim 256,
-partial RoPE) is also supported, GGUF-only, under the same 1-bit recipe. The two containers carry
-bit-identical weights for the Bonsai releases (verified sign-bit-for-sign-bit on 8B), so pick
-by hosting preference.
-Reference exports: [prism-ml/Bonsai-1.7B-gguf](https://huggingface.co/prism-ml/Bonsai-1.7B-gguf) /
+partial RoPE) is also supported under the same 1-bit recipe. GGUF is the only weight container:
+ONNX-derived manifests (`version: 1`) were removed in 0.20.0 and are refused at load.
+Reference models: [prism-ml/Bonsai-1.7B-gguf](https://huggingface.co/prism-ml/Bonsai-1.7B-gguf) /
 [4B](https://huggingface.co/prism-ml/Bonsai-4B-gguf) /
 [8B](https://huggingface.co/prism-ml/Bonsai-8B-gguf) /
-[27B](https://huggingface.co/prism-ml/Bonsai-27B-gguf) (`Bonsai-*-Q1_0.gguf`; the 27B is the Qwen3.5 hybrid, GGUF-only), and
-[onnx-community/Bonsai-1.7B-ONNX](https://huggingface.co/onnx-community/Bonsai-1.7B-ONNX) /
-[4B](https://huggingface.co/onnx-community/Bonsai-4B-ONNX) /
-[8B](https://huggingface.co/onnx-community/Bonsai-8B-ONNX) (`onnx/model_q1.onnx` + data file). Format spec:
+[27B](https://huggingface.co/prism-ml/Bonsai-27B-gguf) (`Bonsai-*-Q1_0.gguf`; the 27B is the Qwen3.5 hybrid). Format spec:
 [docs/FORMAT.md](docs/FORMAT.md); the full pipeline including regenerating the verification
 fixtures for a new model: [tools/README.md](tools/README.md).
 
@@ -541,12 +534,11 @@ plus greedy agreement vs f32 out to a 1500-token prompt, the rolling-window sect
 pre-eviction bit-exactness, 600 tokens through a 192-token window, determinism across
 evictions) against the **built package** and prints `PACKAGE OK` or `REGRESSION`.
 
-It needs model weights, which are not committed. Point `examples/model-1.7b` at a directory
-holding the model's `manifest.json` + data/aux files (the reference target is Bonsai-1.7B,
-~290 MB):
+It needs model weights, which are not committed. Stage the baseline model (Bonsai-1.7B,
+~240 MB) into `examples/model-1.7b-gguf`:
 
 ```sh
-ln -s /path/to/bonsai-model examples/model-1.7b   # or copy the files in
+npm run stage:model -- 1.7b-gguf             # downloads the pinned GGUF + tokenizer (or symlink your own dir there)
 npm run build
 npm run verify:headless                      # serves the repo itself + drives system Chrome headlessly
 FAST=1 npm run verify:headless               # dev iteration: baseline model, core sections only (~3 min; NOT a release gate)
@@ -592,13 +584,11 @@ known-good ids.
 
 The gate is model-parametric: `verify.html?model=<tag>` loads `examples/model-<tag>` against
 `test-fixtures/forward-<tag>`, and the headless driver automatically runs every staged variant.
-Committed fixture sets: `forward-1.7b` (1.7B, hidden 2048), `forward-4b` (4B, hidden 2560),
-`forward-8b` (8B, hidden 4096, untied lm_head), plus the GGUF-container
-twins `forward-{1.7b,4b,8b}-gguf` (q1_0 de-interleave, tied and untied, three synthesized-rope
-configurations) - so engine changes are checked against three geometries and both containers; stage
-the extra weights with `ln -s /path/to/bonsai-<size> examples/model-<size>`. The chat-layer checks need
+Committed fixture sets: `forward-1.7b-gguf` (hidden 2048), `forward-4b-gguf` (hidden 2560) and
+`forward-8b-gguf` (hidden 4096, untied lm_head) - so engine changes are checked against three
+geometries, tied and untied; stage the extra weights with `npm run stage:model -- 4b-gguf 8b-gguf`. The chat-layer checks need
 `tokenizer.json` + `tokenizer_config.json` in the staged model dir and skip loudly when absent.
-To add fixtures for another model, run `tools/golden.py` then
+To add fixtures for another model, run
 `tools/reference.py --dump test-fixtures/forward-<tag>` on the converted work dir and record the
 engine's greedy continuation as `known_good` in that set's `params.json`.
 

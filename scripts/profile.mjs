@@ -16,7 +16,7 @@ const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 const MIME = {
   '.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/javascript',
   '.json': 'application/json', '.map': 'application/json',
-  '.bin': 'application/octet-stream', '.onnx_data': 'application/octet-stream',
+  '.bin': 'application/octet-stream', '.gguf': 'application/octet-stream',
   '.css': 'text/css', '.wgsl': 'text/plain',
 }
 function serveRepo() {
