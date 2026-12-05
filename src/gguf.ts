@@ -17,7 +17,7 @@
 // (the Bonsai-27B hybrid: 3:1 gated-DeltaNet linear + gated full attention), every projection +
 // embedding + lm_head in Q1_0 (ggml tensor type 41), F32 norms/conv/decay params, plain or YaRN
 // rope - the PrismML Bonsai 1-bit releases. Anything else fails loudly here, not as garbage output.
-import type { Manifest, ManifestRef, ManifestTensor } from './types'
+import type { HadamardArch, Manifest, ManifestRef, ManifestTensor } from './types'
 
 export interface GgufModel {
   manifest: Manifest
@@ -35,8 +35,17 @@ export interface FromGgufOptions {
 }
 
 const F32 = 0
+const BF16 = 30
 const Q1_0 = 41 // ggml tensor types
 const BLK = 18 // Q1_0: 2-byte f16 scale + 16 sign bytes per 128 weights
+/** The ternary packings by ggml tensor type: scale-group size in weights and bytes per group.
+ *  42 is upstream llama.cpp's Q2_0; 142 and 143 are PrismML's (not in upstream ggml). */
+const TERNARY: Record<number, { container: string; group: number; bytes: number }> = {
+  42: { container: 'q2_0', group: 64, bytes: 18 }, //    [f16 scale][16 code bytes]
+  142: { container: 'pq2_0', group: 128, bytes: 34 }, // [f16 scale][32 code bytes]
+  143: { container: 'ptq1_0', group: 128, bytes: 28 }, // [24 + 2 trit bytes][f16 scale]
+}
+const LUT_BYTES = 512 + 1024 // tgt2 + tgt4 at the head of every aux file
 const FIRST_FETCH = 1 << 20 // 1 MiB - covers small headers in one round trip
 
 const LINEAR: Record<string, string> = {
@@ -205,11 +214,17 @@ function basename(url: string): string {
   return decodeURIComponent(path.slice(path.lastIndexOf('/') + 1)) || 'model.gguf'
 }
 
-/** Build the manifest from a parsed header. */
-function buildManifest(h: Header, dataFile: string): Manifest {
+/** Build the manifest and its aux bytes from a parsed header. */
+function buildManifest(h: Header, dataFile: string): { manifest: Manifest; aux: Uint8Array } {
+  const archName = h.meta['general.architecture'] as string
+  if (archName === 'qwen35') return buildQwen35Manifest(h, dataFile)
+  return { manifest: buildQwen3Manifest(h, dataFile), aux: ggufLuts() }
+}
+
+/** The dense `qwen3` backbone (Bonsai 1.7B / 4B / 8B): every projection Q1_0. */
+function buildQwen3Manifest(h: Header, dataFile: string): Manifest {
   const { meta, tensors: gg, dataStart } = h
   const archName = meta['general.architecture'] as string
-  if (archName === 'qwen35') return buildQwen35Manifest(h, dataFile)
   if (archName !== 'qwen3')
     throw new Error(`bitgpu/gguf: unsupported architecture '${archName}' (bitgpu implements qwen3 and the qwen35 hybrid)`)
   const P = (k: string): unknown => {
@@ -314,11 +329,18 @@ function buildManifest(h: Header, dataFile: string): Manifest {
   }
 }
 
-/** Build a hybrid `qwen35` (Qwen3.5 / Bonsai-27B) manifest: a 3:1 stack of gated-DeltaNet
- *  linear-attention layers and gated full-attention layers. Full layers reuse the qwen3 tensor
- *  roles (with a doubled q_proj carrying the output gate); linear layers get their own
- *  `layers.<i>.linear.*` roles. Everything is Q1_0 except the F32 norms, conv1d and decay params. */
-function buildQwen35Manifest(h: Header, dataFile: string): Manifest {
+/** Build a hybrid `qwen35` manifest: a 3:1 stack of gated-DeltaNet linear-attention layers and
+ *  gated full-attention layers. Full layers reuse the qwen3 tensor roles (with a doubled q_proj
+ *  carrying the output gate); linear layers get their own `layers.<i>.linear.*` roles.
+ *
+ *  Two families share this architecture:
+ *  - Bonsai-27B (1-bit): every projection Q1_0, including the DeltaNet a/b projections.
+ *  - Ternary-Bonsai-2 (2B / 4B / 9B / 27B, and 2.5-27B): projections in one of the three ternary
+ *    packings, stored in a Hadamard-rotated basis (`prism.hadamard.*`), the a/b projections as
+ *    dense F32 or BF16, an optional extra multi-token-prediction block that plain inference
+ *    skips (`nextn_predict_layers`).
+ *  Returns the manifest and its aux bytes (the LUTs, then the Hadamard sign vectors). */
+function buildQwen35Manifest(h: Header, dataFile: string): { manifest: Manifest; aux: Uint8Array } {
   const { meta, tensors: gg, dataStart } = h
   const P = (k: string): unknown => {
     const v = meta[`qwen35.${k}`]
@@ -326,7 +348,11 @@ function buildQwen35Manifest(h: Header, dataFile: string): Manifest {
     return v
   }
   const hidden = Number(P('embedding_length'))
-  const layers = Number(P('block_count'))
+  // A multi-token-prediction file carries its draft head as extra trailing blocks: the model
+  // proper is blocks 0 .. block_count - nextn_predict_layers - 1, and nothing else reads them.
+  const nextn = Number(meta['qwen35.nextn_predict_layers'] ?? 0)
+  const layers = Number(P('block_count')) - nextn
+  if (!(layers > 0)) throw new Error(`bitgpu/gguf: block_count ${P('block_count')} leaves no layers after ${nextn} nextn_predict_layers`)
   const inter = Number(P('feed_forward_length'))
   const heads = Number(P('attention.head_count'))
   const kvHeads = Number(P('attention.head_count_kv'))
@@ -350,14 +376,80 @@ function buildQwen35Manifest(h: Header, dataFile: string): Manifest {
   const vocab = embd.dims[1]
   const tied = !('output.weight' in gg)
 
-  const region = (gname: string, N: number, K: number): ManifestRef => {
+  // ---- Hadamard basis (prism.hadamard.*) ----
+  // A rotated model read without its transform generates fluent garbage with no error, so every
+  // key is checked against what the kernels implement and anything else is refused here.
+  const HK = 'prism.hadamard.'
+  const hasHadamard = Object.keys(meta).some((k) => k.startsWith(HK))
+  const rotated = new Set<string>()
+  let hadamard: HadamardArch | undefined
+  let signBytes = new Uint8Array(0)
+  if (hasHadamard) {
+    const H = (k: string): unknown => {
+      const v = meta[HK + k]
+      if (v === undefined) throw new Error(`bitgpu/gguf: header is missing ${HK}${k}`)
+      return v
+    }
+    const version = Number(H('version'))
+    if (version !== 1 && version !== 2) throw new Error(`bitgpu/gguf: unsupported ${HK}version ${version} (this parser implements 1 and 2)`)
+    if (H('transform') !== 'normalized-sylvester-walsh-hadamard') throw new Error(`bitgpu/gguf: unsupported ${HK}transform '${H('transform')}'`)
+    if (H('axis') !== 'input-last-dimension') throw new Error(`bitgpu/gguf: unsupported ${HK}axis '${H('axis')}'`)
+    const signMode = H('sign_mode')
+    if (signMode !== 'explicit' && signMode !== 'identity') throw new Error(`bitgpu/gguf: unsupported ${HK}sign_mode '${signMode}'`)
+    const blockSize = Number(H('block_size'))
+    if (!(blockSize >= 2) || (blockSize & (blockSize - 1)) !== 0) throw new Error(`bitgpu/gguf: ${HK}block_size ${blockSize} is not a power of two`)
+    // The version only says where the LM head lives: 2 = the head IS the rotated embedding
+    // table (no output.weight tensor), 1 = a separate output.weight.
+    const tiedOutput = meta[HK + 'tied_output'] === true
+    if ((version === 2) !== tiedOutput) throw new Error(`bitgpu/gguf: ${HK}version ${version} with tied_output=${tiedOutput} (version 2 requires a tied output, version 1 forbids it)`)
+    if (tiedOutput !== tied) throw new Error(`bitgpu/gguf: ${HK}tied_output=${tiedOutput} but the file ${tied ? 'has no' : 'has an'} output.weight tensor`)
+    const inverse = H('inverse_weight_names') as unknown[]
+    if (!Array.isArray(inverse) || inverse.length !== 1 || inverse[0] !== 'token_embd.weight')
+      throw new Error(`bitgpu/gguf: ${HK}inverse_weight_names must be exactly ["token_embd.weight"]`)
+    const widths = (H('sign_widths') as unknown[]).map(Number)
+    const values = signMode === 'identity' ? null : (H('sign_values') as unknown[])
+    const total = widths.reduce((a, b) => a + b, 0)
+    if (values && values.length !== total) throw new Error(`bitgpu/gguf: ${HK}sign_values has ${values.length} entries, sign_widths sum to ${total}`)
+    if (new Set(widths).size !== widths.length) throw new Error(`bitgpu/gguf: ${HK}sign_widths repeats a width`)
+    // One sign vector per input width, consecutive slices of sign_values in sign_widths order.
+    // Stored in the aux file after the LUTs as int8.
+    signBytes = new Uint8Array(total)
+    const signs: Record<string, ManifestRef> = {}
+    let off = 0
+    for (const w of widths) {
+      if (!(w > 0) || w % blockSize !== 0) throw new Error(`bitgpu/gguf: ${HK}sign width ${w} is not a multiple of block_size ${blockSize}`)
+      for (let i = 0; i < w; i++) {
+        const v = values ? Number(values[off + i]) : 1
+        if (v !== 1 && v !== -1) throw new Error(`bitgpu/gguf: ${HK}sign_values[${off + i}] is ${v} (must be +1 or -1)`)
+        signBytes[off + i] = v & 0xff
+      }
+      signs[String(w)] = { dtype: 'INT8', shape: [w], src: 'aux', off: LUT_BYTES + off, len: w }
+      off += w
+    }
+    for (const n of H('weight_names') as unknown[]) rotated.add(String(n))
+    hadamard = { version, block_size: blockSize, signs }
+    if (meta[HK + 'gdn_v_grouped'] === true) hadamard.gdn_v_grouped = true
+  }
+  /** The Hadamard field of a tensor whose input the runtime must rotate, checked against the
+   *  sign vectors the file provides. */
+  const rot = (gname: string, K: number): { hadamard?: 'input' } => {
+    if (!rotated.delete(gname)) return {}
+    if (!hadamard!.signs[String(K)]) throw new Error(`bitgpu/gguf: ${gname} is Hadamard-rotated but ${HK}sign_widths has no vector for its input width ${K}`)
+    return { hadamard: 'input' }
+  }
+
+  /** The byte range of a packed (1-bit or ternary) tensor inside the GGUF (used unchanged), and
+   *  its container. `K` must be a whole number of scale groups. */
+  const packed = (gname: string, N: number, K: number): { container: string; block: number; ternary: boolean; weight: ManifestRef } => {
     const t = gg[gname]
     if (!t) throw new Error(`bitgpu/gguf: header has no ${gname} tensor`)
-    if (t.type !== Q1_0) throw new Error(`bitgpu/gguf: ${gname}: expected ggml type 41 (Q1_0), got ${t.type}`)
-    if (K % 128 !== 0) throw new Error(`bitgpu/gguf: ${gname}: K=${K} not a multiple of the 128-wide blocks`)
+    const pk = t.type === Q1_0 ? { container: 'q1_0', group: 128, bytes: BLK } : TERNARY[t.type]
+    if (!pk) throw new Error(`bitgpu/gguf: ${gname}: expected a 1-bit (ggml type 41) or ternary (42, 142, 143) tensor, got type ${t.type}`)
+    if (K % 128 !== 0) throw new Error(`bitgpu/gguf: ${gname}: K=${K} not a multiple of 128`)
     const [gk, gn] = t.dims.length === 2 ? [t.dims[0], t.dims[1]] : [t.dims[0], 1]
     if (gk !== K || gn !== N) throw new Error(`bitgpu/gguf: ${gname}: dims [${t.dims}] do not match expected [${K}, ${N}]`)
-    return { dtype: 'UINT8', shape: [N, (K / 128) * BLK], src: 'data', off: dataStart + t.off, len: N * (K / 128) * BLK }
+    const len = N * (K / pk.group) * pk.bytes
+    return { container: pk.container, block: pk.group, ternary: t.type !== Q1_0, weight: { dtype: 'UINT8', shape: [N, (K / pk.group) * pk.bytes], src: 'data', off: dataStart + t.off, len } }
   }
   const f32Ref = (gname: string, dims: number[]): ManifestRef => {
     const t = gg[gname]
@@ -368,9 +460,25 @@ function buildQwen35Manifest(h: Header, dataFile: string): Manifest {
     const n = dims.reduce((a, b) => a * b, 1)
     return { dtype: 'FLOAT', shape: dims, src: 'data', off: dataStart + t.off, len: n * 4 }
   }
-  const bin = (gname: string, N: number, K: number): ManifestTensor => ({
-    kind: 'binary', N, K, block: 128, bits: 2, lut: 'tgt2', container: 'q1_0', weight: region(gname, N, K),
-  })
+  /** A projection y = x @ W^T with W [N, K]: 1-bit or ternary. */
+  const bin = (gname: string, N: number, K: number): ManifestTensor => {
+    const p = packed(gname, N, K)
+    return p.ternary
+      ? { kind: 'ternary', N, K, block: p.block, container: p.container, ...rot(gname, K), weight: p.weight }
+      : { kind: 'binary', N, K, block: 128, bits: 2, lut: 'tgt2', container: 'q1_0', weight: p.weight }
+  }
+  /** A projection that may also be stored dense: the Ternary-Bonsai-2 models keep the DeltaNet
+   *  decay/beta inputs (a tiny [value_heads, hidden] matrix) in F32, or BF16 on the 2-27B. Dense
+   *  entries carry shape [N, K]; the loader widens BF16 to f32. They are never rotated. */
+  const binOrDense = (gname: string, N: number, K: number): ManifestTensor => {
+    const t = gg[gname]
+    if (!t) throw new Error(`bitgpu/gguf: header has no ${gname} tensor`)
+    if (t.type !== F32 && t.type !== BF16) return bin(gname, N, K)
+    if (t.dims.length !== 2 || t.dims[0] !== K || t.dims[1] !== N) throw new Error(`bitgpu/gguf: ${gname}: dims [${t.dims}] do not match expected [${K}, ${N}]`)
+    return t.type === F32
+      ? { kind: 'f32', N, K, weight: { dtype: 'FLOAT', shape: [N, K], src: 'data', off: dataStart + t.off, len: N * K * 4 } }
+      : { kind: 'f32', N, K, weight: { dtype: 'BFLOAT16', shape: [N, K], src: 'data', off: dataStart + t.off, len: N * K * 2 } }
+  }
   const f32 = (gname: string, dims: number[]): ManifestTensor => ({ kind: 'f32', weight: f32Ref(gname, dims) })
 
   const layer_types: ('linear' | 'full')[] = []
@@ -396,8 +504,8 @@ function buildQwen35Manifest(h: Header, dataFile: string): Manifest {
       // depthwise conv1d + per-head A_log/dt_bias + gated RMSNorm + out_proj.
       tensors[`layers.${li}.linear.in_qkv`] = bin(`blk.${li}.attn_qkv.weight`, keyDim * 2 + valueDim, hidden)
       tensors[`layers.${li}.linear.z`] = bin(`blk.${li}.attn_gate.weight`, valueDim, hidden)
-      tensors[`layers.${li}.linear.a`] = bin(`blk.${li}.ssm_alpha.weight`, nvHeads, hidden)
-      tensors[`layers.${li}.linear.b`] = bin(`blk.${li}.ssm_beta.weight`, nvHeads, hidden)
+      tensors[`layers.${li}.linear.a`] = binOrDense(`blk.${li}.ssm_alpha.weight`, nvHeads, hidden)
+      tensors[`layers.${li}.linear.b`] = binOrDense(`blk.${li}.ssm_beta.weight`, nvHeads, hidden)
       tensors[`layers.${li}.linear.conv1d`] = f32(`blk.${li}.ssm_conv1d.weight`, [convK, keyDim * 2 + valueDim])
       tensors[`layers.${li}.linear.A_log`] = f32(`blk.${li}.ssm_a`, [nvHeads])
       tensors[`layers.${li}.linear.dt_bias`] = f32(`blk.${li}.ssm_dt.bias`, [nvHeads])
@@ -406,19 +514,40 @@ function buildQwen35Manifest(h: Header, dataFile: string): Manifest {
     }
   }
   tensors[`layers.${layers}.final_norm_layernorm`] = f32('output_norm.weight', [hidden])
-  tensors['embed_tokens'] = {
-    kind: 'q4', rows: vocab, cols: hidden, block: 128, bits: 4, lut: 'tgt4',
-    container: 'q1_0', weight: region('token_embd.weight', vocab, hidden),
+  const emb = packed('token_embd.weight', vocab, hidden)
+  if (emb.ternary) {
+    // Rotated models store the table in the rotated basis: a looked-up row is rotated back.
+    tensors['embed_tokens'] = { kind: 'ternary', N: vocab, K: hidden, block: emb.block, container: emb.container, ...(hadamard ? { hadamard: 'inverse' as const } : {}), weight: emb.weight }
+    // A tied head reads the same bytes as a projection whose input is rotated (Hadamard version 2).
+    tensors['lm_head'] = tied
+      ? { kind: 'ternary', N: vocab, K: hidden, block: emb.block, container: emb.container, ...(hadamard ? { hadamard: 'input' as const } : {}), weight: emb.weight }
+      : bin('output.weight', vocab, hidden)
+    if (hadamard && tied && !hadamard.signs[String(hidden)]) throw new Error(`bitgpu/gguf: the tied output needs a sign vector for width ${hidden}`)
+  } else {
+    tensors['embed_tokens'] = { kind: 'q4', rows: vocab, cols: hidden, block: 128, bits: 4, lut: 'tgt4', container: 'q1_0', weight: emb.weight }
+    tensors['lm_head'] = { kind: 'q2', N: vocab, K: hidden, block: 128, bits: 2, lut: 'tgt2', container: 'q1_0', weight: packed(tied ? 'token_embd.weight' : 'output.weight', vocab, hidden).weight }
   }
-  tensors['lm_head'] = {
-    kind: 'q2', N: vocab, K: hidden, block: 128, bits: 2, lut: 'tgt2',
-    container: 'q1_0', weight: region(tied ? 'token_embd.weight' : 'output.weight', vocab, hidden),
+  // Every rotated weight must have been mapped: a name left over is a matrix this parser does
+  // not know how to feed. The extra blocks of a multi-token-prediction file are the one
+  // exception (they are not loaded), as is token_embd, which a tied output lists in neither set.
+  for (const n of rotated) {
+    const m = /^blk\.(\d+)\./.exec(n)
+    if (m && Number(m[1]) >= layers) continue
+    throw new Error(`bitgpu/gguf: ${HK}weight_names lists '${n}', which this parser does not map to a projection`)
   }
+  // One packing per model: the kernels are compiled for one scale-group size.
+  const containers = new Set(Object.values(tensors).filter((t) => t.container).map((t) => t.container))
+  if (containers.size !== 1) throw new Error(`bitgpu/gguf: mixed weight packings in one file (${[...containers].join(', ')})`)
+  if (hadamard && containers.has('q1_0')) throw new Error('bitgpu/gguf: Hadamard-rotated 1-bit weights are not supported')
 
   const eos = meta['tokenizer.ggml.eos_token_id']
   if (eos === undefined) throw new Error('bitgpu/gguf: header is missing tokenizer.ggml.eos_token_id')
   const stem = dataFile.replace(/\.gguf$/i, '')
-  return {
+  const luts = ggufLuts()
+  const aux = new Uint8Array(luts.length + signBytes.length)
+  aux.set(luts)
+  aux.set(signBytes, luts.length)
+  const manifest: Manifest = {
     version: 2,
     data_file: dataFile,
     aux_file: `${stem}.aux.bin`,
@@ -432,6 +561,7 @@ function buildQwen35Manifest(h: Header, dataFile: string): Manifest {
         layer_types, linear_key_heads: nkHeads, linear_value_heads: nvHeads,
         linear_head_dim: stateDim, conv_kernel: convK, rotary_dim: rotaryDim,
       },
+      ...(hadamard ? { hadamard } : {}),
     },
     luts: {
       tgt2: { dtype: 'UINT8', shape: [256, 2], src: 'aux', off: 0, len: 512 },
@@ -439,13 +569,14 @@ function buildQwen35Manifest(h: Header, dataFile: string): Manifest {
     },
     tensors,
   }
+  return { manifest, aux }
 }
 
 /** Parse a GGUF header already in memory (e.g. from a File). Grows nothing - the buffer must
  *  contain the full header (weights past it are not needed). */
 export function fromGgufBytes(buf: ArrayBuffer, dataFile: string): { manifest: Manifest; aux: Uint8Array } {
   try {
-    return { manifest: buildManifest(parseHeader(buf), dataFile), aux: ggufLuts() }
+    return buildManifest(parseHeader(buf), dataFile)
   } catch (e) {
     if (e instanceof OutOfData) throw new Error('bitgpu/gguf: buffer ends inside the GGUF header (pass more bytes)')
     throw e
@@ -463,8 +594,7 @@ export async function fromGguf(url: string, options: FromGgufOptions = {}): Prom
   for (;;) {
     try {
       // `have` always owns its exactly-sized buffer (fresh Uint8Array per round)
-      const manifest = buildManifest(parseHeader(have.buffer as ArrayBuffer), basename(url))
-      return { manifest, aux: ggufLuts(), dataUrl: url }
+      return { ...buildManifest(parseHeader(have.buffer as ArrayBuffer), basename(url)), dataUrl: url }
     } catch (e) {
       if (!(e instanceof OutOfData)) throw e
       if (have.byteLength < size) throw new Error(`bitgpu/gguf: ${url} ends inside its own header (truncated file?)`)

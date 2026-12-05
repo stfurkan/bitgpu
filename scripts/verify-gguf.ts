@@ -74,7 +74,10 @@ for (const dir of readdirSync(join(root, 'models'), { withFileTypes: true })) {
   const auxName = readdirSync(join(root, 'models', dir.name)).find((f) => f.endsWith('.aux.bin'))
   if (!auxName) continue
   const committed = readFileSync(join(root, 'models', dir.name, auxName))
-  check(`${dir.name}/${auxName}`, committed.length === luts.length && committed.equals(Buffer.from(luts)))
+  // a rotated (Ternary-Bonsai-2) model's aux file carries its sign vectors after the LUTs
+  const arch = JSON.parse(readFileSync(join(root, 'models', dir.name, 'manifest.json'), 'utf8')).arch
+  const signLen = Object.values((arch.hadamard?.signs ?? {}) as Record<string, { len: number }>).reduce((n, r) => n + r.len, 0)
+  check(`${dir.name}/${auxName}`, committed.length === luts.length + signLen && committed.subarray(0, luts.length).equals(Buffer.from(luts)) && committed.subarray(luts.length).every((v) => v === 1 || v === 0xff))
   auxCount++
 }
 check('found committed gguf aux files', auxCount >= 3, `(${auxCount})`)
@@ -158,13 +161,26 @@ console.log('behavior checks...')
   check('non-GGUF bytes rejected loudly', threw.includes('bad magic'), threw.slice(0, 60))
 }
 
-// ── 4. Hybrid qwen35 (Bonsai-27B arch) parse from a synthetic minimal header ──
-// The real Bonsai-27B GGUF is 3.8 GB (no CI weights), so exercise the qwen35 branch on a tiny
-// hand-built header: 4 blocks (3 linear + 1 full), untied lm_head. The real header is validated
-// out-of-band by tools; this guards the branch + tensor mapping in CI. (Header only - the parser
-// never reads tensor data, so dummy offsets are fine.)
-console.log('hybrid qwen35 parse (synthetic minimal header)...')
-{
+// ── 4. Hybrid qwen35 parse from synthetic minimal headers ──
+// The real qwen35 GGUFs are 0.4 - 7.6 GB (no CI weights), so the branch is exercised on tiny
+// hand-built headers: 4 blocks (3 linear + 1 full). The parser never reads tensor data, so
+// dummy offsets are fine. One builder covers both families that share the architecture: the
+// 1-bit Bonsai-27B layout, and the Ternary-Bonsai-2 layout in each of its packings with the
+// Hadamard metadata, dense F32 / BF16 decay projections, and the optional MTP block.
+interface SynthOpts {
+  /** ggml type of every projection: 41 (Q1_0) or a ternary packing (42 / 142 / 143) */
+  pack: number
+  /** ggml type of ssm_alpha / ssm_beta: the packing itself (gen-1), 0 (F32) or 30 (BF16) */
+  ab?: number
+  tied?: boolean
+  /** prism.hadamard.* keys; `null` drops a key, any other value replaces the default */
+  hadamard?: Record<string, unknown> | false
+  /** extra trailing multi-token-prediction blocks */
+  nextn?: number
+  /** edit the tensor list before it is written */
+  tweak?: (tn: Array<{ n: string; d: number[]; t: number }>) => void
+}
+function synthQwen35(o: SynthOpts): ArrayBuffer {
   const enc = new TextEncoder()
   const bytes: number[] = []
   const u8 = (v: number): void => void bytes.push(v & 0xff)
@@ -176,8 +192,12 @@ console.log('hybrid qwen35 parse (synthetic minimal header)...')
   const kU32 = (k: string, v: number) => kv.push(() => { str(k); u32(4); u32(v) })
   const kF32 = (k: string, v: number) => kv.push(() => { str(k); u32(6); f32v(v) })
   const kStr = (k: string, v: string) => kv.push(() => { str(k); u32(8); str(v) })
+  const kBool = (k: string, v: boolean) => kv.push(() => { str(k); u32(7); u8(v ? 1 : 0) })
+  const kArrI32 = (k: string, v: number[]) => kv.push(() => { str(k); u32(9); u32(5); u64(v.length); v.forEach((x) => u32(x >>> 0)) })
+  const kArrStr = (k: string, v: string[]) => kv.push(() => { str(k); u32(9); u32(8); u64(v.length); v.forEach((x) => str(x)) })
+  const BLOCKS = 4, nextn = o.nextn ?? 0, tied = o.tied ?? false
   kStr('general.architecture', 'qwen35')
-  kU32('qwen35.embedding_length', 256); kU32('qwen35.block_count', 4); kU32('qwen35.feed_forward_length', 512)
+  kU32('qwen35.embedding_length', 256); kU32('qwen35.block_count', BLOCKS + nextn); kU32('qwen35.feed_forward_length', 512)
   kU32('qwen35.attention.head_count', 2); kU32('qwen35.attention.head_count_kv', 1)
   kU32('qwen35.attention.key_length', 128); kU32('qwen35.attention.value_length', 128)
   kU32('qwen35.full_attention_interval', 4)
@@ -186,30 +206,59 @@ console.log('hybrid qwen35 parse (synthetic minimal header)...')
   kU32('qwen35.rope.dimension_count', 64); kF32('qwen35.rope.freq_base', 1e6)
   kF32('qwen35.attention.layer_norm_rms_epsilon', 1e-6); kU32('qwen35.context_length', 262144)
   kU32('tokenizer.ggml.eos_token_id', 42)
-  const [F32T, Q1] = [0, 41]
-  const tn: Array<{ n: string; d: number[]; t: number }> = [
-    { n: 'token_embd.weight', d: [256, 256], t: Q1 }, { n: 'output.weight', d: [256, 256], t: Q1 },
-    { n: 'output_norm.weight', d: [256], t: F32T },
-  ]
-  for (let li = 0; li < 4; li++) {
+  if (nextn) kU32('qwen35.nextn_predict_layers', nextn)
+  const F32T = 0, Q = o.pack, AB = o.ab ?? o.pack
+  const tn: Array<{ n: string; d: number[]; t: number }> = [{ n: 'token_embd.weight', d: [256, 256], t: Q }, { n: 'output_norm.weight', d: [256], t: F32T }]
+  if (!tied) tn.push({ n: 'output.weight', d: [256, 256], t: Q })
+  const proj: string[] = [] // every projection of the model proper, i.e. what a rotated model lists
+  const P = (n: string, d: number[], t = Q): void => { tn.push({ n, d, t }); if (t === Q) proj.push(n) }
+  for (let li = 0; li < BLOCKS + nextn; li++) {
     tn.push({ n: `blk.${li}.attn_norm.weight`, d: [256], t: F32T }, { n: `blk.${li}.post_attention_norm.weight`, d: [256], t: F32T })
-    tn.push({ n: `blk.${li}.ffn_gate.weight`, d: [256, 512], t: Q1 }, { n: `blk.${li}.ffn_up.weight`, d: [256, 512], t: Q1 }, { n: `blk.${li}.ffn_down.weight`, d: [512, 256], t: Q1 })
-    if (li % 4 === 3) {
-      tn.push({ n: `blk.${li}.attn_q.weight`, d: [256, 512], t: Q1 }, { n: `blk.${li}.attn_k.weight`, d: [256, 128], t: Q1 },
-        { n: `blk.${li}.attn_v.weight`, d: [256, 128], t: Q1 }, { n: `blk.${li}.attn_output.weight`, d: [256, 256], t: Q1 },
-        { n: `blk.${li}.attn_q_norm.weight`, d: [128], t: F32T }, { n: `blk.${li}.attn_k_norm.weight`, d: [128], t: F32T })
+    P(`blk.${li}.ffn_gate.weight`, [256, 512]); P(`blk.${li}.ffn_up.weight`, [256, 512]); P(`blk.${li}.ffn_down.weight`, [512, 256])
+    if (li % 4 === 3 || li >= BLOCKS) {
+      P(`blk.${li}.attn_q.weight`, [256, 512]); P(`blk.${li}.attn_k.weight`, [256, 128]); P(`blk.${li}.attn_v.weight`, [256, 128]); P(`blk.${li}.attn_output.weight`, [256, 256])
+      tn.push({ n: `blk.${li}.attn_q_norm.weight`, d: [128], t: F32T }, { n: `blk.${li}.attn_k_norm.weight`, d: [128], t: F32T })
     } else {
-      tn.push({ n: `blk.${li}.attn_qkv.weight`, d: [256, 1024], t: Q1 }, { n: `blk.${li}.attn_gate.weight`, d: [256, 512], t: Q1 },
-        { n: `blk.${li}.ssm_alpha.weight`, d: [256, 4], t: Q1 }, { n: `blk.${li}.ssm_beta.weight`, d: [256, 4], t: Q1 },
-        { n: `blk.${li}.ssm_conv1d.weight`, d: [4, 1024], t: F32T }, { n: `blk.${li}.ssm_a`, d: [4], t: F32T },
-        { n: `blk.${li}.ssm_dt.bias`, d: [4], t: F32T }, { n: `blk.${li}.ssm_norm.weight`, d: [128], t: F32T }, { n: `blk.${li}.ssm_out.weight`, d: [512, 256], t: Q1 })
+      P(`blk.${li}.attn_qkv.weight`, [256, 1024]); P(`blk.${li}.attn_gate.weight`, [256, 512])
+      P(`blk.${li}.ssm_alpha.weight`, [256, 4], AB); P(`blk.${li}.ssm_beta.weight`, [256, 4], AB)
+      tn.push({ n: `blk.${li}.ssm_conv1d.weight`, d: [4, 1024], t: F32T }, { n: `blk.${li}.ssm_a`, d: [4], t: F32T },
+        { n: `blk.${li}.ssm_dt.bias`, d: [4], t: F32T }, { n: `blk.${li}.ssm_norm.weight`, d: [128], t: F32T })
+      P(`blk.${li}.ssm_out.weight`, [512, 256])
     }
   }
+  if (o.hadamard !== false && o.pack !== 41) {
+    // widths 256 (hidden, attn_output input) and 512 (MLP down, ssm_out input); block 128
+    const signs = Array.from({ length: 256 + 512 }, (_, i) => ((i * 7 + (i >> 3)) % 3 === 0 ? -1 : 1))
+    const H: Record<string, unknown> = {
+      version: tied ? 2 : 1, block_size: 128, transform: 'normalized-sylvester-walsh-hadamard', axis: 'input-last-dimension', sign_mode: 'explicit',
+      weight_names: [...(tied ? [] : ['output.weight']), ...proj], sign_widths: [256, 512], sign_values: signs, inverse_weight_names: ['token_embd.weight'],
+      ...(tied ? { tied_output: true } : {}), gdn_v_grouped: true, ...(o.hadamard ?? {}),
+    }
+    for (const [k, v] of Object.entries(H)) {
+      const key = `prism.hadamard.${k}`
+      if (v === null) continue
+      if (typeof v === 'number') kU32(key, v)
+      else if (typeof v === 'string') kStr(key, v)
+      else if (typeof v === 'boolean') kBool(key, v)
+      else if (Array.isArray(v) && typeof v[0] === 'number') kArrI32(key, v as number[])
+      else kArrStr(key, v as string[])
+    }
+  }
+  o.tweak?.(tn)
   enc.encode('GGUF').forEach((x) => u8(x)); u32(3); u64(tn.length); u64(kv.length)
   kv.forEach((f) => f())
   tn.forEach((t, idx) => { str(t.n); u32(t.d.length); t.d.forEach((d) => u64(d)); u32(t.t); u64(idx * 32) }) // distinct offsets
   for (let i = 0; i < 64; i++) u8(0) // pad past the header
-  const { manifest: m } = fromGgufBytes(new Uint8Array(bytes).buffer as ArrayBuffer, 'tiny-qwen35.gguf')
+  return new Uint8Array(bytes).buffer as ArrayBuffer
+}
+const rejects = (o: SynthOpts, needle: string): boolean => {
+  try { fromGgufBytes(synthQwen35(o), 'x.gguf'); return false } catch (e) { return String(e).includes(needle) }
+}
+
+console.log('hybrid qwen35 parse, 1-bit (synthetic header)...')
+{
+  const buf = synthQwen35({ pack: 41 })
+  const { manifest: m, aux } = fromGgufBytes(buf, 'tiny-qwen35.gguf')
   const A = m.arch, Hb = A.hybrid, Tn = m.tensors
   check('qwen35 model_type', A.model_type === 'qwen3_5')
   check('qwen35 hybrid present', Hb !== undefined)
@@ -219,7 +268,66 @@ console.log('hybrid qwen35 parse (synthetic minimal header)...')
   check('qwen35 L0.linear.in_qkv', Tn['layers.0.linear.in_qkv']?.N === 1024 && Tn['layers.0.linear.in_qkv']?.K === 256)
   check('qwen35 L0.linear.conv1d', Tn['layers.0.linear.conv1d']?.kind === 'f32' && JSON.stringify(Tn['layers.0.linear.conv1d']?.weight?.shape) === '[4,1024]')
   check('qwen35 L3.attn.q_proj doubled', Tn['layers.3.attn.q_proj']?.N === 512 && Tn['layers.0.attn.q_proj'] === undefined)
-  check('qwen35 bad-arch still rejected', (() => { try { fromGgufBytes(new Uint8Array(bytes.slice(0, 4)).buffer as ArrayBuffer, 'x.gguf'); return false } catch { return true } })())
+  check('qwen35 1-bit a/b stay Q1_0 projections', Tn['layers.0.linear.a']?.kind === 'binary' && Tn['layers.0.linear.a']?.container === 'q1_0')
+  check('qwen35 1-bit: no Hadamard, aux is the LUTs only', A.hadamard === undefined && aux.length === 1536 && Object.values(Tn).every((t) => t.hadamard === undefined))
+  check('qwen35 bad-arch still rejected', (() => { try { fromGgufBytes(buf.slice(0, 4), 'x.gguf'); return false } catch { return true } })())
+}
+
+console.log('hybrid qwen35 parse, Ternary-Bonsai-2 layout (synthetic headers)...')
+{
+  // the three packings: scale-group size and bytes per group
+  for (const [type, container, group, blk] of [[42, 'q2_0', 64, 18], [142, 'pq2_0', 128, 34], [143, 'ptq1_0', 128, 28]] as const) {
+    const { manifest: m } = fromGgufBytes(synthQwen35({ pack: type, ab: 0 }), 't.gguf')
+    const t = m.tensors['layers.0.mlp.down_proj'] // N 256, K 512
+    check(`type ${type} -> ${container}, group ${group}, ${blk} bytes per group`,
+      t.kind === 'ternary' && t.container === container && t.block === group && t.weight!.len === 256 * (512 / group) * blk && m.tensors['embed_tokens'].container === container)
+  }
+  // untied (Hadamard version 1), F32 decay projections
+  const u = fromGgufBytes(synthQwen35({ pack: 142, ab: 0 }), 't.gguf')
+  const Tu = u.manifest.tensors, Hu = u.manifest.arch.hadamard
+  check('version 1: untied head from output.weight, input-rotated', Hu?.version === 1 && Tu['lm_head'].weight!.off !== Tu['embed_tokens'].weight!.off && Tu['lm_head'].hadamard === 'input')
+  check('embedding is inverse-rotated', Tu['embed_tokens'].hadamard === 'inverse' && Tu['embed_tokens'].kind === 'ternary' && Tu['embed_tokens'].N === 256 && Tu['embed_tokens'].K === 256)
+  check('every projection is input-rotated', ['layers.0.linear.in_qkv', 'layers.0.linear.z', 'layers.0.linear.out_proj', 'layers.0.mlp.gate_proj', 'layers.0.mlp.up_proj', 'layers.0.mlp.down_proj',
+    'layers.3.attn.q_proj', 'layers.3.attn.k_proj', 'layers.3.attn.v_proj', 'layers.3.attn.o_proj'].every((n) => Tu[n].hadamard === 'input'))
+  check('F32 a/b: dense [value_heads, hidden], not rotated', Tu['layers.0.linear.a'].kind === 'f32' && Tu['layers.0.linear.a'].N === 4 && Tu['layers.0.linear.a'].K === 256
+    && Tu['layers.0.linear.a'].weight!.dtype === 'FLOAT' && Tu['layers.0.linear.a'].weight!.len === 4 * 256 * 4 && Tu['layers.0.linear.a'].hadamard === undefined && Tu['layers.0.linear.b'].kind === 'f32')
+  check('block size and gdn_v_grouped carried', Hu?.block_size === 128 && Hu?.gdn_v_grouped === true)
+  const s256 = Hu?.signs['256'], s512 = Hu?.signs['512']
+  const want = Array.from({ length: 768 }, (_, i) => ((i * 7 + (i >> 3)) % 3 === 0 ? 0xff : 1))
+  check('sign vectors: one per input width, int8 in the aux file after the LUTs', s256?.off === 1536 && s256?.len === 256 && s512?.off === 1536 + 256 && s512?.len === 512 && s256?.src === 'aux' && s256?.dtype === 'INT8'
+    && u.aux.length === 1536 + 768 && want.every((v, i) => u.aux[1536 + i] === v) && Buffer.from(u.aux.subarray(0, 1536)).equals(Buffer.from(ggufLuts())))
+  // BF16 decay projections (the 2-27B)
+  const bf = fromGgufBytes(synthQwen35({ pack: 142, ab: 30 }), 't.gguf').manifest.tensors['layers.1.linear.b']
+  check('BF16 a/b: dense, dtype BFLOAT16, 2 bytes per weight', bf.kind === 'f32' && bf.N === 4 && bf.K === 256 && bf.weight!.dtype === 'BFLOAT16' && bf.weight!.len === 4 * 256 * 2 && JSON.stringify(bf.weight!.shape) === '[4,256]')
+  // tied (Hadamard version 2)
+  const t2 = fromGgufBytes(synthQwen35({ pack: 142, ab: 0, tied: true }), 't.gguf').manifest
+  check('version 2: tied head is the embedding bytes, input-rotated', t2.arch.hadamard?.version === 2 && t2.arch.tie_word_embeddings === true
+    && t2.tensors['lm_head'].weight!.off === t2.tensors['embed_tokens'].weight!.off && t2.tensors['lm_head'].hadamard === 'input' && t2.tensors['embed_tokens'].hadamard === 'inverse')
+  // gdn_v_grouped absent (the 2B), sign_mode identity
+  const ng = fromGgufBytes(synthQwen35({ pack: 142, ab: 0, hadamard: { gdn_v_grouped: null } }), 't.gguf').manifest
+  check('gdn_v_grouped absent stays absent', ng.arch.hadamard !== undefined && ng.arch.hadamard.gdn_v_grouped === undefined)
+  const idn = fromGgufBytes(synthQwen35({ pack: 142, ab: 0, hadamard: { sign_mode: 'identity', sign_values: null } }), 't.gguf')
+  check('sign_mode identity: all-plus sign vectors', idn.aux.length === 1536 + 768 && idn.aux.subarray(1536).every((v) => v === 1))
+  // multi-token-prediction file: the extra block is not part of the model
+  const mtp = fromGgufBytes(synthQwen35({ pack: 142, ab: 0, nextn: 1 }), 't.gguf').manifest
+  check('MTP file: layers = block_count - nextn_predict_layers, extra block ignored', mtp.arch.layers === 4 && mtp.arch.hybrid?.layer_types.length === 4
+    && mtp.tensors['layers.4.final_norm_layernorm'] !== undefined && !Object.keys(mtp.tensors).some((n) => n.startsWith('layers.4.mlp')))
+  // loud rejects: a rotated model read wrong generates fluent garbage, so nothing is guessed
+  check('rejects an unknown Hadamard version', rejects({ pack: 142, ab: 0, hadamard: { version: 3 } }, 'version 3'))
+  check('rejects version 2 with an untied head', rejects({ pack: 142, ab: 0, hadamard: { version: 2, tied_output: true } }, 'output.weight'))
+  check('rejects version 1 with a tied head', rejects({ pack: 142, ab: 0, tied: true, hadamard: { version: 1, tied_output: null } }, 'tied_output'))
+  check('rejects an unknown transform', rejects({ pack: 142, ab: 0, hadamard: { transform: 'sequency-walsh' } }, 'transform'))
+  check('rejects an unknown axis', rejects({ pack: 142, ab: 0, hadamard: { axis: 'output' } }, 'axis'))
+  check('rejects an unknown sign_mode', rejects({ pack: 142, ab: 0, hadamard: { sign_mode: 'seeded' } }, 'sign_mode'))
+  check('rejects sign_values of the wrong length', rejects({ pack: 142, ab: 0, hadamard: { sign_values: [1, -1, 1] } }, 'sign_values'))
+  check('rejects a sign value other than +1/-1', rejects({ pack: 142, ab: 0, hadamard: { sign_values: Array.from({ length: 768 }, (_, i) => (i === 5 ? 0 : 1)) } }, 'must be +1 or -1'))
+  check('rejects a width that is not a multiple of the block', rejects({ pack: 142, ab: 0, hadamard: { block_size: 1024 } }, 'multiple of block_size'))
+  check('rejects a block size that is not a power of two', rejects({ pack: 142, ab: 0, hadamard: { block_size: 96 } }, 'power of two'))
+  check('rejects a rotated matrix with no sign vector for its width', rejects({ pack: 142, ab: 0, hadamard: { sign_widths: [256], sign_values: Array(256).fill(1) } }, 'sign_widths has no vector'))
+  check('rejects a rotated name it cannot map', rejects({ pack: 142, ab: 0, hadamard: { weight_names: ['blk.0.mystery.weight'] } }, 'mystery'))
+  check('rejects a second inverse-rotated tensor', rejects({ pack: 142, ab: 0, hadamard: { inverse_weight_names: ['token_embd.weight', 'output.weight'] } }, 'inverse_weight_names'))
+  check('rejects mixed packings', rejects({ pack: 142, ab: 0, tweak: (tn) => { tn.find((t) => t.n === 'blk.0.ffn_up.weight')!.t = 42 } }, 'mixed weight packings'))
+  check('rejects an unknown tensor type', rejects({ pack: 142, ab: 0, tweak: (tn) => { tn.find((t) => t.n === 'blk.0.ffn_up.weight')!.t = 12 } }, 'got type 12'))
 }
 
 console.log(failures === 0 ? 'ALL GGUF CHECKS PASSED' : `${failures} GGUF CHECK(S) FAILED`)

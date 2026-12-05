@@ -18,10 +18,19 @@ export interface ManifestTensor {
   block?: number
   bits?: number
   lut?: string
-  /** `'q1_0'` on every 1-bit tensor: its weight ref covers an interleaved GGUF Q1_0 region
-   *  ([f16 scale][16 sign bytes] per 128-weight block), which the loader splits in-flight
-   *  into the sign and scale buffers the kernels consume. */
+  /** How the weight ref's bytes are packed in the GGUF; the loader splits each block in-flight
+   *  into the code and scale buffers the kernels consume.
+   *  - `'q1_0'` (1-bit): [f16 scale][16 sign bytes] per 128 weights.
+   *  - `'q2_0'` (ternary, ggml type 42): [f16 scale][16 code bytes] per 64 weights.
+   *  - `'pq2_0'` (ternary, type 142): [f16 scale][32 code bytes] per 128 weights.
+   *  - `'ptq1_0'` (ternary, type 143): [24 + 2 trit bytes][f16 scale] per 128 weights, expanded
+   *    to 2-bit codes at load.
+   *  Ternary codes are 2 bits per weight, lowest bits first; a weight is `(code - 1) * scale`. */
   container?: string
+  /** Hadamard basis of a ternary tensor (see {@link HadamardArch}): `'input'` = the stored weight
+   *  expects its input activation rotated (`y = W * H(D .* x)`); `'inverse'` = the embedding
+   *  table, whose looked-up row is rotated back (`h = D .* H(row)`). */
+  hadamard?: 'input' | 'inverse'
   weight?: ManifestRef
   /** set by the loader, not by manifests: the raw interleaved region of a container tensor */
   q1_0?: ManifestRef
@@ -50,6 +59,25 @@ export interface ManifestArch {
    *  attention and gated full attention. Absent for the dense qwen3 models. When present, the
    *  full-attention layers use partial RoPE ({@link HybridArch.rotary_dim}) and an output gate. */
   hybrid?: HybridArch
+  /** Hadamard-rotated weights (the Ternary-Bonsai-2 family, GGUF `prism.hadamard.*`). Absent
+   *  when the weights are stored in the plain basis. */
+  hadamard?: HadamardArch
+}
+/** Blockwise Hadamard rotation folded into the stored weights: `W_f = W * D * H`, so the runtime
+ *  feeds every such matrix `H(D .* x)` - the input multiplied by a +/-1 sign vector, then a
+ *  normalized Sylvester (natural-order) Walsh-Hadamard transform over consecutive
+ *  `block_size`-element chunks. Tensors opt in with {@link ManifestTensor.hadamard}. */
+export interface HadamardArch {
+  /** GGUF `prism.hadamard.version`: 2 = the LM head is the (rotated) embedding table, 1 = untied. */
+  version: 1 | 2
+  /** Transform block length (a power of two that divides every rotated input width). */
+  block_size: number
+  /** One sign vector per rotated input width (int8 +1/-1, `width` bytes, in the aux file);
+   *  every matrix with that input width shares it. Keyed by the width in decimal. */
+  signs: Record<string, ManifestRef>
+  /** The gated-DeltaNet value heads reach `ssm_out` in tiled order while its folded columns
+   *  are in grouped order: permute that input (tiled -> grouped) before rotating it. */
+  gdn_v_grouped?: boolean
 }
 /** The extra architecture contract for the hybrid qwen3_5 backbone. `heads`/`kv_heads`/`head_dim`
  *  on {@link ManifestArch} describe the FULL-attention layers; the linear layers are described here. */
