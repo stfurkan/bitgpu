@@ -69,7 +69,19 @@ python tools/golden-qwen35.py --delta recurrent    # sequential scan == bitgpu d
 
 `Qwen/Qwen3.5-0.8B` is the small twin of the 1-bit Bonsai-27B (same arch, 24 layers) - it
 runs on a laptop and is the fast dev/validation target. The 1-bit fixtures for the actual 27B
-are produced from its manifest with the same numpy math (dequantized weights in, golden out).
+are produced from its manifest with the same numpy math (dequantized weights in, golden out):
+
+```sh
+# dequant the 27B manifest -> qwen35_numpy.forward -> the forward-27b-gguf fixture (same layout
+# as the dense forward-* sets; no gate consumes it yet). CPU/numpy only, NO GPU - but ~16-24 GB
+# RAM (the lm_head dequant is a ~5 GB fp32 array), so run it off the 8 GB laptop.
+python tools/gen-27b-fixture.py --model models/bonsai-27b-gguf --dump test-fixtures/forward-27b-gguf
+```
+
+The generator is validated by pointing it at the synthetic twin: on `examples/model-synth-qwen35`
+(same manifest layout, laptop-sized) it reproduces the committed `forward-synth-qwen35` fixture
+bit-for-bit, so the only difference for the real 27B is scale. `tools/dump-27b-ref-modal.py` is the
+independent full-precision cross-check (HF transformers on a GPU), for localizing any drift.
 
 The hybrid-specific WGSL kernels (conv1d, gated-DeltaNet scan, gated RMSNorm, g/beta, partial
 RoPE, head_dim-256 attention) are validated in isolation against the numpy oracle before the
