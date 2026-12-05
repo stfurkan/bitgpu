@@ -740,6 +740,28 @@
           const crOk = !eC.capabilities.nativeF16Scales && diff === 0 && gC.tokens.length === KNOWN_GOOD.length && gC.tokens.every((t, i) => t === KNOWN_GOOD[i]);
           ok = ok && crOk;
           log(`  ${crOk ? '[PASS]' : '[FAIL]'} core-WGSL f16 scale reader == ${cap.nativeF16Scales ? 'native f16' : 'default'} reader: logits bit-identical, known-good ids`);
+          // Prefill of 4..63 rows, and the rows a prompt leaves over after its whole 64-row tiles,
+          // runs the multi-row kernels (matmul_*_mr). They add the same terms in the same order as
+          // the one-row kernel, so the logits must match it bit for bit at every row count (7 and 13
+          // end on a partly filled row group). Past 64 rows the leftover rows used to ride in a
+          // partly filled tile, whose sums are ordered differently: there the greedy ids must agree
+          // and the logits stay inside the segment tolerance.
+          const bits = (f) => new Uint32Array(f.buffer, f.byteOffset, f.length);
+          const mkIds = (n) => { const a = []; while (a.length < n) a.push(...ids); return a.slice(0, n); };
+          const withOld = async (fn) => { globalThis.__PREFILL_MR = false; try { return await fn(); } finally { delete globalThis.__PREFILL_MR; } };
+          let mrBit = true;
+          for (const n of [4, 7, 12, 13, 40, 63]) {
+            const p = mkIds(n), a = bits((await eC.forward(p)).logits), b = bits((await withOld(() => eC.forward(p))).logits);
+            for (let i = 0; mrBit && i < a.length; i++) if (a[i] !== b[i]) mrBit = false;
+          }
+          const p100 = mkIds(100);
+          const fa = (await eC.forward(p100)).logits, fb = (await withOld(() => eC.forward(p100))).logits;
+          let mrMad = 0; for (let i = 0; i < fa.length; i++) mrMad = Math.max(mrMad, Math.abs(fa[i] - fb[i]));
+          eC.resetCache(); const ga = (await eC.generate(p100, { maxTokens: 16 })).tokens;
+          eC.resetCache(); const gb = (await withOld(() => eC.generate(p100, { maxTokens: 16 }))).tokens;
+          const mrOk = mrBit && mrMad < 5e-3 && ga.length === gb.length && ga.every((t, i) => t === gb[i]);
+          ok = ok && mrOk;
+          log(`  ${mrOk ? '[PASS]' : '[FAIL]'} multi-row prefill kernels: logits bit-identical to the one-row kernel (4..63 rows); 64 + 36 rows max|d|=${mrMad.toExponential(2)}, same greedy ids`);
           eC.dispose();
         }
         let rej = 0;

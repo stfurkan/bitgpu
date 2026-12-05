@@ -133,7 +133,7 @@ export interface EngineOptions {
   noSubgroupWorkgroupSize?: number
   /** Decode steps chained per CPU sync (deferred readback). Higher hides latency; default `4`. */
   syncSteps?: number
-  /** Prefill GEMM tiling: `'auto'` tiles once a prompt fills the 64-row tiles, `'always'`/`'never'` force it. Default `'auto'`. */
+  /** Prefill GEMM tiling: `'auto'` tiles the whole 64-row tiles of a prompt segment and runs the rows left over (and segments under 64 rows) on the multi-row scalar kernels, `'always'`/`'never'` force it. Default `'auto'`. */
   prefillTiling?: 'auto' | 'always' | 'never'
   /** Max KV-cache length (prompt + generated positions). Caps VRAM (~`maxSeqLen` x 224 KB at f32,
    *  half that with `kvCache: 'f16'`, ~a quarter with `'q8'`). Default `2048`. Capped by the

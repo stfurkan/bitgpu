@@ -319,6 +319,19 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
   const NOTILE = opts.prefillTiling === 'never' // force the scalar prefill GEMM (A/B)
   const FORCETILE = opts.prefillTiling === 'always' // use tiled even for short prompts (validation)
   const tiledPrefill = (S: number): boolean => FORCETILE || (!NOTILE && S >= 64) // tiled GEMM wins only once it fills its 64-row tiles
+  // Segments too short for the tiled GEMM use the multi-row scalar kernels: rows per thread for
+  // an S-row pass, 0 = the one-row scalar kernel. Measured on Apple silicon (1.7B and 4B, with
+  // and without subgroups): 8 rows wins from S=8, 4 rows for S=4..7, and below 4 the padded
+  // rows cost more than the shared weight decode saves. All three are bit-identical.
+  const mrRows = (S: number): number => (tiledPrefill(S) || (globalThis as { __PREFILL_MR?: boolean }).__PREFILL_MR === false ? 0 : S >= 8 ? 8 : S >= 4 ? 4 : 0)
+  // A tiled pass of S rows: [rows in full 64-row tiles, leftover rows, rows per thread for the
+  // leftover]. With the multi-row kernels off (test hook, or prefillTiling 'always' on a short
+  // segment) the tiled kernel takes every row, padding its last tile as it did before 0.20.
+  const tileSplit = (S: number): [number, number, number] => {
+    const rest = S % 64
+    if (rest === 0 || S < 64 || (globalThis as { __PREFILL_MR?: boolean }).__PREFILL_MR === false) return [S, 0, 0]
+    return [S - rest, rest, rest >= 8 ? 8 : 4]
+  }
   const SYNC_N = Math.max(1, opts.syncSteps ?? 4) // decode: chain N steps per CPU sync
   const maxSeqLen = Math.max(1, opts.maxSeqLen ?? DEFAULT_MAX_SEQ) // KV-cache length cap (VRAM ~ maxSeqLen x layers x kv_heads x head_dim x KVB)
   // uniform 16/32/64 (16 = Arm Mali) -> head_dim/SG<=8. The subgroup attention kernel covers
@@ -479,7 +492,7 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
   opts.onProgress?.({ phase: 'pipelines' })
   const pipelines: Record<string, GPUComputePipeline> = {}
   // async pipeline creation: compile in parallel, non-blocking -> faster, stall-free cold start (MDN-recommended)
-  const mkPipe = async (name: string, constants?: Record<string, number>): Promise<void> => {
+  const mkPipe = async (name: string, constants?: Record<string, number>, as = name): Promise<void> => {
     let code = SHADERS[name]
     if (code === undefined) throw new Error(`shader not found: ${name}`)
     if (scaleF16) code = nativeF16Scales(code, name)
@@ -487,7 +500,7 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
     const info = await module.getCompilationInfo()
     const err = info.messages.find((m) => m.type === 'error')
     if (err) throw new Error(`WGSL compile error in ${name} (L${err.lineNum}:${err.linePos}): ${err.message}`)
-    pipelines[name] = await device.createComputePipelineAsync({ layout: 'auto', compute: { module, entryPoint: 'main', constants } })
+    pipelines[as] = await device.createComputePipelineAsync({ layout: 'auto', compute: { module, entryPoint: 'main', constants } })
   }
   const ROWS_MR = 4 // output rows per workgroup in the multi-row GEMV
   const specs: Array<[string, Record<string, number>?]> = [...WGSLS.map((n): [string] => [n]), ['matmul_split_tiled'], ['matmul_resid_tiled'], ['argmax'], ['embed_gather'], ['embed_gather_batch'], ['sampler_penalty'], ['argmax_masked'], ['logsumexp'], ['sampler_sigma']]
@@ -549,7 +562,11 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
     specs.push(['attention_online', { WGD: A.head_dim }])
     specs.push([kv8 ? 'attention_online_cache_kv8' : 'attention_online_cache', { WGD: A.head_dim }])
   }
-  await Promise.all(specs.map(([n, c]) => mkPipe(n, c))) // parallel compile of all pipelines
+  await Promise.all([
+    ...specs.map(([n, c]) => mkPipe(n, c)), // parallel compile of all pipelines
+    // short-segment prefill GEMMs: the multi-row scalar kernels at 4 and 8 rows per thread
+    ...['matmul_split_mr', 'matmul_resid_mr'].flatMap((n) => [4, 8].map((rows) => mkPipe(n, { ROWS: rows }, `${n}${rows}`))),
+  ])
 
   const S_ = GPUBufferUsage.STORAGE,
     CD = GPUBufferUsage.COPY_DST,
@@ -1330,8 +1347,15 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
     } else if (useSG && S === SMALLM) {
       const gx = Math.min(Ntot, 65535) // small-batch GEMV: weights read once for all S rows
       runWG(pass, 'matmul_split_sm', [['u', w.K!], ['u', w.nb!], ['u', w.N0!], ['u', w.N1!], ['u', w.N2!], ['u', gx], ['u', S]], [inBuf, w.sign!, w.scales!], outs, gx, Math.ceil(Ntot / gx))
+    } else if (mrRows(S)) {
+      const rows = mrRows(S) // short prefill segment: several rows per thread, bit-identical to matmul_split
+      runIO(pass, `matmul_split_mr${rows}`, [['u', S], ['u', w.K!], ['u', w.nb!], ['u', w.N0!], ['u', w.N1!], ['u', w.N2!], ['u', 0], ['u', 0]], [inBuf, w.sign!, w.scales!], outs, Math.ceil(S / rows) * Ntot)
     } else if (tiledPrefill(S)) {
-      runWG(pass, 'matmul_split_tiled', [['u', S], ['u', w.K!], ['u', w.nb!], ['u', w.N0!], ['u', w.N1!], ['u', w.N2!]], [inBuf, w.sign!, w.scales!], outs, Math.ceil(Ntot / 64), Math.ceil(S / 64)) // long-prompt prefill: tiled GEMM
+      // long-prompt prefill: tiled GEMM over the full 64-row tiles, then the leftover rows with the
+      // multi-row kernel (a partial tile costs the tiled kernel as much as a full one)
+      const [full, rest, rows] = tileSplit(S)
+      if (full) runWG(pass, 'matmul_split_tiled', [['u', full], ['u', w.K!], ['u', w.nb!], ['u', w.N0!], ['u', w.N1!], ['u', w.N2!]], [inBuf, w.sign!, w.scales!], outs, Math.ceil(Ntot / 64), Math.ceil(full / 64))
+      if (rest) runIO(pass, `matmul_split_mr${rows}`, [['u', S], ['u', w.K!], ['u', w.nb!], ['u', w.N0!], ['u', w.N1!], ['u', w.N2!], ['u', full], ['u', 0]], [inBuf, w.sign!, w.scales!], outs, Math.ceil(rest / rows) * Ntot)
     } else {
       runIO(pass, 'matmul_split', [['u', S], ['u', w.K!], ['u', w.nb!], ['u', w.N0!], ['u', w.N1!], ['u', w.N2!]], [inBuf, w.sign!, w.scales!], outs, S * Ntot)
     }
@@ -1349,8 +1373,13 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
     } else if (useSG && S === SMALLM) {
       const gx = Math.min(w.N!, 65535) // small-batch GEMV + residual
       runWG(pass, 'matmul_resid_sm', [['u', w.N!], ['u', w.K!], ['u', w.nb!], ['u', gx], ['u', S], ['u', 0]], [inBuf, w.sign!, w.scales!, resid], [out], gx, Math.ceil(w.N! / gx))
+    } else if (mrRows(S)) {
+      const rows = mrRows(S) // short prefill segment: several rows per thread, bit-identical to matmul_resid
+      runIO(pass, `matmul_resid_mr${rows}`, [['u', S], ['u', w.N!], ['u', w.K!], ['u', w.nb!], ['u', 0], ['u', 0]], [inBuf, w.sign!, w.scales!, resid], [out], Math.ceil(S / rows) * w.N!)
     } else if (tiledPrefill(S)) {
-      runWG(pass, 'matmul_resid_tiled', [['u', S], ['u', w.N!], ['u', w.K!], ['u', w.nb!], ['u', 0], ['u', 0]], [inBuf, w.sign!, w.scales!, resid], [out], Math.ceil(w.N! / 64), Math.ceil(S / 64)) // long-prompt prefill: tiled GEMM
+      const [full, rest, rows] = tileSplit(S) // full tiles tiled, leftover rows multi-row (see fusedMM)
+      if (full) runWG(pass, 'matmul_resid_tiled', [['u', full], ['u', w.N!], ['u', w.K!], ['u', w.nb!], ['u', 0], ['u', 0]], [inBuf, w.sign!, w.scales!, resid], [out], Math.ceil(w.N! / 64), Math.ceil(full / 64))
+      if (rest) runIO(pass, `matmul_resid_mr${rows}`, [['u', S], ['u', w.N!], ['u', w.K!], ['u', w.nb!], ['u', full], ['u', 0]], [inBuf, w.sign!, w.scales!, resid], [out], Math.ceil(rest / rows) * w.N!)
     } else {
       runIO(pass, 'matmul_resid', [['u', S], ['u', w.N!], ['u', w.K!], ['u', w.nb!], ['u', 128], ['u', 0]], [inBuf, w.sign!, w.scales!, resid], [out], S * w.N!)
     }
