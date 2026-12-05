@@ -12,7 +12,7 @@
 // Downloads resume (HTTP Range) and retry. An existing examples/model-<tag> that is a symlink
 // (a hand-staged local model) is left alone.
 import { createHash } from 'node:crypto'
-import { createReadStream, createWriteStream, existsSync, lstatSync, mkdirSync, copyFileSync, readFileSync, renameSync, rmSync, statSync } from 'node:fs'
+import { createReadStream, createWriteStream, existsSync, lstatSync, mkdirSync, copyFileSync, readFileSync, realpathSync, renameSync, rmSync, statSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { Readable } from 'node:stream'
@@ -108,17 +108,20 @@ async function stage(tag) {
   for (const t of TOKENIZER) await fetchFile(t, join(dir, t.path))
 }
 
-const args = process.argv.slice(2)
-if (args[0] === '--list') {
-  console.log(Object.keys(MODELS).join('\n'))
-} else if (args[0] === '--key') {
-  const m = MODELS[args[1]]
-  if (!m) { console.error(`unknown model tag "${args[1]}"`); process.exit(2) }
-  // changes exactly when one of the tag's downloaded files does
-  console.log(createHash('sha256').update([m, ...TOKENIZER].map((f) => f.sha256).join(' ')).digest('hex').slice(0, 16))
-} else if (args.length === 0) {
-  console.error('usage: node scripts/stage-model.mjs <tag> [<tag> ...] | --list')
-  process.exit(2)
-} else {
-  for (const tag of args) await stage(tag)
+// CLI only when run directly, so importing MODELS has no side effects.
+if (process.argv[1] && fileURLToPath(import.meta.url) === realpathSync(process.argv[1])) {
+  const args = process.argv.slice(2)
+  if (args[0] === '--list') {
+    console.log(Object.keys(MODELS).join('\n'))
+  } else if (args[0] === '--key') {
+    const m = MODELS[args[1]]
+    if (!m) { console.error(`unknown model tag "${args[1]}"`); process.exit(2) }
+    // changes exactly when one of the tag's downloaded files does
+    console.log(createHash('sha256').update([m, ...TOKENIZER].map((f) => f.sha256).join(' ')).digest('hex').slice(0, 16))
+  } else if (args.length === 0) {
+    console.error('usage: node scripts/stage-model.mjs <tag> [<tag> ...] | --list')
+    process.exit(2)
+  } else {
+    for (const tag of args) await stage(tag)
+  }
 }

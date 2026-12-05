@@ -582,10 +582,10 @@ The Safari gate and the 27B gate are not in that workflow (no WebGPU in hosted S
 does not fit a hosted runner) and stay local.
 
 Or serve the repo root (`python3 -m http.server 8000`) and open
-`http://localhost:8000/examples/verify.html` in a WebGPU browser and click Run. Run this gate on
-real hardware before every release. CI covers the CPU-checkable parts (types, sampler math,
-drafter, chat, packaging) plus a real-GPU smoke job on the hosted Mac runners that runs the
-two weight-free gates (test:kernels and test:hybrid); the full weighted gate above stays local. The headless driver also runs the baseline model once with
+`http://localhost:8000/examples/verify.html` in a WebGPU browser and click Run. The release
+workflow runs this gate on every model before publishing (see Releasing). CI on every push covers
+the CPU-checkable parts (types, sampler math, drafter, chat, packaging) plus a real-GPU smoke job
+on the hosted Mac runners that runs the two weight-free gates (test:kernels and test:hybrid). The headless driver also runs the baseline model once with
 `?nosg=1` (the no-subgroup workgroup-reduction fallback used on Firefox and older adapters), so
 that path is release-gated too - it is bit-identical to the subgroup path on the committed
 known-good ids.
@@ -605,20 +605,22 @@ engine's greedy continuation as `known_good` in that set's `params.json`.
 ### Releasing
 
 Publishing runs through GitHub Actions with npm trusted publishing (OIDC + provenance, no token).
-After the GPU gate (`verify:headless`) and the Safari gate (`test:safari`) pass locally: bump `version` in package.json, commit, then
+After `npm run test:safari` passes locally (and `npm run test:27b` when the hybrid path changed): bump `version` in package.json, commit, then
 
 ```sh
 git tag v0.1.1 && git push origin main v0.1.1
 ```
 
-The release workflow then runs three jobs, each holding only the permission it needs:
+The release workflow then runs four jobs, each holding only the permission it needs:
 
 1. `gpu-smoke` - the two weight-free real-GPU gates (`test:kernels`, `test:hybrid`) on a hosted
    Mac runner, on the tagged commit.
-2. `publish` - re-runs the CPU checks, verifies the tag matches the package version, and
-   publishes. It waits for `gpu-smoke` and for a reviewer's approval on the `npm-release`
-   environment (Actions tab -> the run -> Review deployments).
-3. `github-release` - creates the matching GitHub Release.
+2. `model-gate` - the full model gate on every model (the `Model gate` workflow above), on the
+   tagged commit. If one job flakes, "Re-run failed jobs" repeats only that one.
+3. `publish` - re-runs the CPU checks, verifies the tag matches the package version, and
+   publishes. It waits for `gpu-smoke`, `model-gate` and a reviewer's approval on the
+   `npm-release` environment (Actions tab -> the run -> Review deployments).
+4. `github-release` - creates the matching GitHub Release.
 
 To rehearse without publishing, run the workflow manually (Actions tab -> Release -> Run
 workflow): it does everything except the publish and the GitHub Release. Actions are pinned to

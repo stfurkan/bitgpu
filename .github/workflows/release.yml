@@ -11,15 +11,20 @@ name: Release
 # Rehearsal: run the workflow manually (Actions tab -> Release -> Run workflow).
 # A manual run does everything except publish and create the GitHub Release.
 #
-# Three jobs so each holds only the permission it needs:
-#   gpu-smoke       no write permissions; real-WebGPU gates on the tagged commit
-#   publish         id-token only (mint the npm credential); waits for gpu-smoke
-#                   and for a reviewer's approval on the npm-release environment
+# Four jobs so each holds only the permission it needs:
+#   gpu-smoke       no write permissions; weight-free real-WebGPU gates on the tagged commit
+#   model-gate      no write permissions; the full bit-exactness gate on the real model
+#                   weights, one hosted Mac job per model (model-gate.yml)
+#   publish         id-token only (mint the npm credential); waits for gpu-smoke, model-gate
+#                   and a reviewer's approval on the npm-release environment
 #   github-release  contents: write only; runs no repository code
 #
-# Not run here: the full model gate (verify:headless) and the real-Safari gate (test:safari).
-# Both need what a hosted runner lacks (multi-GB weights; a WebGPU adapter in Safari) and are
-# run locally before tagging - see README.
+# If one model-gate job flakes, "Re-run failed jobs" on the run repeats only that job (the
+# weights are cached) and publish then proceeds.
+#
+# Not run here: the real-Safari gate (test:safari; hosted Safari has no WebGPU adapter) and
+# the 27B gate (test:27b; too large for a hosted runner). Run those locally before tagging -
+# see README.
 
 on:
   push:
@@ -52,8 +57,14 @@ jobs:
       - run: npm run test:kernels
       - run: npm run test:hybrid
 
+  model-gate:
+    # The full gate on every model, on the exact commit being released.
+    uses: ./.github/workflows/model-gate.yml
+    permissions:
+      contents: read
+
   publish:
-    needs: gpu-smoke
+    needs: [gpu-smoke, model-gate]
     runs-on: ubuntu-latest
     environment: npm-release
     permissions:
