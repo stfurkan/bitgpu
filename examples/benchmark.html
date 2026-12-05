@@ -25,7 +25,7 @@
         log(`bitgpu vs transformers.js (dtype q1)`);
         log(`model: ${MODEL_DIR} (bitgpu) vs ${TJS_ID} (transformers.js) - bit-identical weights\n`);
         // transformers.js
-        const T = await import('https://esm.sh/@huggingface/transformers@4.2.0');
+        const T = await import('https://esm.sh/@huggingface/transformers@4.3.2');
         const tok = await T.AutoTokenizer.from_pretrained(TJS_ID);
         const tjs = await T.AutoModelForCausalLM.from_pretrained(TJS_ID, { dtype: 'q1', device: 'webgpu' });
         // A long prompt (~200 tokens) so prefill is a measurable share of wall-clock (a short prompt
