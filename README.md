@@ -586,8 +586,20 @@ After the GPU gate passes locally: bump `version` in package.json, commit, then
 git tag v0.1.1 && git push origin main v0.1.1
 ```
 
-The release workflow re-runs the CPU checks, verifies the tag matches the package version, and
-publishes.
+The release workflow then runs three jobs, each holding only the permission it needs:
+
+1. `gpu-smoke` - the two weight-free real-GPU gates (`test:kernels`, `test:hybrid`) on a hosted
+   Mac runner, on the tagged commit.
+2. `publish` - re-runs the CPU checks, verifies the tag matches the package version, and
+   publishes. It waits for `gpu-smoke` and for a reviewer's approval on the `npm-release`
+   environment (Actions tab -> the run -> Review deployments).
+3. `github-release` - creates the matching GitHub Release.
+
+To rehearse without publishing, run the workflow manually (Actions tab -> Release -> Run
+workflow): it does everything except the publish and the GitHub Release. Actions are pinned to
+commit SHAs (Dependabot opens the update PRs) and dependencies install with `--ignore-scripts`.
+The npm Trusted Publisher entry is tied to this repo, the file name `release.yml` and the
+`npm-release` environment - renaming any of them breaks publishing.
 
 The WGSL kernels live in `shaders/` and are inlined into the bundle at build time (no runtime
 `fetch`). `scripts/gen-shaders.ts` does the inlining.

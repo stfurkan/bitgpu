@@ -3,41 +3,96 @@ name: Release
 # Publishes to npm via trusted publishing (OIDC): no token secret; npm mints a
 # short-lived credential from the workflow identity and attaches provenance
 # automatically. Requires the Trusted Publisher configured on npmjs.com to point
-# at this repo + this workflow file. Trigger: push a tag matching the package
-# version (git tag v0.1.1 && git push origin v0.1.1).
+# at this repo + this workflow FILE NAME (release.yml) + the `npm-release`
+# environment; renaming any of the three breaks publishing.
+#
+# Trigger: push a tag matching the package version
+#   git tag v0.1.1 && git push origin main v0.1.1
+# Rehearsal: run the workflow manually (Actions tab -> Release -> Run workflow).
+# A manual run does everything except publish and create the GitHub Release.
+#
+# Three jobs so each holds only the permission it needs:
+#   gpu-smoke       no write permissions; real-WebGPU gates on the tagged commit
+#   publish         id-token only (mint the npm credential); waits for gpu-smoke
+#                   and for a reviewer's approval on the npm-release environment
+#   github-release  contents: write only; runs no repository code
 
 on:
   push:
     tags: ['v*']
+  workflow_dispatch:
+
+permissions: {}
 
 jobs:
-  publish:
-    runs-on: ubuntu-latest
+  gpu-smoke:
+    # Same two weight-free gates as CI's gpu-smoke job (see ci.yml), repeated here so a tag
+    # cannot publish unless they pass on the exact commit being released.
+    runs-on: macos-latest
     permissions:
-      id-token: write
-      contents: write # npm publish needs only read; the GitHub Release step below needs write
+      contents: read
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .node-version
           cache: npm
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - run: pip install numpy
+      - run: npm ci --ignore-scripts
+      - run: npm run test:kernels
+      - run: npm run test:hybrid
+
+  publish:
+    needs: gpu-smoke
+    runs-on: ubuntu-latest
+    environment: npm-release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .node-version
           registry-url: https://registry.npmjs.org
-      - run: npm ci
+      # --ignore-scripts: no dependency install script runs in the job that can publish.
+      - run: npm ci --ignore-scripts
       - run: npm run typecheck
       - run: npm run test:sampler
       - run: npm run test:pld
       - run: npm run test:chat
       - run: npm run test:gguf
       - name: Tag must match package.json version
+        if: github.event_name == 'push'
         run: |
           pkg="v$(npm pkg get version | tr -d '"')"
           [ "$pkg" = "$GITHUB_REF_NAME" ] || { echo "tag $GITHUB_REF_NAME does not match package version $pkg"; exit 1; }
       # prepublishOnly runs the build + publint/attw before the actual publish.
-      - run: npm publish
-      # Mirror the npm release as a GitHub Release (auto-generated notes from the commit log),
-      # so the repo's Releases page always matches what is on npm.
+      - name: Publish
+        if: github.event_name == 'push'
+        run: npm publish
+      # Manual runs stop here: the same build + package checks prepublishOnly runs, no publish.
+      - name: Rehearsal (build + package checks, no publish)
+        if: github.event_name != 'push'
+        run: npm run build && npm run check:publish
+
+  github-release:
+    # Mirror the npm release as a GitHub Release (auto-generated notes from the commit log),
+    # so the repo's Releases page always matches what is on npm.
+    needs: publish
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
       - name: GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" --title "bitgpu ${GITHUB_REF_NAME#v}" --generate-notes
+        run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "bitgpu ${GITHUB_REF_NAME#v}" --generate-notes
