@@ -126,6 +126,21 @@ try {
       const rSeg = await eSeg.forward(ids)
       const segGen = (await eSeg.generate(pad, { maxTokens: GN })).tokens
       globalThis.__SEG = 0
+      // time-budgeted segments (the WebKit path, forced here through its test hook, which the
+      // engine reads per call - so one engine serves both): a tiny budget drops every segment
+      // after the probe to ONE token (under the 16-token recurrence cadence, as a model too slow
+      // for 16 tokens would need) and decodes one step per submission; a huge one grows
+      // probe -> 4x -> full. Both must continue the 510-token prompt exactly like the default
+      // single-size prefill, and the segment log must show the sizes really were those.
+      const budGen = [], budSegs = []
+      for (const ms of [1e-6, 1e9]) {
+        globalThis.__SEG_BUDGET_MS = ms
+        globalThis.__SEG_LOG = []
+        budGen.push((await eSeg.generate(pad, { maxTokens: GN })).tokens)
+        budSegs.push(globalThis.__SEG_LOG.map((x) => x[0]))
+      }
+      delete globalThis.__SEG_BUDGET_MS
+      delete globalThis.__SEG_LOG
       // 0.19.1 regressions:
       // (a) prefill()+reuse == cold: prefill() must feed all-but-last so the reuse re-feed applies
       //     the last token to the DeltaNet recurrence exactly ONCE (it used to apply twice).
@@ -139,7 +154,7 @@ try {
       const pldAutoSkipped = rAuto.speculation === undefined
       let pldExplicitThrew = false
       try { await eAuto.generate([ids[0]], { maxTokens: 2, promptLookup: true }) } catch { pldExplicitThrew = true }
-      return { ok: true, prefillReuse, pldAutoGen, pldAutoSkipped, pldExplicitThrew, embed: [...r.embed], layer0: [...r.layer0], finalnorm: [...r.finalnorm], logits: [...r.logits], gen, ref, sampGen, growGen, growRef, q8mode, q8logits: [...rq8.logits], genQ8, refQ8, af16mode, af16logits: [...rf16.logits], genF16, refF16, snapFull, snapRestored, reuseOnly, snapBytes: snap.data.byteLength, seg16logits: [...rSeg.logits], segGen }
+      return { ok: true, budGen, budSegs, prefillReuse, pldAutoGen, pldAutoSkipped, pldExplicitThrew, embed: [...r.embed], layer0: [...r.layer0], finalnorm: [...r.finalnorm], logits: [...r.logits], gen, ref, sampGen, growGen, growRef, q8mode, q8logits: [...rq8.logits], genQ8, refQ8, af16mode, af16logits: [...rf16.logits], genF16, refF16, snapFull, snapRestored, reuseOnly, snapBytes: snap.data.byteLength, seg16logits: [...rSeg.logits], segGen }
     } catch (e) { return { ok: false, err: String((e && e.stack) || e) } }
   }, { base: `http://127.0.0.1:${port}`, ids: params.ids })
   if (!out.ok) { console.log('ENGINE ERROR:', out.err); process.exit(1) }
@@ -165,6 +180,7 @@ try {
   if (!decOk) fail++
   const sampOk = JSON.stringify(out.sampGen) === JSON.stringify(out.gen)
   console.log(`  [${sampOk ? 'PASS' : 'FAIL'}] sampled-path decode == plain greedy (state ping-pong under pooled bind groups)  samp=${JSON.stringify(out.sampGen)}`)
+  if (!sampOk) fail++
   const growOk = JSON.stringify(out.growGen) === JSON.stringify(out.growRef)
   console.log(`  [${growOk ? 'PASS' : 'FAIL'}] decode==prefill across KV grow (>512)  gen=${JSON.stringify(out.growGen)} ref=${JSON.stringify(out.growRef)}`)
   if (!growOk) fail++
@@ -183,7 +199,7 @@ try {
   if (!q8decOk) fail++
   // f16 activations for the hybrid decode
   const af16on = out.af16mode === 'f16'
-  console.log(`  [${af16on ? 'PASS' : 'WARN'}] f16 activations engaged for hybrid (capabilities.activation=${out.af16mode}${af16on ? '' : ' - adapter lacks shader-f16, fell back to f32'})`)
+  console.log(`  [${af16on ? 'PASS' : 'FAIL'}] f16 activations engaged for hybrid (capabilities.activation=${out.af16mode}${af16on ? '' : ' - adapter lacks shader-f16, fell back to f32'})`)
   if (!af16on) fail++
   let afmad = 0, afdot = 0, afna = 0, afnb = 0, afArg = 0, gArg = 0
   for (let i = 0; i < golden.logits.length; i++) { afmad = Math.max(afmad, Math.abs(out.af16logits[i] - golden.logits[i])); afdot += out.af16logits[i] * golden.logits[i]; afna += out.af16logits[i] ** 2; afnb += golden.logits[i] ** 2; if (out.af16logits[i] > out.af16logits[afArg]) afArg = i; if (golden.logits[i] > golden.logits[gArg]) gArg = i }
@@ -212,6 +228,16 @@ try {
   const segGenOk = JSON.stringify(out.segGen) === JSON.stringify(out.growGen)
   const segOk = sgmad < 5e-3 && sgcos > 0.9999 && segGenOk
   console.log(`  [${segOk ? 'PASS' : 'FAIL'}] seg-256 sub-chunked == seg-16 cadence  logits cos=${sgcos.toFixed(6)} max|Δ|=${sgmad.toExponential(2)}, 510-tok continuation ${segGenOk ? 'identical' : `DIFFERS seg16=${JSON.stringify(out.segGen)} vs ${JSON.stringify(out.growGen)}`}`)
+  const budOk = out.budGen.every((g) => JSON.stringify(g) === JSON.stringify(out.growGen))
+  console.log(`  [${budOk ? 'PASS' : 'FAIL'}] time-budgeted segments (min-size and growing) == default prefill  ${budOk ? '' : JSON.stringify(out.budGen)}`)
+  if (!budOk) fail++
+  const [tiny, huge] = out.budSegs
+  const tinyOk = tiny.length > 100 && tiny[0] === 4 && tiny.slice(1).every((n) => n === 1)
+  console.log(`  [${tinyOk ? 'PASS' : 'FAIL'}] tiny budget: probe of 4, then one-token segments  ${tiny.length} segments, first ${tiny.slice(0, 4).join(',')}`)
+  if (!tinyOk) fail++
+  const hugeOk = huge.length >= 3 && huge[0] === 4 && huge[1] === 16 && huge[2] === 64 && huge.every((n, i) => i === 0 || n >= huge[i - 1])
+  console.log(`  [${hugeOk ? 'PASS' : 'FAIL'}] huge budget: segments grow 4x per step from the probe  sizes ${huge.join(',')}`)
+  if (!hugeOk) fail++
   if (!segOk) fail++
 } finally {
   await browser.close(); server.close()

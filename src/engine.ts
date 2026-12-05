@@ -93,6 +93,23 @@ const PREFILL_SEG = 256 // prefill segment length; see runPrefill for why prefil
 // and it removes any long-segment scan-precision concern on devices where the memory budget
 // allows large segments.
 const RECUR_FLUSH = 16
+// WebKit (Safari, and every browser on iOS) loses the GPU device when ONE submission runs for
+// about 3 seconds: measured on Safari 27.2 / M1, a 1.7B prefill segment passes at 128 tokens
+// (2.7 s) and dies at 144 (3.0 s); the 4B passes at 40 (2.5 s) and dies at 56 (3.5 s). The failure
+// is not a clean error - popErrorScope/mapAsync reject with WebKit-internal messages or the turn
+// simply hangs. A fixed smaller segment cannot be right for every model and device, so prefill
+// segments there are sized by TIME: see segSizer. Chromium runs the same segments for much
+// longer without trouble and gets real throughput from large ones, so it keeps the full segment.
+const WEBKIT_SEG_BUDGET_MS = 1000 // target GPU time per prefill segment (3x under the observed limit)
+const SEG_PROBE = 4 // first segment under a time budget: small, so even a slow device's probe stays far under the limit
+const isWebKit = (): boolean => {
+  const ua = typeof navigator !== 'undefined' ? (navigator.userAgent ?? '') : ''
+  return /AppleWebKit/.test(ua) && !/Chrome|Chromium|Edg\//.test(ua) // iOS Chrome/Firefox say CriOS/FxiOS: WebKit too
+}
+// Target GPU time for ONE submission, 0 = no limit. Prefill segments, chained decode steps and
+// prompt-lookup verify rows are all sized against it. __SEG_BUDGET_MS forces it on any browser
+// (the gates use it to run the WebKit sizing in Chrome).
+const submitBudgetMs = (): number => (globalThis as { __SEG_BUDGET_MS?: number }).__SEG_BUDGET_MS ?? (isWebKit() ? WEBKIT_SEG_BUDGET_MS : 0)
 
 const PARAM_AB = new ArrayBuffer(64)
 const PARAM_DV = new DataView(PARAM_AB)
@@ -1666,10 +1683,12 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
       finalnorm = new Float32Array(S * Hd),
       logits = new Float32Array(S * vocab)
     transients = []
-    const prefillSeg = Math.min(((globalThis as { __SEG?: number }).__SEG ?? 0) || PREFILL_SEG_HY, 32) // __SEG: test hook (verify-hybrid seg-equivalence + the real-27B segment sweep)
+    const sizer = segSizer(Math.min(PREFILL_SEG_HY, 32), 32) // same time budget as runPrefill: a 32-token segment of a large model outruns WebKit's 3 s limit
+    let prefillSeg = sizer.first
     try {
-      for (let off = 0; off < S; off += prefillSeg) {
+      for (let off = 0; off < S; ) {
         const seg = ids.slice(off, off + prefillSeg)
+        const tSeg = performance.now()
         const enc = device.createCommandEncoder()
         const embedOut = embedBatch(enc, seg)
         const { fn, layer0: l0 } = stack(enc, embedOut, seg.length, off)
@@ -1680,17 +1699,47 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
         pass.end()
         device.queue.submit([enc.finish()])
         await device.queue.onSubmittedWorkDone()
+        const dt = performance.now() - tSeg
+        sizer.log?.push([seg.length, dt])
+        prefillSeg = sizer.next(prefillSeg, dt, seg.length)
         embed.set(await readback(embedOut, seg.length * Hd), off * Hd)
         layer0.set(await readback(l0!, seg.length * Hd), off * Hd)
         finalnorm.set(await readback(fn, seg.length * Hd), off * Hd)
         logits.set(await readback(lg, seg.length * vocab), off * vocab)
         flushTransients() // this segment's scratch is dead; the peak stays at one segment
+        off += seg.length
       }
       return { embed, layer0, finalnorm, logits, vocab, sequenceLength: S }
     } finally {
       flushTransients()
       transients = null
     }
+  }
+
+  // Segment sizing shared by runPrefill and forward(). `cap` is the largest segment the caller
+  // allows (its memory bound); a pinned size ignores it, up to `pinCap`. Test hooks: __SEG pins the
+  // size (verify-hybrid seg-equivalence + the real-27B segment sweep); __SEG_BUDGET_MS forces the time budget on any browser; __SEG_LOG, when
+  // set to an array, receives [tokens, ms] for every segment that was waited on (the Safari gate
+  // reads it). Under a time budget the first segment is a small probe and every later one is sized
+  // from the measured time per token of the segment before it, so it also follows the cost growth
+  // of attention over a long context. Never above `cap`. A hybrid segment of RECUR_FLUSH tokens or
+  // more is kept to a whole RECUR_FLUSH multiple; under that any size is allowed (the recurrence
+  // runs 1..RECUR_FLUSH tokens as one dispatch, as decode does), so a model too slow for 16 tokens
+  // inside the budget still gets a segment that fits. Segment size never changes the result (the
+  // seg-equivalence gates), only how much work one submission carries.
+  function segSizer(cap: number, pinCap = Infinity): { first: number; next: (cur: number, ms: number, n: number) => number; log?: [number, number][] } {
+    const hooks = globalThis as { __SEG?: number; __SEG_LOG?: [number, number][] }
+    const pinned = hooks.__SEG ?? 0
+    const budgetMs = pinned ? 0 : submitBudgetMs()
+    const first = pinned ? Math.min(pinned, pinCap) : budgetMs > 0 ? Math.min(cap, SEG_PROBE) : cap
+    const next = (cur: number, ms: number, n: number): number => {
+      if (budgetMs <= 0) return cur
+      const perTok = Math.max(1e-3, ms / n)
+      let want = Math.min(Math.floor(budgetMs / perTok), cur * 4) // grow at most 4x per step: one fast reading cannot jump straight to an over-long segment
+      if (A.hybrid && want >= RECUR_FLUSH) want = Math.floor(want / RECUR_FLUSH) * RECUR_FLUSH
+      return Math.max(1, Math.min(want, cap))
+    }
+    return { first, next, log: Array.isArray(hooks.__SEG_LOG) ? hooks.__SEG_LOG : undefined }
   }
 
   // Long prefills run in SEGMENTS. One submission holding all layers' scratch for S tokens keeps
@@ -1705,20 +1754,22 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
   async function runPrefill(ids: number[], posBase: number, signal?: AbortSignal): Promise<{ fn: GPUBuffer; lastRow: number } | null> {
     let fn: GPUBuffer | null = null
     let lastRow = 0
-    const prefillSeg = ((globalThis as { __SEG?: number }).__SEG ?? 0) || PREFILL_SEG_HY // __SEG: test hook (verify-hybrid seg-equivalence + the real-27B segment sweep)
-    for (let off = 0; off < ids.length; off += prefillSeg) {
+    const sizer = segSizer(PREFILL_SEG_HY)
+    let segLen = sizer.first
+    for (let off = 0; off < ids.length; ) {
       if (off > 0 && signal?.aborted) {
         fullHistory = []
         cacheLen = 0
         return null
       }
-      const seg = ids.slice(off, off + prefillSeg)
+      const seg = ids.slice(off, off + segLen)
       // Fail LOUDLY if this segment's transient scratch cannot really be allocated: a failed
       // createBuffer does not throw - WebGPU returns an invalid buffer whose writes are discarded,
       // and the model degenerates silently (the 0.15/0.18 27B corruption class). The scope wraps
       // every transient allocation and the submission. Backends that over-commit without reporting
       // (some Metal configurations) slip past this, which is why the segment size is ALSO
       // memory-budgeted (PREFILL_SEG_HY) - this guard is the backstop for backends that do report.
+      const tSeg = performance.now()
       device.pushErrorScope('out-of-memory')
       const enc = device.createCommandEncoder()
       fn = stack(enc, embedBatch(enc, seg), seg.length, posBase + off).fn
@@ -1726,9 +1777,13 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
       device.queue.submit([enc.finish()])
       const oom = await device.popErrorScope()
       if (oom) throw new Error(`bitgpu: GPU out of memory during prefill (segment of ${seg.length} tokens at position ${posBase + off}) - the output would have been silently corrupted. Lower maxSeqLen, use kvCache: 'q8', or free GPU memory.`)
-      if (off + prefillSeg < ids.length) {
+      off += seg.length
+      if (off < ids.length) {
         await device.queue.onSubmittedWorkDone()
+        const dt = performance.now() - tSeg
         flushTransients() // this segment's scratch is dead; the peak stays at one segment
+        sizer.log?.push([seg.length, dt])
+        segLen = sizer.next(segLen, dt, seg.length)
       }
     }
     return { fn: fn!, lastRow }
@@ -1780,9 +1835,14 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
       }
       poolInvalidate() // rebuild cached bind groups against this call's buffers
       let slot = posBase + ids.length // cache slot where the next fed token's K/V lands
+      // Under a submission time budget (WebKit) the chain starts at one step and grows to syncN
+      // only while the measured time per step keeps the whole batch inside the budget: four
+      // chained steps of a large model on a slow device are one multi-second submission.
+      const budgetMs = submitBudgetMs()
+      let chain = budgetMs > 0 ? 1 : syncN
       while (total < nTokens && !stopped) {
         if (ctl?.signal?.aborted) break
-        const batch = Math.min(syncN, nTokens - total)
+        const batch = Math.min(chain, nTokens - total)
         slot = evictFor(slot, batch) // sink mode: roll the window before the batch needs the room
         poolUse('decode') // reuse decode scratch + uniforms across batches; resets the slot indices
         let t = performance.now()
@@ -1811,7 +1871,9 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
         recMs += performance.now() - t
         t = performance.now()
         await device.queue.onSubmittedWorkDone()
-        gpuMs += performance.now() - t
+        const dtGpu = performance.now() - t
+        gpuMs += dtGpu
+        if (budgetMs > 0) chain = Math.max(1, Math.min(syncN, Math.floor(budgetMs / Math.max(1e-3, dtGpu / batch))))
         if (tsOn) {
           await tsReadBuf().mapAsync(GPUMapMode.READ)
           const ticks = new BigUint64Array(tsReadBuf().getMappedRange())
@@ -2276,10 +2338,15 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
         gpuMs = 0,
         rbMs = 0
       const t1 = performance.now()
+      // Under a submission time budget (WebKit) the number of verify rows is sized by time like a
+      // prefill segment: start small, then as many rows as the measured time per row allows.
+      // Draft length never changes the output (rows are drawn only as they are reached).
+      const budgetMs = submitBudgetMs()
+      let draftCap = budgetMs > 0 ? Math.min(maxDraft, SEG_PROBE - 1) : maxDraft
       while (total < nTokens && !stopped) {
         if (signal?.aborted) break
         pos = evictFor(pos, maxDraft + 1) // sink mode: roll before a full drafting step needs the room
-        const kMax = Math.min(maxDraft, nTokens - total - 1, maxSeqLen - 1 - pos)
+        const kMax = Math.min(draftCap, nTokens - total - 1, maxSeqLen - 1 - pos)
         const drafts = kMax > 0 ? draftNgram(history, ngramSize, kMax) : []
         const S = drafts.length + 1
         await ensureKvCapacity(pos + S)
@@ -2332,7 +2399,9 @@ async function createEngineInner(options: EngineOptions | string, holder: { devi
         recMs += performance.now() - t
         t = performance.now()
         await device.queue.onSubmittedWorkDone()
-        gpuMs += performance.now() - t
+        const dtGpu = performance.now() - t
+        gpuMs += dtGpu
+        if (budgetMs > 0) draftCap = Math.max(0, Math.min(maxDraft, Math.floor(budgetMs / Math.max(1e-3, dtGpu / S)) - 1))
         t = performance.now()
         // acceptance: emit row draws in order while they agree with the drafts; the first
         // disagreement is itself a valid emission (it came from the true distribution)

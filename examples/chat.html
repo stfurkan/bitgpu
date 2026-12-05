@@ -295,6 +295,21 @@
       const msgs = JSON.parse(JSON.stringify(messages));
       chat.save().then((snap) => snap && idbOp('readwrite', (s) => s.put({ snap, msgs }, sessKey))).catch(() => {});
     };
+    // The browser can take the GPU away (memory pressure, a driver reset, a job that ran too long).
+    // Nothing submitted after that ever completes, so say so and stop accepting input instead of
+    // showing a raw WebGPU error or hanging on an empty reply. Safari tears its GPU process down
+    // right after raising the loss, so the event can go missing there: the two WebKit error texts
+    // below are what a pending call rejects with in that case, and count as the same thing.
+    const GPU_LOST_ERR = /popErrorScope failed|map async was not successful|device (is|was) lost/i;
+    let deviceLost = false; // set once; the load handler and Clear check it so nothing re-enables the page
+    const gpuLost = () => {
+      deviceLost = true;
+      abort?.abort();
+      chat = null; engine = null;
+      $('prompt').disabled = true; $('send').disabled = true; $('clear').disabled = true;
+      $('prog').hidden = true;
+      status('<span class="err">The browser took the GPU away from this page, so the model stopped. Reload the page to continue.</span>');
+    };
     const dropSession = () => { if (sessKey) idbOp('readwrite', (s) => s.delete(sessKey)).catch(() => {}); };
 
     // ── load ──
@@ -337,6 +352,7 @@
             maxSeqLen: 4096,
             fetchJson, fetchArrayBuffer, fetchStream,
             onProgress: (p) => { if (p.total) $('prog').value = p.loaded / p.total; },
+            onDeviceLost: () => gpuLost(),
           });
         } catch (e) {
           if (e instanceof WebGPUUnavailableError) {
@@ -351,6 +367,7 @@
           tokenizerConfigUrl: `${m.tok}/tokenizer_config.json`,
           fetchJson,
         });
+        if (deviceLost) return; // lost while the tokenizer loaded: keep the reload notice
         $('prog').hidden = true;
         const cap = engine.capabilities;
         status(`<span class="ok">ready</span> - ${key} on ${cap.adapter.vendor ?? 'your GPU'} (${cap.useSubgroups ? 'subgroups' : 'fallback'} path, kv ${cap.kvCache}, window ${cap.maxSeqLen} tokens)`);
@@ -360,6 +377,7 @@
           const sess = await idbOp('readonly', (s) => s.get(sessKey));
           if (sess?.snap && sess.msgs?.length) {
             await chat.restore(sess.snap);
+            if (deviceLost) return;
             messages.push(...sess.msgs);
             let pendingCalls = [];
             for (const m of sess.msgs) {
@@ -375,11 +393,13 @@
             }
             status(`<span class="ok">session restored</span> - ${key} picks up where you left off: the model's memory came back from IndexedDB, the next turn just appends (no re-prefill).`);
           }
-        } catch { dropSession(); } // stale/mismatched snapshot (e.g. new engine version): start fresh
+        } catch { if (!deviceLost) dropSession(); } // stale/mismatched snapshot (e.g. new engine version): start fresh
+        if (deviceLost) return; // lost during restore: the saved session is fine, keep it for the reload
         $('prompt').disabled = false; $('send').disabled = false; $('clear').disabled = false;
         setPlaceholder(); $('prompt').focus();
         markCached(); refreshStorage();
       } catch (e) {
+        if (deviceLost || GPU_LOST_ERR.test(e?.message ?? String(e))) { gpuLost(); return; }
         $('prog').hidden = true;
         status(`<span class="err">load failed: ${e.message}</span>`);
         $('load').disabled = false; $('model').disabled = false;
@@ -511,6 +531,7 @@
     };
 
     $('clear').onclick = () => {
+      if (deviceLost) return;
       if (busy) abort?.abort();
       messages.length = 0;
       chat?.reset();
@@ -619,14 +640,17 @@
           saveSession(); // persist the conversation + KV cache; a reload continues from here
         }
       } catch (e) {
+        const msg = e?.message ?? String(e);
+        const lost = deviceLost || GPU_LOST_ERR.test(msg);
         out.classList.remove('md');
-        out.textContent = `error: ${e.message}`;
+        out.textContent = lost ? 'The model stopped: the browser took the GPU away. Reload the page to continue.' : `error: ${msg}`;
         messages.length = base; // unwind the whole turn, including any tool round-trip messages
+        if (lost) gpuLost();
       }
       out.classList.remove('pending');
       busy = false; abort = null;
       $('send').textContent = 'Send';
-      $('prompt').focus();
+      if (!deviceLost) $('prompt').focus();
     };
   </script>
 </body>
