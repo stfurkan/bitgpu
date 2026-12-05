@@ -554,6 +554,9 @@ npm run test:27b                             # LIVE Bonsai-27B gate: streams the
                                              #   proves long-prompt segment parity + typed tool calling at real scale -
                                              #   the classes the tiny synth hybrid cannot catch (silent scratch-VRAM OOM
                                              #   only exists at ~31.5 MB/token). Run before releases touching the hybrid.
+npm run test:safari                          # the real Safari via safaridriver: a long prompt on the real Bonsai-1.7B with
+                                             #   default settings (WebKit kills GPU jobs that run 3 s - Chrome gates cannot
+                                             #   see that). Needs Safari 26+ and "Allow remote automation"; also runs in CI.
 ```
 
 Or serve the repo root (`python3 -m http.server 8000`) and open
@@ -586,14 +589,16 @@ After the GPU gate passes locally: bump `version` in package.json, commit, then
 git tag v0.1.1 && git push origin main v0.1.1
 ```
 
-The release workflow then runs three jobs, each holding only the permission it needs:
+The release workflow then runs four jobs, each holding only the permission it needs:
 
 1. `gpu-smoke` - the two weight-free real-GPU gates (`test:kernels`, `test:hybrid`) on a hosted
    Mac runner, on the tagged commit.
-2. `publish` - re-runs the CPU checks, verifies the tag matches the package version, and
-   publishes. It waits for `gpu-smoke` and for a reviewer's approval on the `npm-release`
+2. `safari-smoke` - the real-Safari gate (`test:safari`) on a hosted Mac runner, on the tagged
+   commit.
+3. `publish` - re-runs the CPU checks, verifies the tag matches the package version, and
+   publishes. It waits for both smoke jobs and for a reviewer's approval on the `npm-release`
    environment (Actions tab -> the run -> Review deployments).
-3. `github-release` - creates the matching GitHub Release.
+4. `github-release` - creates the matching GitHub Release.
 
 To rehearse without publishing, run the workflow manually (Actions tab -> Release -> Run
 workflow): it does everything except the publish and the GitHub Release. Actions are pinned to

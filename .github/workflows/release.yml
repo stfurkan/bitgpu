@@ -11,9 +11,10 @@ name: Release
 # Rehearsal: run the workflow manually (Actions tab -> Release -> Run workflow).
 # A manual run does everything except publish and create the GitHub Release.
 #
-# Three jobs so each holds only the permission it needs:
+# Four jobs so each holds only the permission it needs:
 #   gpu-smoke       no write permissions; real-WebGPU gates on the tagged commit
-#   publish         id-token only (mint the npm credential); waits for gpu-smoke
+#   safari-smoke    no write permissions; the real-Safari gate on the tagged commit
+#   publish         id-token only (mint the npm credential); waits for both smoke jobs
 #                   and for a reviewer's approval on the npm-release environment
 #   github-release  contents: write only; runs no repository code
 
@@ -29,6 +30,7 @@ jobs:
     # Same two weight-free gates as CI's gpu-smoke job (see ci.yml), repeated here so a tag
     # cannot publish unless they pass on the exact commit being released.
     runs-on: macos-latest
+    timeout-minutes: 15
     permissions:
       contents: read
     steps:
@@ -47,8 +49,47 @@ jobs:
       - run: npm run test:kernels
       - run: npm run test:hybrid
 
+  safari-smoke:
+    # Same Safari gate as CI's safari-smoke job (see ci.yml), on the exact commit being released.
+    # The built engine in the real Safari (safaridriver) on the real Bonsai-1.7B (~250 MB, downloaded
+    # from the Hugging Face Hub once and cached): a long prompt with default settings. Chrome
+    # cannot stand in for this - WebKit crashes its GPU process when one command buffer is still
+    # running 3 s after commit, which broke long prompts in 0.19.2 (see scripts/verify-safari.mjs).
+    # If this job fails with "navigator.gpu is missing", the runner image's Safari has no WebGPU:
+    # an image problem, not an engine regression.
+    runs-on: macos-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .node-version
+          cache: npm
+      - run: npm ci --ignore-scripts
+      # The weights are fetched once and cached, with retries: a release gate must not hang on a
+      # single unretried 250 MB stream.
+      - name: Cache the model weights
+        id: weights
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/bitgpu-models
+          key: bonsai-1.7b-q1_0-gguf-v1
+      - name: Download the model weights
+        if: steps.weights.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/bitgpu-models
+          curl -fSL --retry 3 --retry-delay 5 -o ~/bitgpu-models/Bonsai-1.7B-Q1_0.gguf https://huggingface.co/prism-ml/Bonsai-1.7B-gguf/resolve/main/Bonsai-1.7B-Q1_0.gguf
+      - name: Allow Safari remote automation
+        run: sudo safaridriver --enable
+      - name: Safari gate
+        run: BITGPU_MODEL_DIR="$HOME/bitgpu-models" npm run test:safari
+
   publish:
-    needs: gpu-smoke
+    needs: [gpu-smoke, safari-smoke]
     runs-on: ubuntu-latest
     environment: npm-release
     permissions:
