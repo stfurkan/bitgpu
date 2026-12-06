@@ -78,6 +78,34 @@ dump("deltanet_recur", "deltanet_recur.wgsl",
      [qa, ka, va, ga, ba, statein], exp_dn, S2 * H2 * DV, overrides={"WGV": DV}, dispatch=[H2, 1],
      out_len2=H2 * DK * DV)
 
+# the scan kernels (prefill): keys/queries normalized up front, then the scan from a non-zero state,
+# q | k | v read in place from a [tokens, C] buffer; here a chunk of 5 tokens starting at token 2
+Ss, Hs, HKs = 7, 6, 2
+Cs = 2 * HKs * DK + Hs * DV
+conv = np.random.randn(Ss, Cs).astype(np.float32)
+qs_, ks_ = conv[:, :HKs * DK].reshape(Ss, HKs, DK).astype(np.float64), conv[:, HKs * DK:2 * HKs * DK].reshape(Ss, HKs, DK).astype(np.float64)
+vs_ = conv[:, 2 * HKs * DK:].reshape(Ss, Hs, DV).astype(np.float64)
+kn_ = ks_ / np.sqrt((ks_ * ks_).sum(-1, keepdims=True) + 1e-6)
+qn_ = qs_ / np.sqrt((qs_ * qs_).sum(-1, keepdims=True) + 1e-6) / np.sqrt(DK)
+kqn_ = np.concatenate([kn_, qn_, (kn_ * qn_).sum(-1, keepdims=True), np.zeros((Ss, HKs, 3))], -1)
+dump("deltanet_qk_norm", "deltanet_qk_norm.wgsl", [["u", Ss], ["u", HKs], ["u", DK], ["u", Cs]], [conv], kqn_, Ss * HKs * (2 * DK + 4), dispatch=[Ss * HKs, 1])
+gs_ = (-np.abs(np.random.randn(Ss, Hs)) * 0.5).astype(np.float32)
+bs_ = (1.0 / (1.0 + np.exp(-np.random.randn(Ss, Hs)))).astype(np.float32)
+sts = (np.random.randn(Hs, DK, DV) * 0.3).astype(np.float32)
+t0, tn = 2, 5
+cores = np.zeros((Ss, Hs, DV))
+state = sts.astype(np.float64).copy()
+for tt in range(t0, t0 + tn):
+    for hh in range(Hs):
+        Sm = state[hh] * np.exp(np.float64(gs_[tt, hh]))
+        delta = (vs_[tt, hh] - kn_[tt, hh % HKs] @ Sm) * bs_[tt, hh]
+        Sm = Sm + np.outer(kn_[tt, hh % HKs], delta)
+        cores[tt, hh], state[hh] = qn_[tt, hh % HKs] @ Sm, Sm
+dump("deltanet_scan", "deltanet_scan.wgsl",
+     [["u", tn], ["u", Hs], ["u", DK], ["u", DV], ["u", HKs], ["u", Ss * Hs], ["u", 1], ["u", t0], ["u", Cs], ["u", 2 * HKs * DK], ["u", 0], ["u", 0]],
+     [kqn_, conv, np.concatenate([gs_.ravel(), bs_.ravel()]), sts], np.concatenate([cores.ravel(), state.ravel()]), Ss * Hs * DV,
+     dispatch=[Hs * (DV // 32), 1], outs=[Ss * Hs * DV, Hs * DK * DV])
+
 # the same recurrence for ONE token, continuing from a non-zero state, q|k|v read from one buffer
 H1, HK1 = 6, 2
 q1 = np.random.randn(HK1, DK).astype(np.float32)
@@ -225,6 +253,19 @@ for group in (128, 64):   # PQ2_0 / PTQ1_0 and Q2_0
     for nm, shader, ov, sg in (("sg", "matmul_t2_split_sg.wgsl", {"GROUP": group}, True), ("wg", "matmul_t2_split_wg.wgsl", {"GROUP": group, "WG": 64}, False)):
         dump(f"t2_split_{nm}_{tag}", shader, [["u", K], ["u", K // group], ["u", N0], ["u", N1], ["u", N2], ["u", Nt]],
              [x1, words, sc], exp3, Nt, overrides=ov, dispatch=[Nt, 1], outs=[N0, N1, N2], sg=sg)
+    # tiled prefill GEMMs (64 x 32 tiles): 2 row tiles (the second partly filled), 5 column tiles, unaligned splits
+    Mt, Nt0, Nt1, Nt2 = 100, 70, 37, 30
+    Wtt, wordst, sct = tern(Nt0 + Nt1 + Nt2, K, group)
+    xt = np.random.randn(Mt, K).astype(np.float32)
+    yt = xt @ Wtt.T
+    dump(f"t2_split_tiled_{tag}", "matmul_t2_split_tiled.wgsl", [["u", Mt], ["u", K], ["u", K // group], ["u", Nt0], ["u", Nt1], ["u", Nt2]],
+         [xt, wordst, sct], np.concatenate([yt[:, :Nt0].ravel(), yt[:, Nt0:Nt0 + Nt1].ravel(), yt[:, Nt0 + Nt1:].ravel()]), Mt * (Nt0 + Nt1 + Nt2),
+         overrides={"GROUP": group}, dispatch=[(Nt0 + Nt1 + Nt2 + 31) // 32, (Mt + 63) // 64], outs=[Mt * Nt0, Mt * Nt1, Mt * Nt2])
+    Nr = 137
+    Wtr, wordsr, scr = tern(Nr, K, group)
+    rest = np.random.randn(Mt, Nr).astype(np.float32)
+    dump(f"t2_resid_tiled_{tag}", "matmul_t2_resid_tiled.wgsl", [["u", Mt], ["u", Nr], ["u", K], ["u", K // group], ["u", 0], ["u", 0]],
+         [xt, wordsr, scr, rest], xt @ Wtr.T + rest, Mt * Nr, overrides={"GROUP": group}, dispatch=[(Nr + 31) // 32, (Mt + 63) // 64])
     # decode gate/up + SwiGLU from the fused [2F, K] weight
     Fm = 20
     Wg, wordsg, scg = tern(2 * Fm, K, group)

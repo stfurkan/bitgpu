@@ -155,12 +155,28 @@ export function createHybridLayer(env: LayerEnv) {
         setup(pass, 'deltanet_recur1', [['u', NV], ['u', DKV], ['u', DKV], ['u', NK], ['u', ls], ['u', 0], ['u', 0], ['u', 0]], [convd, gb, hyRS[li][par]], [core, hyRS[li][par ^ 1]])
         pass.dispatchWorkgroups(NV * (DKV / 32))
       } else {
-        const q = actBuf(S * KEYDIM),
-          k = actBuf(S * KEYDIM),
+        // The scan: deltanet_scan over keys and queries normalized up front (deltanet_qk_norm),
+        // both reading the conv output in place. deltanet_recur, the kernel they replace, takes
+        // sliced q / k / v and stays as the reference (globalThis.__GDN_RECUR) and for head
+        // dims outside the scan kernel's geometry.
+        const scan = DKV % 32 === 0 && DKV <= 128 && (globalThis as { __GDN_RECUR?: boolean }).__GDN_RECUR !== true
+        let kqn: GPUBuffer | null = null
+        let q: GPUBuffer | null = null,
+          k: GPUBuffer | null = null,
+          v: GPUBuffer | null = null
+        if (scan) {
+          kqn = actBuf(S * NK * (2 * DKV + 4))
+          setup(pass, 'deltanet_qk_norm', [['u', S], ['u', NK], ['u', DKV], ['u', CONVDIM]], [convd], [kqn])
+          const [gx, gy] = grid2d(S * NK)
+          pass.dispatchWorkgroups(gx, gy, 1)
+        } else {
+          q = actBuf(S * KEYDIM)
+          k = actBuf(S * KEYDIM)
           v = actBuf(S * VALDIM)
-        run(pass, 'slice_cols', [['u', S], ['u', KEYDIM], ['u', CONVDIM], ['u', 0]], [convd], q, S * KEYDIM)
-        run(pass, 'slice_cols', [['u', S], ['u', KEYDIM], ['u', CONVDIM], ['u', KEYDIM]], [convd], k, S * KEYDIM)
-        run(pass, 'slice_cols', [['u', S], ['u', VALDIM], ['u', CONVDIM], ['u', 2 * KEYDIM]], [convd], v, S * VALDIM)
+          run(pass, 'slice_cols', [['u', S], ['u', KEYDIM], ['u', CONVDIM], ['u', 0]], [convd], q, S * KEYDIM)
+          run(pass, 'slice_cols', [['u', S], ['u', KEYDIM], ['u', CONVDIM], ['u', KEYDIM]], [convd], k, S * KEYDIM)
+          run(pass, 'slice_cols', [['u', S], ['u', VALDIM], ['u', CONVDIM], ['u', 2 * KEYDIM]], [convd], v, S * VALDIM)
+        }
         // The scan is sub-chunked so the running state flushes through the f32 state buffers every
         // <=RECUR_FLUSH tokens (the precision cadence the 27B needs - see RECUR_FLUSH). Chunks chain
         // through the two ping-pong halves; the chunk count is forced ODD (an 8-token first chunk
@@ -175,8 +191,13 @@ export function createHybridLayer(env: LayerEnv) {
           for (let c = 0; c < sizes.length; c++) {
             const cin = hyRS[li][par ^ (c & 1)] //          c=0 reads par, then alternate
             const cout = hyRS[li][par ^ ((c & 1) ^ 1)] //   c=0 writes par^1; odd count ends at par^1
-            setup(pass, 'deltanet_recur', [['u', sizes[c]], ['u', NV], ['u', DKV], ['u', DKV], ['u', NK], ['u', S * NV], ['u', c === 0 ? ls : 1], ['u', off]], [q, k, v, gb, gb, cin], [core, cout])
-            pass.dispatchWorkgroups(NV)
+            if (kqn) {
+              setup(pass, 'deltanet_scan', [['u', sizes[c]], ['u', NV], ['u', DKV], ['u', DKV], ['u', NK], ['u', S * NV], ['u', c === 0 ? ls : 1], ['u', off], ['u', CONVDIM], ['u', 2 * KEYDIM], ['u', 0], ['u', 0]], [kqn, convd, gb, cin], [core, cout])
+              pass.dispatchWorkgroups(NV * (DKV / 32))
+            } else {
+              setup(pass, 'deltanet_recur', [['u', sizes[c]], ['u', NV], ['u', DKV], ['u', DKV], ['u', NK], ['u', S * NV], ['u', c === 0 ? ls : 1], ['u', off]], [q!, k!, v!, gb, gb, cin], [core, cout])
+              pass.dispatchWorkgroups(NV)
+            }
             off += sizes[c]
           }
         }

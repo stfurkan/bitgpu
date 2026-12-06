@@ -10,6 +10,7 @@
 //            decode    decode: each part at full size with every other dispatch cut to one
 //                      workgroup (what the older "floor" numbers were)
 //            prefill   the same one-workgroup breakdown for a prefill
+//            prefill-without   prefill: cost of each part = full minus without it
 //            seq       every dispatch of one decode step, by kernel and size
 //   PROFILE_GLOBALS='{"__HADAMARD2":true}' sets engine test hooks in the page (here: the older
 //   two-pass rotation kernel), for A/B runs of one build.
@@ -159,6 +160,26 @@ try {
       log(`  full step ${best.full.toFixed(2)} ms GPU, wall ${best['full:wall'].toFixed(2)} ms/token`)
       for (const n of Object.keys(cases)) log(`  ${n.padEnd(30)} ${(best.full - best[n]).toFixed(2).padStart(6)} ms GPU ${(100 * (best.full - best[n]) / best.full).toFixed(0).padStart(3)}%   wall ${(best['full:wall'] - best[n + ':wall']).toFixed(2).padStart(6)} ms`)
       log(`  with only the argmax issued: ${best['nothing issued'].toFixed(2)} ms GPU, wall ${best['nothing issued:wall'].toFixed(2)} ms/token (submit, sync and readback)`)
+    }
+    if (mode === 'prefill-without') {
+      // prefill: cost of a part = the full prefill minus the prefill with that part not issued
+      const long = []
+      while (long.length < PF) long.push(...ids, ...fp.known_good)
+      const prompt = long.slice(0, PF)
+      const cases = { 'layer matmul': (r) => r === 'layer matmul', rotation: (r) => r === 'rotation', 'GDN recurrence + glue': (r) => r === 'GDN recurrence + glue',
+        '  deltanet_recur': (r, l) => /^deltanet_recur/.test(l), '  conv1d_causal': (r, l) => l === 'conv1d_causal', '  matmul_f32 (a, b)': (r, l) => l === 'matmul_f32', '  slice_cols': (r, l) => l === 'slice_cols',
+        'full attention + glue': (r) => r === 'full attention + glue', '  attention kernel': (r, l) => /^attention/.test(l), rmsnorm: (r) => r === 'rmsnorm', 'swiglu + copies': (r) => r === 'swiglu + copies', embed: (r) => r === 'embed',
+        'everything but matmuls': (r) => r !== 'layer matmul' && r !== 'lm_head' && r !== 'argmax' && r !== 'embed' }
+      const run = async (skip) => { st.skip = skip; const r = await engine.profileDecode(prompt, 1, null); st.skip = null; return r.prefillMs }
+      await run(null)
+      const best = {}, REP = 2
+      for (let i = 0; i < REP; i++) {
+        best.full = Math.min(best.full ?? 1e9, await run(null))
+        for (const [n, d] of Object.entries(cases)) best[n] = Math.min(best[n] ?? 1e9, await run(d))
+      }
+      log(`\nPREFILL ${tag}, ${PF} tokens: cost of each part = full minus without it (best of ${REP}, wall clock)`)
+      log(`  full ${best.full.toFixed(0)} ms = ${(1000 * PF / best.full).toFixed(0)} tok/s`)
+      for (const n of Object.keys(cases)) log(`  ${n.padEnd(26)} ${(best.full - best[n]).toFixed(0).padStart(6)} ms ${(100 * (best.full - best[n]) / best.full).toFixed(0).padStart(3)}%`)
     }
     if (mode === 'prefill') {
       const long = []

@@ -86,6 +86,12 @@ export function createOps(env: OpsEnv) {
     if (S === 1) {
       const gx = Math.min(Ntot, 65535) // decode GEMV: one workgroup per output column
       runWG(pass, useSG ? 'matmul_t2_split_sg' : 'matmul_t2_split_wg', [['u', w.K!], ['u', w.nb!], ['u', w.N0!], ['u', w.N1!], ['u', w.N2!], ['u', gx]], ins, outs, gx, Math.ceil(Ntot / gx))
+    } else if (tiledPrefill(S)) {
+      // long segments (not on WebKit): the tiled GEMM over the full 64-row tiles, the multi-row
+      // kernel for the leftover rows - the same split as the 1-bit path (see fusedMM)
+      const [full, rest, rows] = tileSplit(S)
+      if (full) runWG(pass, 'matmul_t2_split_tiled', [['u', full], ['u', w.K!], ['u', w.nb!], ['u', w.N0!], ['u', w.N1!], ['u', w.N2!]], ins, outs, Math.ceil(Ntot / 32), Math.ceil(full / 64))
+      if (rest) runIO(pass, `matmul_t2_split_mr${rows}`, [['u', S], ['u', w.K!], ['u', w.nb!], ['u', w.N0!], ['u', w.N1!], ['u', w.N2!], ['u', full], ['u', 0]], ins, outs, Math.ceil(rest / rows) * Ntot)
     } else if (t2Rows(S)) {
       const rows = t2Rows(S) // prefill: several rows per thread, bit-identical to matmul_t2_split
       runIO(pass, `matmul_t2_split_mr${rows}`, [['u', S], ['u', w.K!], ['u', w.nb!], ['u', w.N0!], ['u', w.N1!], ['u', w.N2!], ['u', 0], ['u', 0]], ins, outs, Math.ceil(S / rows) * Ntot)
@@ -102,6 +108,10 @@ export function createOps(env: OpsEnv) {
     } else if (S === 1) {
       const gx = Math.min(w.N!, 65535)
       runWG(pass, 'matmul_t2_resid_wg', [['u', w.N!], ['u', w.K!], ['u', w.nb!], ['u', gx], ['u', 0], ['u', 0]], ins, [out], gx, Math.ceil(w.N! / gx))
+    } else if (tiledPrefill(S)) {
+      const [full, rest, rows] = tileSplit(S) // full tiles tiled, leftover rows multi-row
+      if (full) runWG(pass, 'matmul_t2_resid_tiled', [['u', full], ['u', w.N!], ['u', w.K!], ['u', w.nb!], ['u', 0], ['u', 0]], ins, [out], Math.ceil(w.N! / 32), Math.ceil(full / 64))
+      if (rest) runIO(pass, `matmul_t2_resid_mr${rows}`, [['u', S], ['u', w.N!], ['u', w.K!], ['u', w.nb!], ['u', full], ['u', 0]], ins, [out], Math.ceil(rest / rows) * w.N!)
     } else if (t2Rows(S)) {
       const rows = t2Rows(S)
       runIO(pass, `matmul_t2_resid_mr${rows}`, [['u', S], ['u', w.N!], ['u', w.K!], ['u', w.nb!], ['u', 0], ['u', 0]], ins, [out], Math.ceil(S / rows) * w.N!)

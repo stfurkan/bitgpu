@@ -97,6 +97,7 @@ export function planKernels(cfg: KernelCfg) {
     specs.push(['deltanet_recur', { WGV: A.hybrid.linear_head_dim }])
     // the decode step's single-token forms
     specs.push(['deltanet_recur1'])
+    for (const n of ['deltanet_qk_norm', 'deltanet_scan']) specs.push([n])
     specs.push(['deltanet_ab_gbeta'])
     specs.push(['deltanet_norm_gate', { WG: 64 }])
     specs.push(['attention_online', { WGD: A.head_dim }])
@@ -108,7 +109,7 @@ export function planKernels(cfg: KernelCfg) {
     // The Ternary-Bonsai-2 family: its own matmul kernels (GROUP = weights per f16 scale), the
     // embedding gather, the Hadamard rotation, the dense a/b projection and the value-head regroup.
     const G = { GROUP: group }
-    for (const n of ['matmul_t2_split', 'matmul_t2_resid', 'embed_gather_t2', 'embed_gather_t2_batch']) specs.push([n, G])
+    for (const n of ['matmul_t2_split', 'matmul_t2_resid', 'matmul_t2_split_tiled', 'matmul_t2_resid_tiled', 'embed_gather_t2', 'embed_gather_t2_batch']) specs.push([n, G])
     for (const n of ['matmul_t2_split_mr', 'matmul_t2_resid_mr']) for (const rows of [4, 8]) specs.push([n, { ...G, ROWS: rows }, `${n}${rows}`])
     if (useSG) {
       for (const n of ['matmul_t2_split_sg', 'matmul_t2_swiglu_sg']) specs.push([n, { ...G, SG: sgMax }])
