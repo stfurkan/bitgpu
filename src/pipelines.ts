@@ -31,21 +31,23 @@ export interface KernelCfg {
   /** ternary weights (Ternary-Bonsai-2): compile the matmul_t2 family for `group` weights per scale */
   ternary: boolean
   group: number
-  /** integer decode for ternary weights (matmul_t2_pop), null = float decode */
+  /** integer decode (matmul_pop), null = float decode */
   pop: PopCfg | null
 }
 /** Integer decode setup: magnitude bit planes of the int8 activation, and the kernel shape
  *  [outputs per thread group, threads per group] per use - keyed `<mode>:<input width>` (mode 0
  *  split, 1 residual, 2 SwiGLU) or `head` - with `def` for any use not listed. */
 export interface PopCfg {
+  /** bits per weight of the planes the kernel reads: 2 ternary (+1 / -1 planes), 1 one sign bit */
+  wbits: 1 | 2
   mb: number
   def: [number, number]
   shapes: Record<string, [number, number]>
   /** shapes to compile for every mode besides the ones in use: the micro-tuner's candidates */
   tune?: Array<[number, number]>
 }
-/** The compiled name of matmul_t2_pop for a mode and shape. */
-export const popKernel = (mode: number, [rows, ks]: [number, number]): string => `matmul_t2_pop_m${mode}r${rows}k${ks}`
+/** The compiled name of matmul_pop for a mode and shape. */
+export const popKernel = (mode: number, [rows, ks]: [number, number]): string => `matmul_pop_m${mode}r${rows}k${ks}`
 /** A shape as the kernel accepts it for a mode: threads per group 1, 2, 4, 8 or 16, and weight
  *  rows per thread (two per output in SwiGLU mode) at most 8 and at most 4 per thread of the
  *  group (its workgroup memory). */
@@ -145,18 +147,21 @@ export function planKernels(cfg: KernelCfg) {
     }
     for (const n of ['hadamard', 'matmul_f32', 'gdn_regroup']) specs.push([n])
     if (A.hadamard) specs.push(['hadamard_wg', { LN: hadamardThreads(A.hadamard.block_size), BSZ: A.hadamard.block_size, MB: pop?.mb ?? 7 }])
-    if (pop) {
-      // one pipeline per (mode, shape) in use
-      const want = new Map<string, KernelSpec>()
-      const add = (mode: number, sh: [number, number]): void => {
-        const shape = popNorm(mode, sh)
-        want.set(popKernel(mode, shape), ['matmul_t2_pop', { ...G, MB: pop.mb, MODE: mode, ROWS: shape[0], KS: shape[1] }, popKernel(mode, shape)])
-      }
-      for (const mode of [0, 1, 2]) add(mode, pop.def)
-      for (const [key, sh] of Object.entries(pop.shapes)) add(key === 'head' ? 0 : Number(key.split(':')[0]), sh)
-      for (const sh of pop.tune ?? []) for (const mode of [0, 1, 2]) add(mode, sh)
-      specs.push(...want.values())
+  }
+  if (pop) {
+    // integer decode: one matmul_pop pipeline per (mode, shape) in use; the 1-bit models also
+    // need the quantizer (the ternary ones quantize in their rotation)
+    const want = new Map<string, KernelSpec>()
+    const add = (mode: number, sh: [number, number]): void => {
+      const shape = popNorm(mode, sh)
+      want.set(popKernel(mode, shape), ['matmul_pop', { GROUP: group, WBITS: pop.wbits, MB: pop.mb, MODE: mode, ROWS: shape[0], KS: shape[1] }, popKernel(mode, shape)])
     }
+    for (const mode of [0, 1, 2]) add(mode, pop.def)
+    for (const [key, sh] of Object.entries(pop.shapes)) add(key === 'head' ? 0 : Number(key.split(':')[0]), sh)
+    for (const sh of pop.tune ?? []) for (const mode of [0, 1, 2]) add(mode, sh)
+    specs.push(...want.values())
+    if (pop.wbits === 1 && !roll && !kv16) for (const n of ['attn1_scores', 'attn1_mix']) specs.push([kv8 ? `${n}_kv8` : n]) // context-independent decode attention
+    if (pop.wbits === 1) specs.push(['quant_planes', { MB: pop.mb, TPU: (globalThis as { __QUANT_TPU?: number }).__QUANT_TPU ?? 4 }])
   }
   return { specs, ROWS_MR, ATT, ROPE_K, COPY_KV }
 }

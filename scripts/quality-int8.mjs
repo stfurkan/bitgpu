@@ -3,7 +3,8 @@
 // a staged model with its tokenizer (node scripts/stage-model.mjs <tag>) and evaluation text.
 //
 //   node scripts/quality-int8.mjs <tag> [tokens=20480] [options as JSON]
-//     options  mb      magnitude bit planes of the activation (default 7)
+//     options  mb      magnitude bit planes of the activation (default: the engine's, 7 for
+//                      the ternary models and 8 for the 1-bit ones)
 //              sim     true: a 1-bit model (no integer kernels): the int8 rounding emulated in
 //                      float on every decode matmul input (parts 1 and 2 only)
 //              window  teacher-forced window length in tokens (default 512)
@@ -36,7 +37,7 @@ import { homedir } from 'node:os'
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 const [tag, tokArg = '20480', optArg = '{}'] = process.argv.slice(2)
 if (!tag) { console.log('usage: node scripts/quality-int8.mjs <tag> [tokens] [options JSON]'); process.exit(1) }
-const O = { mb: 7, window: 512, tasks: true, ...JSON.parse(optArg) }
+const O = { window: 512, tasks: true, ...JSON.parse(optArg) }
 const textFile = process.env.QUALITY_TEXT || join(homedir(), 'Desktop', 'bitgpu-models', 'eval', 'wikitext2-test-head.txt')
 if (!existsSync(textFile)) { console.log(`no evaluation text at ${textFile} (set QUALITY_TEXT)`); process.exit(1) }
 const text = readFileSync(textFile, 'utf8')
@@ -62,18 +63,18 @@ try {
     const log = (...a) => console.log(...a)
     let fails = 0
     const gate = (name, ok, detail) => { log(`  [${ok ? 'PASS' : 'FAIL'}] ${name}: ${detail}`); if (!ok) fails++ }
-    globalThis.__POP = { mb: O.mb, rows: O.rows ?? 4 }
+    if (O.mb) globalThis.__POP = { mb: O.mb }
     const { createEngine } = await import('../dist/index.js')
     const { createChat } = await import('../dist/chat.js')
     const url = new URL(`./model-${tag}`, location.href).href
-    const engine = await createEngine({ modelUrl: url })
+    const engine = await createEngine({ modelUrl: url, ...(O.sim ? {} : { activation: 'int8' }) })
     const chat = await createChat(engine, { modelUrl: url })
     const V = (await (await fetch(`${url}/manifest.json`)).json()).arch.vocab
     const act = engine.capabilities.activation
     if (!O.sim && act !== 'int8') throw new Error(`integer decode is not active on this model (activation ${act}); pass {"sim":true} to measure its rounding in float`)
     const INT = O.sim ? { sim: true } : {}        // the path under test
     const FLT = O.sim ? {} : { pop: false }       // the float reference
-    log(`${tag}: ${O.sim ? 'int8 activation rounding emulated in float (7 magnitude planes + sign per 32 values)' : `integer decode with ${O.mb} magnitude planes + sign`}, vocab ${V}`)
+    log(`${tag}: ${O.sim ? 'int8 activation rounding emulated in float (7 magnitude planes + sign per 32 values)' : `integer decode, ${O.mb ?? 'default'} magnitude planes + sign`}, vocab ${V}`)
     const ids = chat.tokenizer.encode(text).slice(0, nTok)
     const L = O.window
 

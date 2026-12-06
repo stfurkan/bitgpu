@@ -75,7 +75,8 @@ try {
     function roleOf(label, n) {
       if (/^hadamard/.test(label)) return 'rotation'
       if (/^attn1/.test(label)) return 'full attention + glue'
-      if (/^matmul_t2/.test(label)) return n >= VOCAB * 0.9 ? 'lm_head' : 'layer matmul'
+      if (/^quant_planes/.test(label)) return 'rmsnorm'
+      if (/^matmul_(t2|pop)/.test(label)) return n >= VOCAB * 0.9 ? 'lm_head' : 'layer matmul'
       if (/^embed_gather/.test(label)) return 'embed'
       if (/^(argmax|sampler|topk)/.test(label)) return 'argmax'
       if (/^attention/.test(label) || /^(rope|norm_rope|rmsnorm_rope|copy_kv|split_head|gate_sigmoid|slice_cols)/.test(label)) return 'full attention + glue'
@@ -165,11 +166,12 @@ try {
         'full attention + glue': (r) => r === 'full attention + glue', rmsnorm: (r) => r === 'rmsnorm', 'swiglu + copies': (r) => r === 'swiglu + copies',
         '  conv1d_causal': (r, l) => l === 'conv1d_causal', '  deltanet_recur': (r, l) => /^deltanet_recur/.test(l), '  ab_gbeta': (r, l) => l === 'deltanet_ab_gbeta', '  deltanet_gbeta': (r, l) => l === 'deltanet_gbeta', '  deltanet_norm_gate': (r, l) => l === 'deltanet_norm_gate', '  matmul_f32 (a, b)': (r, l) => l === 'matmul_f32',
         '  slice_cols': (r, l) => l === 'slice_cols', '  attention kernel': (r, l) => /^attention/.test(l), '  rope/split/gate': (r, l) => /^(rope|split_head|gate_sigmoid)/.test(l),
+        '  quant_planes': (r, l) => l === 'quant_planes', '  rmsnorm_rope': (r, l) => /^rmsnorm_rope/.test(l), '  copy/append': (r, l) => /^copy/.test(l),
         'everything but matmuls + head': (r) => r !== 'layer matmul' && r !== 'lm_head' && r !== 'embed' && r !== 'argmax' }
-      // integer decode (matmul_t2_pop): one line per matrix size, by its workgroup count
-      if (globalThis.__POP) {
-        st.seq = []; await engine.profileDecode(ids, 2, null); const sizes = [...new Set(st.seq.filter(([l]) => l === 'matmul_t2_pop').map(([, n]) => n))].sort((a, b) => a - b); st.seq = null
-        for (const n of sizes) cases[`  integer matmul, ${n} workgroups`] = (r, l, k) => l === 'matmul_t2_pop' && k === n
+      // integer decode (matmul_pop): one line per matrix size, by its workgroup count
+      if (globalThis.__POP || opts.activation === 'int8') {
+        st.seq = []; await engine.profileDecode(ids, 2, null); const sizes = [...new Set(st.seq.filter(([l]) => l === 'matmul_pop').map(([, n]) => n))].sort((a, b) => a - b); st.seq = null
+        for (const n of sizes) cases[`  integer matmul, ${n} workgroups`] = (r, l, k) => l === 'matmul_pop' && k === n
       }
       const best = {}
       const run = async (name, skip) => { st.skip = skip; const r = await engine.profileDecode(ids, N, null); st.skip = null; best[name] = Math.min(best[name] ?? 1e9, src(r)); best[name + ':wall'] = Math.min(best[name + ':wall'] ?? 1e9, 1000 / r.tokPerSec) }

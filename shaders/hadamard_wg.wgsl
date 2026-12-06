@@ -24,7 +24,7 @@
 //            yq, nothing to y. Per 32-element unit, q = round(v * QM / max|v|) with
 //            QM = 2^MB - 1, stored as bit planes - per 128 elements MB + 2 vec4<u32>, one word
 //            per unit: signs, magnitude bits from the most significant down, then the unit
-//            scales max|v| / QM as f32 bits (the layout matmul_t2_pop.wgsl reads)
+//            scales max|v| / QM as f32 bits (the layout matmul_pop.wgsl reads)
 // Workgroup memory is 4 * BSZ bytes: exactly WebGPU's guaranteed 16 KB at BSZ = 4096.
 override LN: u32 = 128u;                  // threads per workgroup, a power of two, BSZ/16 <= LN <= BSZ
 override BSZ: u32 = 512u;                 // Hadamard block size, a multiple of 32

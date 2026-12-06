@@ -1,7 +1,8 @@
-// Integer decode GEMV for ternary weights: y = W x for one activation row, with x as int8 and
-// every product done by AND + popcount instead of float multiplies.
+// Integer decode GEMV for ternary or 1-bit weights: y = W x for one activation row, with x as
+// int8 and every product done by AND + popcount instead of float multiplies.
 //
-// x arrives quantized by the pass that produced it (hadamard_wg, flag 64): per 32-element unit
+// x arrives quantized by the pass that produced it (hadamard_wg with flag 64 for the rotated
+// ternary models, quant_planes for the 1-bit ones): per 32-element unit
 // u, x[j] ~ q[j] * a[u] with q an integer in [-(2^MB - 1), 2^MB - 1] and a[u] = max|x| / (2^MB - 1)
 // over the unit. It is stored as bit planes, per 128 elements MB + 2 vec4<u32> (one word per
 // unit, bit j = element j of the unit): the sign plane, then the magnitude planes from the most
@@ -14,6 +15,12 @@
 // as four exact integers at a time (Horner over the planes), then one float multiply per unit by
 // a[u] and by the row's weight scale. The integer sums are exact; only the quantization of x
 // differs from the float kernels.
+//
+// 1-bit weights (WBITS = 1): one bit per weight, set = +1, clear = -1 - the layout every 1-bit
+// kernel binds, read here as a vec4 of words per 128 weights. With P = weight bit XOR sign of q
+// (the products that are positive) and |q| the magnitude,
+//   sum over the unit of w[j] q[j] = 2 * sum over planes b of 2^b popcount(P & m_b) - sum |q|
+// and the unit's sum |q| comes from the same planes, once per block for all rows.
 //
 // Shape. A workgroup is 64 threads in groups of KS: a group owns ROWS outputs, and its threads
 // split the 128-element blocks of the input between them (thread ks takes blocks ks, ks + KS,
@@ -35,6 +42,7 @@
 override GROUP: u32 = 128u;   // weights per f16 weight scale: 128, or 64 (Q2_0)
 override MB: u32 = 7u;        // magnitude bit planes of the activation
 override MODE: u32 = 0u;
+override WBITS: u32 = 2u;     // 2: ternary +1 / -1 planes; 1: one sign bit per weight
 override ROWS: u32 = 2u;      // outputs per thread group: at most 8, at most 4 in MODE 2
 override KS: u32 = 1u;        // threads per group (input slices): 1, 2, 4, 8 or 16, and NR <= 4 * KS
 const WG: u32 = 64u;
@@ -45,7 +53,7 @@ struct Params { K: u32, nb: u32, N0: u32, N1: u32, N2: u32, gridX: u32, _0: u32,
 
 @group(0) @binding(0) var<uniform> p: Params;
 @group(0) @binding(1) var<storage, read> xq: array<vec4<u32>>;     // [K/128, MB + 2] activation planes
-@group(0) @binding(2) var<storage, read> codes: array<vec4<u32>>;  // [rows, K/128, 2] weight planes
+@group(0) @binding(2) var<storage, read> codes: array<vec4<u32>>;  // [rows, K/128, WBITS] weight planes (WBITS = 1: sign bits)
 @group(0) @binding(3) var<storage, read> scales: array<u32>;    // [rows, nb] packed f16
 @group(0) @binding(4) var<storage, read> resid: array<f32>;        // [N0] (mode 1)
 @group(0) @binding(5) var<storage, read_write> out0: array<f32>;
@@ -69,7 +77,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
   // the weight row of each of this thread's slots (clamped: an unused slot computes, writes nothing)
   var row: array<u32, 8>;
   for (var r = 0u; r < NR; r = r + 1u) { row[r] = min(slot * ROWS + (r % ROWS) + (r / ROWS) * p.N0, last); }
-  let wStride = p.K / 64u;      // vec4 words per weight row
+  let wStride = (p.K / 128u) * WBITS;   // vec4 words per weight row
   let STR = MB + 2u;
   let nblk = p.K / 128u;
   var P: array<vec4<u32>, 8>;
@@ -84,20 +92,34 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
     for (var b = j * KS + ks; b < nblk; b = b + LANES) {
       let o = b * STR;
       let sg = xq[o];
-      for (var r = 0u; r < NR; r = r + 1u) {
-        let wi = row[r] * wStride + 2u * b;
-        let pos = codes[wi];
-        let neg = codes[wi + 1u];
-        let d = (pos ^ neg) & sg;     // weights whose sign flips against a negative q
-        P[r] = pos ^ d;
-        Q[r] = neg ^ d;
-        s[r] = vec4<i32>(0);
-      }
-      for (var m = 1u; m <= MB; m = m + 1u) {
-        let pl = xq[o + m];
+      if (WBITS == 2u) {
         for (var r = 0u; r < NR; r = r + 1u) {
-          s[r] = s[r] * 2 + vec4<i32>(countOneBits(P[r] & pl)) - vec4<i32>(countOneBits(Q[r] & pl));
+          let wi = row[r] * wStride + 2u * b;
+          let pos = codes[wi];
+          let neg = codes[wi + 1u];
+          let d = (pos ^ neg) & sg;     // weights whose sign flips against a negative q
+          P[r] = pos ^ d;
+          Q[r] = neg ^ d;
+          s[r] = vec4<i32>(0);
         }
+        for (var m = 1u; m <= MB; m = m + 1u) {
+          let pl = xq[o + m];
+          for (var r = 0u; r < NR; r = r + 1u) {
+            s[r] = s[r] * 2 + vec4<i32>(countOneBits(P[r] & pl)) - vec4<i32>(countOneBits(Q[r] & pl));
+          }
+        }
+      } else {
+        for (var r = 0u; r < NR; r = r + 1u) {
+          P[r] = codes[row[r] * wStride + b] ^ sg;   // set where w * q is positive
+          s[r] = vec4<i32>(0);
+        }
+        var mag = vec4<i32>(0);                       // sum |q| per unit
+        for (var m = 1u; m <= MB; m = m + 1u) {
+          let pl = xq[o + m];
+          mag = mag * 2 + vec4<i32>(countOneBits(pl));
+          for (var r = 0u; r < NR; r = r + 1u) { s[r] = s[r] * 2 + vec4<i32>(countOneBits(P[r] & pl)); }
+        }
+        for (var r = 0u; r < NR; r = r + 1u) { s[r] = s[r] * 2 - mag; }
       }
       let xs = bitcast<vec4<f32>>(xq[o + MB + 1u]);
       for (var r = 0u; r < NR; r = r + 1u) {

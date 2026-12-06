@@ -417,7 +417,7 @@ hadamard_wg_case("q4096", 1, 12288, 4096, quant=7)
 hadamard_wg_case("q64", 1, 256, 64, quant=7)
 hadamard_wg_case("q512mb6", 1, 6144, 512, quant=6)
 
-# Integer decode GEMV (matmul_t2_pop): int8 activation bit planes x ternary weight planes.
+# Integer decode GEMV (matmul_pop): int8 activation bit planes x ternary weight planes.
 # "int" cases have every scale 1, so the expected values are exact integers and the kernel must
 # reproduce them bit for bit (the popcount arithmetic against integer emulation); the others
 # use real scales and check the float tail.
@@ -433,12 +433,14 @@ def act_planes(qv, a, MB):
     return np.stack(planes, 0).astype(np.uint32).reshape(MB + 2, K // 128, 4).transpose(1, 0, 2)
 
 
-def pop_case(tag, mode, group, K, Ns, shapes, MB=7, ints=False):
+def pop_case(tag, mode, group, K, Ns, shapes, MB=7, ints=False, wbits=2):
     """One set of inputs, one case per shape (rows per thread group, threads per group): every
     shape must match the expected values, and all but the first also the first shape's output
     bit for bit (`sameAs`: the kernel's results do not depend on its shape)."""
     Ntot = 2 * Ns[0] if mode == 2 else sum(Ns)
-    t = np.random.randint(-1, 2, (Ntot, K))
+    # ternary weights as +1 / -1 planes, or (wbits = 1) one sign bit per weight: set = +1, clear = -1
+    t = np.random.randint(-1, 2, (Ntot, K)) if wbits == 2 else np.random.randint(0, 2, (Ntot, K)) * 2 - 1
+    wplanes = tern_planes(t) if wbits == 2 else ((t > 0).astype(np.uint64).reshape(Ntot, K // 32, 32) << np.arange(32, dtype=np.uint64)).sum(-1).astype(np.uint32)
     QM = (1 << MB) - 1
     qv = np.random.randint(-QM, QM + 1, K)
     if ints:
@@ -469,10 +471,10 @@ def pop_case(tag, mode, group, K, Ns, shapes, MB=7, ints=False):
     first = None
     for rows, ks in shapes:
         nwg = -(-(-(-items // rows)) // (64 // ks))
-        name = f"t2_pop_{tag}_r{rows}k{ks}"
-        dump(name, "matmul_t2_pop.wgsl", [["u", K], ["u", K // group], ["u", Ns[0]], ["u", Ns[1]], ["u", Ns[2]], ["u", nwg], ["u", 0], ["u", 0]],
-             [act_planes(qv, a, MB), tern_planes(t), np.frombuffer(sc.tobytes(), np.uint32).copy(), resid], exp, outs[0],
-             overrides={"GROUP": group, "MB": MB, "MODE": mode, "ROWS": rows, "KS": ks}, dispatch=[nwg, 1], outs=outs, exact=ints and mode != 2, same_as=first)
+        name = f"{'t2' if wbits == 2 else 'b1'}_pop_{tag}_r{rows}k{ks}"
+        dump(name, "matmul_pop.wgsl", [["u", K], ["u", K // group], ["u", Ns[0]], ["u", Ns[1]], ["u", Ns[2]], ["u", nwg], ["u", 0], ["u", 0]],
+             [act_planes(qv, a, MB), wplanes, np.frombuffer(sc.tobytes(), np.uint32).copy(), resid], exp, outs[0],
+             overrides={"GROUP": group, "WBITS": wbits, "MB": MB, "MODE": mode, "ROWS": rows, "KS": ks}, dispatch=[nwg, 1], outs=outs, exact=ints and mode != 2, same_as=first)
         first = first or name
 
 
@@ -485,6 +487,41 @@ for group in (128, 64):
     pop_case(f"g{group}_swiglu", 2, group, 512, (301, 0, 0), ((1, 1), (2, 1), (1, 2), (4, 2), (2, 4), (4, 4), (1, 8), (4, 16)))
     pop_case(f"g{group}_split_mb6_int", 0, group, 512, (130, 0, 0), ((4, 1),), MB=6, ints=True)
     pop_case(f"g{group}_split_mb5", 0, group, 1024, (64, 64, 0), ((2, 2),), MB=5)
+
+# the same kernel on 1-bit weights (the Bonsai models' integer decode)
+SH1 = ((1, 1), (4, 1), (1, 2), (1, 4), (2, 4), (4, 4), (1, 8), (2, 16))
+pop_case("split_int", 0, 128, 2048, (150, 37, 20), SH1, ints=True, wbits=1)
+pop_case("resid_int", 1, 128, 768, (203, 0, 0), SH1, ints=True, wbits=1)
+pop_case("split", 0, 128, 2560, (300, 100, 57), SH1, wbits=1)
+pop_case("resid", 1, 128, 6144, (129, 0, 0), SH1, wbits=1)
+pop_case("swiglu", 2, 128, 512, (301, 0, 0), ((1, 1), (2, 1), (1, 2), (2, 4), (4, 4), (1, 8)), wbits=1)
+pop_case("split_mb5", 0, 128, 1024, (64, 64, 0), ((2, 2),), MB=5, wbits=1)
+pop_case("split_mb8_int", 0, 128, 2048, (150, 37, 20), ((1, 4), (4, 1), (2, 16)), MB=8, ints=True, wbits=1)
+pop_case("swiglu_mb8", 2, 128, 2560, (301, 0, 0), ((1, 4), (1, 2)), MB=8, wbits=1)
+
+# quant_planes: an activation row to int8 bit planes, plain or RMS-normalized first; the driver
+# decodes the planes and checks them against the float values
+def quant_case(tag, n, norm=False, MB=7, tpu=4):
+    x = (np.random.randn(n) * np.exp(np.random.randn(n))).astype(np.float32)   # heavy-tailed, like a SwiGLU output
+    x[: 32] = 0                                                                 # an all-zero unit
+    g = (0.5 + np.random.rand(n)).astype(np.float32) if norm else x
+    exp = x.astype(np.float64)
+    if norm:
+        exp = exp / np.sqrt((exp * exp).mean() + 1e-6) * g
+    nq = (n // 128) * (MB + 2) * 4
+    dump(f"quant_planes_{tag}", "quant_planes.wgsl", [["u", n], ["u", 1 if norm else 0], ["f", 1e-6], ["u", 0]], [x, g], exp, nq,
+         overrides={"MB": MB, "TPU": tpu}, dispatch=[-(-(n // 32) // (256 // tpu)), 1], outs=[nq], quant={"mb": MB, "width": n})
+
+
+quant_case("2048", 2048)
+quant_case("2048norm", 2048, norm=True)
+quant_case("4096norm", 4096, norm=True)
+quant_case("12288", 12288)
+quant_case("2560norm_t1", 2560, norm=True, tpu=1)
+quant_case("9728_t8", 9728, tpu=8)
+quant_case("6144_mb6", 6144, MB=6, tpu=2)
+quant_case("2048norm_mb8", 2048, norm=True, MB=8)
+quant_case("12288_mb8", 12288, MB=8)
 
 # dense f32 matmul (the DeltaNet a/b projections: [value_heads, hidden])
 M, N, K = 6, 48, 320

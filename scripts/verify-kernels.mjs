@@ -138,7 +138,7 @@ try {
     })
     if (skip) { console.log(`  [SKIP] ${c.name.padEnd(22)} ${skip} on this adapter`); continue }
     if (err || !out) { console.log(`  [FAIL] ${c.name}: ${err}`); fails++; continue }
-    if (c.shader === 'matmul_t2_pop.wgsl') outByName.set(c.name, new Float32Array(out))
+    if (c.shader === 'matmul_pop.wgsl') outByName.set(c.name, new Float32Array(out))
     if (c.sameAs) sameAs.push([c.name, c.sameAs])
     let mad = 0, dot = 0, na = 0, nb = 0
     for (let i = 0; i < c.expected.length; i++) {
@@ -166,7 +166,7 @@ try {
     const ua = new Uint32Array(a.buffer), ub = new Uint32Array(b.buffer)
     if (!a || !b || ua.length !== ub.length || ua.some((v, i) => v !== ub[i])) { console.log(`  [FAIL] ${name}: not bit-identical to ${ref}`); sameBad++ }
   }
-  if (sameAs.length) console.log(`  [${sameBad ? 'FAIL' : 'PASS'}] matmul_t2_pop: ${sameAs.length} shape cases bit-identical to the first shape of their inputs`)
+  if (sameAs.length) console.log(`  [${sameBad ? 'FAIL' : 'PASS'}] matmul_pop: ${sameAs.length} shape cases bit-identical to the first shape of their inputs`)
   fails += sameBad
 } catch (e) {
   await browser.close()

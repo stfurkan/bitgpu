@@ -91,6 +91,11 @@ const PREFILL_SEG = 256 // prefill segment length; see runPrefill for why prefil
 // longer without trouble and gets real throughput from large ones, so it keeps the full segment.
 const WEBKIT_SEG_BUDGET_MS = 1000 // target GPU time per prefill segment (3x under the observed limit)
 const SEG_PROBE = 4 // first segment under a time budget: small, so even a slow device's probe stays far under the limit
+// Magnitude bit planes of the quantized activation on the 1-bit models: 8 (values in -255..255)
+// where the rotated ternary models use 7. Their activations are not Hadamard-rotated, so a unit
+// of 32 is less evenly filled; with 7 planes the worst projection measured 37.7 dB on the 1.7B
+// gate prompt, under the 38 dB bar. A plane costs no measurable time (the matmul is memory-bound).
+const POP_MB_B1 = 8
 const POP_SELFCHECK_COS = 0.995 // integer vs float logits at load: 20 dB; measured values are far above, broken kernels far below
 const TOPK_CHUNK = 128 // logits per thread in the top-K scans (topk_scan): short loops, a GPU thread is slow in series
 // Target GPU time for ONE submission, 0 = no limit. Prefill segments, chained decode steps and
@@ -313,13 +318,20 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   // turns it off, an object overrides { mb, def, shapes }.
   const popHook = (globalThis as { __POP?: boolean | Partial<PopCfg> }).__POP
   const popO = typeof popHook === 'object' ? popHook : {}
+  // The 1-bit dense models have the same kernels (their weights are one sign bit, their
+  // activations quantized by quant_planes) as an option: activation: 'int8'. Their widths must
+  // be multiples of 128 (a head that is not a plain -1 / +1 table stays on its float kernel).
+  const popT2 = fmt.ternary && !!A.hadamard && A.hadamard.block_size % 32 === 0 && (opts.activation ?? 'int8') === 'int8'
+  const popB1 =
+    !fmt.ternary && !A.hybrid && opts.activation === 'int8' && fmt.group === 128 &&
+    [A.hidden, A.intermediate, A.heads * A.head_dim].every((n) => n % 128 === 0)
   const pop: PopCfg | null =
-    fmt.ternary && A.hadamard && A.hadamard.block_size % 32 === 0 && (opts.activation ?? 'int8') === 'int8' && popHook !== false
-      ? { mb: popO.mb ?? 7, def: popO.def ?? POP_CANDIDATES[0], shapes: popO.shapes ?? {} }
+    (popT2 || popB1) && popHook !== false
+      ? { wbits: popT2 ? 2 : 1, mb: popO.mb ?? (popT2 ? 7 : POP_MB_B1), def: popO.def ?? POP_CANDIDATES[0], shapes: popO.shapes ?? {} }
       : null
   // The kernel shape per kind of matrix: a stored tuning result for this adapter + browser +
   // model, else every candidate is compiled and timed once the weights are in (see src/tune.ts).
-  const popKey = pop ? tuneKey(adapter, `g${fmt.group}|mb${pop.mb}|h${A.hidden}|i${A.intermediate}|v${A.vocab}|L${A.layers}`) : ''
+  const popKey = pop ? tuneKey(adapter, `w${pop.wbits}|g${fmt.group}|mb${pop.mb}|h${A.hidden}|i${A.intermediate}|v${A.vocab}|L${A.layers}`) : ''
   let popTune = false // time the candidate shapes after the load
   let popStore = false // keep the outcome
   let popChecked = false // the self-check already ran on this adapter + browser + model ...
@@ -524,7 +536,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   }
   // The model ops and the layer runner for this architecture (src/ops.ts, src/layers/).
   const kv: KvCache = { Kc, Vc, Ksc, Vsc }
-  const ops = createOps({ A, W, rt, kv, useSG, kv8, roll, COPY_KV, ROWS_MR, prefillTiling: opts.prefillTiling, rollCosT, rollSinT, hadamardSigns, pop, dummy, dummy2 })
+  const ops = createOps({ device, A, W, rt, kv, useSG, kv8, roll, COPY_KV, ROWS_MR, prefillTiling: opts.prefillTiling, rollCosT, rollSinT, hadamardSigns, pop, dummy, dummy2 })
   const { rms, lmHead } = ops
   const layerEnv: LayerEnv = { device, A, W, rt, ops, kv, useSG, kv8, roll, actF16, ATT, ROPE_K, ROWS_MR, ROPE_D, rollOnes, rollZeros, pop, dummy, dummy2 }
   const hybrid = A.hybrid ? createHybridLayer(layerEnv) : null
@@ -2317,7 +2329,8 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   if (pop && popTune) {
     const uses = new Map<string, PopUse>()
     for (const [name, w] of Object.entries(W)) {
-      if (!w.ternary || !w.rot || !w.sign || w.K! % 128 !== 0) continue
+      if (pop.wbits === 2 ? !w.ternary || !w.rot : w.ternary || name === 'embed') continue
+      if (!w.sign || w.K! % 128 !== 0) continue
       const head = name === 'lm_head'
       const mode = head ? 0 : name.endsWith('mlp.gateup') ? 2 : w.N1 || name.endsWith('.qkv') || name.endsWith('.inz') ? 0 : 1
       const n: [number, number, number] = head ? [w.N!, 0, 0] : mode === 2 ? [w.N0!, 0, 0] : mode === 1 ? [w.N!, 0, 0] : [w.N0!, w.N1!, w.N2!]

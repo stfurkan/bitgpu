@@ -8,18 +8,91 @@ export function createDenseLayer(env: LayerEnv): LayerFn {
   const { A, W, rt, useSG, kv8, roll, actF16, ATT, ROPE_K, ROWS_MR, rollOnes, rollZeros, dummy } = env
   const { Kc, Ksc } = env.kv
   const { actBuf, actBuf16, setup, run, runN, runWG, isFull, cap } = rt
-  const { rms, fusedMM, residMM, appendKV, attIns } = env.ops
+  const { rms, fusedMM, residMM, appendKV, attIns, popRow, popMM, quantize, floatOf, attn1 } = env.ops
+  const ATTN1 = env.pop !== null && !roll && !ATT.includes('kv16') // attn1 kernels are compiled (see planKernels)
   const KV = A.kv_heads,
     Dh = A.head_dim,
     Hd = A.hidden,
     H = A.heads,
     F = A.intermediate
+  // Integer decode (activation: 'int8'), one token: every projection reads its input as int8 bit
+  // planes (quant_planes: fused with the two RMSNorms, a dispatch of its own after the
+  // attention and the SwiGLU) and runs matmul_pop. Everything between the projections - q/k
+  // norms, RoPE, the caches, attention - is the float decode path's, with or without subgroups.
+  function popLayer(pass: GPUComputePassEncoder, li: number, h: GPUBuffer, posBase: number, cos: GPUBuffer, sin: GPUBuffer): GPUBuffer {
+    const Ltot = posBase + 1
+    // rt.SNR (the quality check): the projection alone on both sides, integer vs float kernel
+    const pair = (name: string, w: (typeof W)[string], xq: GPUBuffer, n: [number, number, number]): void => {
+      if (!rt.SNR) return
+      const outs = (): GPUBuffer[] => n.map((m, i) => (m ? actBuf(m) : i === 2 ? env.dummy2 : dummy))
+      const a = outs(),
+        b = outs()
+      popMM(pass, w, xq, 0, n, null, a)
+      fusedMM(pass, { ...w, N0: n[0], N1: n[1], N2: n[2] }, floatOf.get(xq)!, 1, b)
+      n.forEach((m, i) => m && rt.SNR!.push([`${name} ${w.K}->${m}`, a[i], b[i], m]))
+    }
+    const qkv = W[`layers.${li}.attn.qkv`]
+    const n1q = quantize(pass, h, Hd, `layers.${li}.input_layernorm`)
+    const q = actBuf(H * Dh),
+      k = actBuf(KV * Dh),
+      v = actBuf(KV * Dh)
+    popMM(pass, qkv, n1q, 0, [qkv.N0!, qkv.N1!, qkv.N2!], null, [q, k, v])
+    pair('split', qkv, n1q, [qkv.N0!, qkv.N1!, qkv.N2!])
+    appendKV(pass, v, 1, li, KV, posBase * KV)
+    const qr = actBuf(H * Dh)
+    const kcos = roll ? rollOnes! : cos,
+      ksin = roll ? rollZeros! : sin
+    if (useSG) {
+      runN(pass, 'rmsnorm_rope_sg', [['u', H], ['u', Dh], ['f', A.rms_eps], ['u', 0], ['u', Dh], ['u', 0]], [q, W[`layers.${li}.attn.q_norm`].buf!, cos, sin], qr, H)
+      if (kv8) {
+        setup(pass, 'rmsnorm_rope_sg_kv8', [['u', KV], ['u', Dh], ['f', A.rms_eps], ['u', posBase * KV], ['u', 0], ['u', 0]], [k, W[`layers.${li}.attn.k_norm`].buf!, kcos, ksin], [Kc[li], Ksc[li]])
+        pass.dispatchWorkgroups(isFull('rmsnorm_rope_sg_kv8') ? KV : 1)
+      } else {
+        runN(pass, ROPE_K, [['u', KV], ['u', Dh], ['f', A.rms_eps], ['u', posBase * KV * Dh], ['u', Dh], ['u', 0]], [k, W[`layers.${li}.attn.k_norm`].buf!, kcos, ksin], Kc[li], KV)
+      }
+    } else {
+      const qn = actBuf(H * Dh),
+        kn = actBuf(KV * Dh),
+        kr = actBuf(KV * Dh)
+      rms(pass, q, `layers.${li}.attn.q_norm`, H, Dh, qn)
+      rms(pass, k, `layers.${li}.attn.k_norm`, KV, Dh, kn)
+      run(pass, 'rope', [['u', 1], ['u', H], ['u', Dh], ['u', 0]], [qn, cos, sin], qr, H * Dh)
+      if (!roll) run(pass, 'rope', [['u', 1], ['u', KV], ['u', Dh], ['u', 0]], [kn, cos, sin], kr, KV * Dh)
+      appendKV(pass, roll ? kn : kr, 0, li, KV, posBase * KV)
+    }
+    cap(li, 'qr', qr)
+    const att = actBuf(H * Dh)
+    // every cached position its own thread where the cache allows it (see attn1 in ops.ts): the
+    // float path's kernel walks the positions in series, which at a few hundred tokens of
+    // context would cost more than this step's matmuls
+    if (ATTN1 && (globalThis as { __ATTN1?: boolean }).__ATTN1 !== false) attn1(pass, qr, li, Ltot, att)
+    else runN(pass, ATT, [['u', 1], ['u', H], ['u', KV], ['u', Dh], ['u', posBase], ['u', Ltot]], attIns(qr, li), att, H)
+    cap(li, 'att', att)
+    const o = W[`layers.${li}.attn.o_proj`],
+      h2 = actBuf(Hd)
+    const attq = quantize(pass, att, H * Dh)
+    popMM(pass, o, attq, 1, [o.N!, 0, 0], h, [h2, dummy, env.dummy2])
+    pair('o_proj', o, attq, [o.N!, 0, 0])
+    const gu = W[`layers.${li}.mlp.gateup`],
+      sw = actBuf(F)
+    const n2q = quantize(pass, h2, Hd, `layers.${li}.post_attention_layernorm`)
+    popMM(pass, gu, n2q, 2, [F, 0, 0], null, [sw, dummy, env.dummy2])
+    pair('gateup', gu, n2q, [F, F, 0])
+    cap(li, 'sw', sw)
+    const d = W[`layers.${li}.mlp.down_proj`],
+      hn = actBuf(Hd)
+    const swq = quantize(pass, sw, F)
+    popMM(pass, d, swq, 1, [d.N!, 0, 0], h2, [hn, dummy, env.dummy2])
+    pair('down_proj', d, swq, [d.N!, 0, 0])
+    return hn
+  }
   function layer(pass: GPUComputePassEncoder, li: number, h: GPUBuffer, S: number, posBase: number, cos: GPUBuffer, sin: GPUBuffer): GPUBuffer {
     const Ltot = posBase + S
     // f16-activation decode (activation:'f16'): active exactly when the fused S===1 subgroup path
     // runs. The normalized activations (n1/n2) and the SwiGLU intermediate (sw) go f16; the
     // residual stream, attention, o_proj and weights stay f32, so nothing downstream changes.
     const af = actF16 && S === 1 && !rt.FORCE_SLOW
+    if (env.pop !== null && popRow(S)) return popLayer(pass, li, h, posBase, cos, sin)
     const n1 = af ? actBuf16(Hd) : actBuf(S * Hd)
     rms(pass, h, `layers.${li}.input_layernorm`, S, Hd, n1, af)
     const qkv = W[`layers.${li}.attn.qkv`]

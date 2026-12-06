@@ -619,6 +619,82 @@
         eA.dispose();
       } else if (!FAST) log('\nf16 activation-compute checks SKIPPED (' + (nosgA ? 'nosg fallback' : 'no shader-f16') + ')');
 
+      // 8c) Integer decode (activation: 'int8', opt-in on the 1-bit dense models): int8 activations
+      // as bit planes, AND + popcount matmuls. Decode only - prefill and forward() stay float. It
+      // needs no adapter feature, so it runs on the nosg fallback too. Checked: it engages, is
+      // deterministic, agrees between the greedy and the sampled loop, stays close to the float
+      // kernels (every projection's signal-to-noise on the same input, the logits, the known-good
+      // prefix), does not depend on the tuned kernel shapes, and both fallbacks to float work.
+      if (!FAST) {
+        log('\ninteger decode checks (activation: int8)...');
+        const I8 = { modelUrl: MODEL_DIR, activation: 'int8', forceNoSubgroups: nosgA };
+        const eI = await createEngine(I8);
+        const capI = eI.capabilities.activation === 'int8';
+        ok = ok && capI;
+        log(`  ${capI ? '[PASS]' : '[FAIL]'} capabilities.activation = ${eI.capabilities.activation}`);
+        const same = (x, y) => x.length === y.length && x.every((t, i) => t === y[i]);
+        const i1 = (await eI.generate(ids, { maxTokens: 32 })).tokens;
+        eI.resetCache();
+        const i2r = await eI.generate(ids, { maxTokens: 32 });
+        eI.resetCache();
+        const i3 = (await eI.generate(ids, { maxTokens: 32, temperature: 0.01, topK: 1, seed: 1 })).tokens;
+        const detI = same(i1, i2r.tokens), sampI = same(i1, i3);
+        ok = ok && detI && sampI;
+        log(`  ${detI ? '[PASS]' : '[FAIL]'} int8 greedy decode identical twice`);
+        log(`  ${sampI ? '[PASS]' : '[FAIL]'} int8 sampled loop (top-1) == greedy loop`);
+        let nI = 0; while (nI < 32 && i1[nI] === KNOWN_GOOD[nI]) nI++;
+        const preI = nI >= 24; ok = ok && preI;
+        log(`  ${preI ? '[PASS]' : '[FAIL]'} int8 vs known-good ids: ${nI}/32 prefix`);
+        log(`  int8 decode ${i2r.tokensPerSecond.toFixed(2)} tok/s (f32 was ${g.tokensPerSecond.toFixed(2)})`);
+        let fl, ql, snrMin = Infinity, snrName = '';
+        for (let i = 0; i < 6; i++) fl = (await eI.debugStep(ids[i], i, { pop: false })).logits;
+        for (let i = 0; i < 6; i++) {
+          const r = await eI.debugStep(ids[i], i, { snr: true });
+          ql = r.logits;
+          for (const [name, db] of r.snr) if (db < snrMin) { snrMin = db; snrName = name; }
+        }
+        let dotI = 0, nfI = 0, nqI = 0;
+        for (let i = 0; i < fl.length; i++) { dotI += fl[i] * ql[i]; nfI += fl[i] * fl[i]; nqI += ql[i] * ql[i]; }
+        const cosI = dotI / Math.sqrt(nfI * nqI);
+        const snrOk = snrMin >= 38 && cosI >= 0.999;
+        ok = ok && snrOk;
+        log(`  ${snrOk ? '[PASS]' : '[FAIL]'} int8 vs float kernels: worst projection ${snrMin.toFixed(1)} dB (${snrName}; gate 38), logits cosine ${cosI.toFixed(6)}`);
+        eI.dispose();
+        const eU = await createEngine({ ...I8, tune: false });
+        const untuned = same((await eU.generate(ids, { maxTokens: 32 })).tokens, i1);
+        ok = ok && untuned;
+        log(`  ${untuned ? '[PASS]' : '[FAIL]'} int8 default kernel shapes == tuned shapes (same tokens)`);
+        eU.dispose();
+        // with the other cache modes: q8 and f16 KV, and the rolling window (keys rotated at read)
+        for (const [label, o] of [['q8 KV', { kvCache: 'q8' }], ['f16 KV', { kvCache: 'f16' }], ['sinks window', { overflow: 'sinks', maxSeqLen: 192 }]]) {
+          const eK = await createEngine({ ...I8, ...o, tune: false });
+          const gK = (await eK.generate(ids, { maxTokens: 32 })).tokens;
+          let nK = 0; while (nK < 32 && gK[nK] === KNOWN_GOOD[nK]) nK++;
+          const okK = eK.capabilities.activation === 'int8' && nK >= 24;
+          ok = ok && okK;
+          log(`  ${okK ? '[PASS]' : '[FAIL]'} int8 with ${label} (${eK.capabilities.kvCache}): ${nK}/32 known-good prefix`);
+          eK.dispose();
+        }
+        // fallbacks: a failed self-check at load gives a float engine; a failed per-token check
+        // (the 4th here) keeps the tokens before it and continues as the float kernels would
+        const floatFrom = async (hist, n) => { engine.resetCache(); return (await engine.generate(hist, { maxTokens: n })).tokens; };
+        globalThis.__POP_FAULT_LOAD = true;
+        const eL = await createEngine({ ...I8, tune: false });
+        delete globalThis.__POP_FAULT_LOAD;
+        const loadFb = eL.capabilities.activation === 'f32' && same((await eL.generate(ids, { maxTokens: 10 })).tokens, await floatFrom(ids, 10));
+        eL.dispose();
+        globalThis.__POP_FAULT = 4;
+        const eT = await createEngine({ ...I8, tune: false });
+        delete globalThis.__POP_FAULT;
+        const gT = (await eT.generate(ids, { maxTokens: 10 })).tokens;
+        const stepFb = eT.capabilities.activation === 'f32' && same(gT, [...i1.slice(0, 3), ...(await floatFrom([...ids, ...i1.slice(0, 3)], 7))]);
+        eT.dispose();
+        engine.resetCache();
+        ok = ok && loadFb && stepFb;
+        log(`  ${loadFb ? '[PASS]' : '[FAIL]'} int8 failed load-time self-check -> float engine, float tokens`);
+        log(`  ${stepFb ? '[PASS]' : '[FAIL]'} int8 failed per-token check -> earlier tokens kept, float from that step on`);
+      }
+
       // 9) q8 KV cache mode (kvCache: 'q8', ~1.125 bytes/value, quarter of f32). Same contract
       // as f16: within-mode behavior must stay EXACT; agreement vs f32 is gated loosely (the
       // known-good prefix bar) and reported as the quality measurement. q8 needs no adapter

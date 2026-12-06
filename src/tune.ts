@@ -1,9 +1,9 @@
-// Decode micro-tuner for the integer decode kernel (matmul_t2_pop): which shape - outputs per
+// Decode micro-tuner for the integer decode kernel (matmul_pop): which shape - outputs per
 // thread group, threads per group - is fastest for each kind of matrix on THIS adapter and
 // browser. The shapes only move work between threads (every one gives the same integer sums),
 // but how a GPU likes its work cut differs: threads are slow in series on Apple silicon, other
 // vendors differ, and the same GPU behaves differently under Chrome and Safari. Every shape
-// computes the same values bit for bit (see matmul_t2_pop.wgsl), so this is purely a speed choice.
+// computes the same values bit for bit (see matmul_pop.wgsl), so this is purely a speed choice.
 //
 // The engine times a handful of candidate shapes per matrix kind on the model's own weight
 // buffers once, right after the first load on a device, and keeps the winners (and the fact that

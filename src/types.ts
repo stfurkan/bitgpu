@@ -197,18 +197,21 @@ export interface EngineOptions {
   /** Activation precision of the decode matmuls (the weight-heavy GEMVs that dominate decode).
    *  Prefill always runs f32.
    *
-   *  `'int8'` (Ternary-Bonsai-2 models; their default): the input of every decode projection is
-   *  quantized to int8 per 32 values by the pass that produces it (the Hadamard rotation those
-   *  models already run), stored as bit planes, and the matmul becomes AND + popcount against
-   *  the ternary weights' own bit planes - about twice the decode speed of the float kernels
-   *  on Apple silicon, on every device (no adapter feature needed). The integer arithmetic is
+   *  `'int8'` (the Ternary-Bonsai-2 default; opt-in on the 1-bit dense Bonsai models): the input
+   *  of every decode projection is quantized to int8 per 32 values (by the Hadamard rotation a
+   *  ternary model already runs; by its own small kernel, fused with the RMSNorms, on a 1-bit
+   *  model), stored as bit planes, and the matmul becomes AND + popcount against the weights'
+   *  own bits - about twice the decode speed of the float kernels on Apple silicon, on every
+   *  device (no adapter feature needed). The integer arithmetic is
    *  exact; the int8 rounding is the only difference from f32, measured per model against the
    *  float kernels (signal-to-noise per projection, KL divergence, top-1 agreement and
    *  perplexity over 20k tokens, task checks: see the README). The engine verifies the path
    *  against its float kernels once at load and checks every decoded token's logit, and falls
    *  back to f32 for good if either check fails; `capabilities.activation` then reads `'f32'`.
-   *  Within the mode decoding is exact and deterministic (same seed -> same tokens; cache reuse
-   *  == full prefill). Ignored (f32) on 1-bit models.
+   *  Within the mode decoding is deterministic (same seed -> same tokens), but a `reuseCache`
+   *  turn is not guaranteed token-identical to a cold prefill of the same conversation: prefill
+   *  is float, so a decoded token leaves a slightly different state than the same token
+   *  prefilled. Ignored (f32) on the 1-bit hybrid 27B.
    *
    *  `'f16'` (1-bit models): reads activations as f16 and runs the per-block dot in f16 (2x ALU
    *  rate on Apple/AMD/recent NVIDIA) with f32 accumulation; the residual stream and weights
@@ -416,8 +419,8 @@ export interface EngineCapabilities {
    *  'q8' whenever requested - it needs no adapter feature). */
   kvCache: 'f32' | 'f16' | 'q8'
   /** Active activation precision of the decode matmuls: 'int8' on a Ternary-Bonsai-2 model unless
-   *  'f32' was requested or the integer path failed one of its checks (it can change to 'f32'
-   *  during a run); 'f16' only when requested AND the adapter has shader-f16 AND the subgroup
+   *  'f32' was requested, and on a 1-bit dense model when requested - until the integer path
+   *  fails one of its checks (it can change to 'f32' during a run); 'f16' only when requested AND the adapter has shader-f16 AND the subgroup
    *  path is in use; else 'f32'. */
   activation: 'f32' | 'f16' | 'int8'
   /** How the kernels read the f16 weight scales: `true` = as a native f16 array (adapter has
