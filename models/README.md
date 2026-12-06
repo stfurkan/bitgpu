@@ -12,10 +12,18 @@ convert.
 | `bonsai-4b-gguf` | 2560 / 36 | ~580 MB | [prism-ml/Bonsai-4B-gguf](https://huggingface.co/prism-ml/Bonsai-4B-gguf) (`Bonsai-4B-Q1_0.gguf`) |
 | `bonsai-8b-gguf` | 4096 / 36 | ~1.16 GB | [prism-ml/Bonsai-8B-gguf](https://huggingface.co/prism-ml/Bonsai-8B-gguf) (`Bonsai-8B-Q1_0.gguf`) |
 | `bonsai-27b-gguf` | 5120 / 64 | ~3.8 GB | [prism-ml/Bonsai-27B-gguf](https://huggingface.co/prism-ml/Bonsai-27B-gguf) (`Bonsai-27B-Q1_0.gguf`; **Qwen3.5 hybrid**, GGUF-only) |
+| `ternary-bonsai-2-2b-gguf` | 2048 / 24 | 517 MB | [prism-ml/Ternary-Bonsai-2-2B-gguf](https://huggingface.co/prism-ml/Ternary-Bonsai-2-2B-gguf) (`Ternary-Bonsai-2-2B-PQ2_0.gguf`; ternary, Hadamard basis, Qwen3.5 hybrid) |
+| `ternary-bonsai-2-4b-gguf` | 2560 / 32 | 1.15 GB | [prism-ml/Ternary-Bonsai-2-4B-gguf](https://huggingface.co/prism-ml/Ternary-Bonsai-2-4B-gguf) (`Ternary-Bonsai-2-4B-PQ2_0.gguf`) |
+| `ternary-bonsai-2-9b-gguf` | 4096 / 32 | 2.42 GB | [prism-ml/Ternary-Bonsai-2-9B-gguf](https://huggingface.co/prism-ml/Ternary-Bonsai-2-9B-gguf) (`Ternary-Bonsai-2-9B-PQ2_0.gguf`) |
+| `ternary-bonsai-2-{2b,4b,9b}-ptq1_0-gguf` | same | 429 MB / 950 MB / 2.0 GB | the same repos' `...-PTQ1_0.gguf`: the same weights in 17% fewer bytes, about 1-2 s more load time (see the [README](../README.md#any-supported-gguf-zero-steps-bitgpugguf)) |
 
 GGUF is the only weight container (format: [docs/FORMAT.md](../docs/FORMAT.md)). The
 ONNX-derived directories (`bonsai-1.7b`, `bonsai-4b`, `bonsai-8b`) were removed in 0.20.0; the
 `-gguf` directories carry the same weights.
+
+The Ternary-Bonsai-2 tokenizer files are in
+[prism-ml/Ternary-Bonsai-2-4B-mlx-2bit](https://huggingface.co/prism-ml/Ternary-Bonsai-2-4B-mlx-2bit)
+(one tokenizer for all three sizes).
 
 Use them from any static host or a CDN over this repo (pin a tag for immutable caching):
 

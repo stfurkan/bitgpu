@@ -2,6 +2,13 @@
  "version": 2,
  "data_file": "Ternary-Bonsai-2-4B-PQ2_0.gguf",
  "aux_file": "Ternary-Bonsai-2-4B-PQ2_0.aux.bin",
+ "sampling": {
+  "temperature": 1,
+  "topK": 20,
+  "topP": 0.95,
+  "minP": 0,
+  "repetitionPenalty": 1
+ },
  "arch": {
   "model_type": "qwen3_5",
   "layers": 32,

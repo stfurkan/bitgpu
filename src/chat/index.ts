@@ -10,18 +10,30 @@
 // are inlined into dist/chat.js at build time, the same way the engine inlines its WGSL:
 // `bitgpu` stays a zero-dependency package, and importing plain `bitgpu` never loads chat code.
 import type { Engine, GenerateOptions, GenerateResult, KvSnapshot, TokenLogprobs } from '../types'
-import { ChatTokenizer, type ChatMessage, type DecoderStream } from './tokenizer'
+import { ChatTokenizer, type ChatMessage, type DecoderStream, type ReasoningEffort } from './tokenizer'
 import { ThinkSplitter, StopScanner, ThinkBudget } from './think'
 import { makeJsonFilter, TokenByteTable, validateJsonSchema, type JsonSchema } from './json'
 import { makeToolFilter, parseToolCall, parseToolCallXml, ToolCallSplitter, validateTools, type ChatTool, type PreparedTools, type ToolCall, type ToolChoice } from './tools'
 
 export { ChatTokenizer } from './tokenizer'
-export type { ChatMessage, DecoderStream } from './tokenizer'
+export type { ChatMessage, DecoderStream, ReasoningEffort, TemplateOptions } from './tokenizer'
 export { ThinkSplitter, StopScanner, ThinkBudget } from './think'
 export { JsonMachine, validateJsonSchema } from './json'
 export type { JsonSchema } from './json'
 export { ToolBodyMachine, ToolBodyMachineXml, ToolCallSplitter, makeToolFilter, parseToolCall, parseToolCallXml, validateTools } from './tools'
 export type { ChatTool, ToolCall, ToolChoice } from './tools'
+
+/** Sampling settings from the Ternary-Bonsai-2 2B / 4B / 9B model cards, as {@link ChatSendOptions}
+ *  fields: spread the one that matches the turn's `think` setting. The cards advise against
+ *  greedy decoding with thinking on (it can get stuck reasoning), and to leave thinking mode
+ *  room to finish (thousands of tokens on some prompts). The 27B cards use the same values
+ *  except `presencePenalty: 0` in thinking mode. A manifest's own `sampling` field
+ *  (`engine.capabilities.sampling`) carries what the GGUF header records: the thinking-mode
+ *  temperature / top-k / top-p. */
+export const BONSAI2_SAMPLING = {
+  thinking: { temperature: 1, topP: 0.95, topK: 20, minP: 0, presencePenalty: 1, repetitionPenalty: 1, penaltyLastN: 64 },
+  nonThinking: { temperature: 0.7, topP: 0.8, topK: 20, minP: 0, presencePenalty: 1.5, repetitionPenalty: 1, penaltyLastN: 64 },
+} as const
 
 /** Options for {@link createChat}. Point it at the model directory (which already hosts
  *  tokenizer.json + tokenizer_config.json next to the manifest), at explicit URLs, or at
@@ -49,6 +61,8 @@ export interface ChatSendOptions {
   minP?: number
   repetitionPenalty?: number
   presencePenalty?: number
+  /** Apply the two penalties above over the last N tokens only (see GenerateOptions.penaltyLastN). */
+  penaltyLastN?: number
   /** DRY anti-loop penalty strength (see GenerateOptions.dryMultiplier). When set, the chat layer
    *  supplies sequence-breaker token ids from the tokenizer (newline/punctuation/list markers) so
    *  structural repetition is never penalized; pass `dryBreakers` to override. */
@@ -82,6 +96,16 @@ export interface ChatSendOptions {
    *  turn drops the KV cache afterwards (the stripped reply cannot reproduce the cached tokens).
    *  Default false. */
   think?: boolean
+  /** Reasoning effort, for templates that take one (the Ternary-Bonsai-2 27B and 2.5 27B
+   *  templates: `'xhigh'` is their default, `'medium'` reasons less; they add an instruction to
+   *  the system block in thinking mode). Templates without the variable ignore it. Unset = the
+   *  template's own default. */
+  reasoningEffort?: ReasoningEffort
+  /** Whether past assistant turns keep their reasoning in the rendered history, for templates
+   *  with a `preserve_thinking` switch (same two templates; their default is to keep it). The
+   *  reasoning comes from each past message's `reasoning_content`. Templates without the
+   *  variable ignore it. */
+  preserveThinking?: boolean
   /** Cap on reasoning length (thinking mode only): after this many generated think tokens the
    *  engine may only emit `</think>`, so the model wraps up and answers - "budget forcing" for
    *  slow on-device decode. `0` suppresses reasoning entirely (thinking template, no think
@@ -184,7 +208,7 @@ export interface Chat {
   prewarm(messages: ChatMessage[], opts?: { tools?: ChatTool[] }): Promise<void>
   /** Token count of the rendered prompt for a message list (chat template applied) - use for
    *  window budgeting against `engine.capabilities.maxSeqLen`, e.g. in an onOverflow policy. */
-  countTokens(messages: ChatMessage[], opts?: { addGenerationPrompt?: boolean; think?: boolean; tools?: ChatTool[] }): number
+  countTokens(messages: ChatMessage[], opts?: { addGenerationPrompt?: boolean; think?: boolean; tools?: ChatTool[]; reasoningEffort?: ReasoningEffort; preserveThinking?: boolean }): number
   /** Forget the conversation: clears the engine's KV cache and the chat's committed transcript.
    *  Use this (not engine.resetCache()) so the two stay in sync. */
   reset(): void
@@ -404,6 +428,7 @@ export async function createChat(engine: Engine, options: ChatOptions): Promise<
     // format wins over think (a think block cannot be valid JSON); a FORCED tool call also
     // implies think: false (the whole reply is the enforced call).
     const think = !json && prep?.forced == null && (o.think ?? false)
+    const tmplExtra = { reasoningEffort: o.reasoningEffort, preserveThinking: o.preserveThinking }
     const wantReuse = (o.reuseCache ?? true) && !think && wrap !== null && toolsKey === committedToolsKey
     const userAppend = wantReuse && isCleanAppend(committed, messages)
     const toolAppend = wantReuse && !userAppend && isToolAppend(committed, messages)
@@ -435,8 +460,8 @@ export async function createChat(engine: Engine, options: ChatOptions): Promise<
         // byte-prefix of the new one (true here - appending tool results after the last user query
         // leaves every earlier turn's rendering unchanged).
         const tools = prep?.tools
-        const fullNew = tk.applyChatTemplate(messages, { addGenerationPrompt: true, enableThinking: false, tools })
-        const committedRender = tk.applyChatTemplate(committed as ChatMessage[], { addGenerationPrompt: false, enableThinking: false, tools }).replace(/\n$/, '')
+        const fullNew = tk.applyChatTemplate(messages, { addGenerationPrompt: true, enableThinking: false, tools, preserveThinking: o.preserveThinking })
+        const committedRender = tk.applyChatTemplate(committed as ChatMessage[], { addGenerationPrompt: false, enableThinking: false, tools, preserveThinking: o.preserveThinking }).replace(/\n$/, '')
         if (fullNew.startsWith(committedRender)) deltaStr = `${cacheEndsAtEos ? '' : tk.eosToken}` + fullNew.slice(committedRender.length)
       }
       if (deltaStr !== null) {
@@ -445,11 +470,11 @@ export async function createChat(engine: Engine, options: ChatOptions): Promise<
         // Neither reconstruction is valid: full-prefill the conversation (correct, no cache reuse).
         dropCache()
         canReuse = false
-        inputTokenIds = tk.encode(tk.applyChatTemplate(messages, { addGenerationPrompt: true, enableThinking: think, tools: prep?.tools }), false)
+        inputTokenIds = tk.encode(tk.applyChatTemplate(messages, { addGenerationPrompt: true, enableThinking: think, tools: prep?.tools, ...tmplExtra }), false)
       }
     } else {
       dropCache()
-      inputTokenIds = tk.encode(tk.applyChatTemplate(messages, { addGenerationPrompt: true, enableThinking: think, tools: prep?.tools }), false)
+      inputTokenIds = tk.encode(tk.applyChatTemplate(messages, { addGenerationPrompt: true, enableThinking: think, tools: prep?.tools, ...tmplExtra }), false)
     }
 
     const decoder: DecoderStream = tk.createDecoderStream(true)
@@ -526,6 +551,7 @@ export async function createChat(engine: Engine, options: ChatOptions): Promise<
         minP: o.minP,
         repetitionPenalty: o.repetitionPenalty,
         presencePenalty: o.presencePenalty,
+        penaltyLastN: o.penaltyLastN,
         dryMultiplier: o.dryMultiplier,
         dryBase: o.dryBase,
         dryAllowedLength: o.dryAllowedLength,
@@ -682,8 +708,8 @@ export async function createChat(engine: Engine, options: ChatOptions): Promise<
       return gen()
     },
     prewarm: serialize(prewarmImpl),
-    countTokens: (messages: ChatMessage[], opts?: { addGenerationPrompt?: boolean; think?: boolean; tools?: ChatTool[] }): number =>
-      tk.encode(tk.applyChatTemplate(messages, { addGenerationPrompt: opts?.addGenerationPrompt ?? true, enableThinking: opts?.think ?? false, tools: opts?.tools }), false).length,
+    countTokens: (messages: ChatMessage[], opts?: { addGenerationPrompt?: boolean; think?: boolean; tools?: ChatTool[]; reasoningEffort?: ReasoningEffort; preserveThinking?: boolean }): number =>
+      tk.encode(tk.applyChatTemplate(messages, { addGenerationPrompt: opts?.addGenerationPrompt ?? true, enableThinking: opts?.think ?? false, tools: opts?.tools, reasoningEffort: opts?.reasoningEffort, preserveThinking: opts?.preserveThinking }), false).length,
     reset: (): void => {
       // Synchronous like engine.resetCache(); a turn in flight sees the epoch bump and will not
       // commit, so the next turn starts from the cleared transcript (a clean full prefill).

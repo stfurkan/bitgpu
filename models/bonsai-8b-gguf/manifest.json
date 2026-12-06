@@ -2,6 +2,12 @@
  "version": 2,
  "data_file": "Bonsai-8B-Q1_0.gguf",
  "aux_file": "Bonsai-8B-Q1_0.aux.bin",
+ "sampling": {
+  "temperature": 0.5,
+  "topK": 20,
+  "topP": 0.85,
+  "minP": 0
+ },
  "arch": {
   "model_type": "qwen3",
   "layers": 36,

@@ -1,13 +1,13 @@
 # The bitgpu model format
 
 A bitgpu model is three files. Two are tiny and produced by a converter
-(`npm run convert:gguf`, for 1-bit Q1_0 GGUFs) and the third is the `.gguf` itself, used
+(`npm run convert:gguf`, for 1-bit Q1_0 and ternary Q2_0 / PQ2_0 / PTQ1_0 GGUFs) and the third is the `.gguf` itself, used
 byte-for-byte unchanged, so it can stay wherever it is already hosted, e.g. the Hugging Face Hub:
 
 | file | size | what |
 |---|---|---|
 | `manifest.json` | ~80-130 KB | architecture contract + every tensor mapped to a byte range |
-| `<name>.aux.bin` | ~1.5 KB | the two lookup tables |
+| `<name>.aux.bin` | ~1.5-18 KB | the two lookup tables (+ the rotation sign vectors of a Hadamard-basis model) |
 | the data file | large | the `.gguf`, referenced by offset, never modified |
 
 GGUF is the only weight container. (Versions before 0.20.0 also read ONNX-derived "version 1"
@@ -31,11 +31,16 @@ the parsed manifest and requires bit-exact known-good ids.
   "version": 2,                        // the only version this engine reads
   "data_file": "Bonsai-1.7B-Q1_0.gguf",      // filename of the weights file (relative to modelUrl)
   "aux_file": "Bonsai-1.7B-Q1_0.aux.bin",    // filename of the aux file
+  "sampling": { "temperature": 0.5, "topK": 20, "topP": 0.85, "minP": 0 },  // optional, informational
   "arch": { /* architecture contract, below */ },
   "luts": { "tgt2": <ref>, "tgt4": <ref> },
   "tensors": { "<logical name>": <tensor>, ... }
 }
 ```
+
+`sampling` is the publisher's recommended sampling from the GGUF header (`general.sampling.*`,
+present only for the keys the header has). The engine exposes it as
+`engine.capabilities.sampling` and never applies it.
 
 ### Refs
 
@@ -70,6 +75,49 @@ midpoints (2 for 2-bit codes, 8 for the 4-bit embedding).
 - `f32` - plain float tensors (`{ kind, weight: <ref> }`): RMSNorm gammas and, for the hybrid
   backbone, the conv and decay parameters.
 
+### Ternary tensors (Ternary-Bonsai-2)
+
+A ternary model packs every projection, the embedding and the head as `"kind": "ternary"`:
+`{ kind, N, K, block: 128, container, hadamard?, weight: <ref> }`, each weight one of
+{-1, 0, +1} times a per-group f16 scale. `container` names the GGUF packing of the region the
+`weight` ref covers, and a model uses one container throughout:
+
+| container | GGUF type | block | layout |
+|---|---|---|---|
+| `q2_0` | 42 | 18 bytes / 64 weights | f16 scale, then 16 bytes of 2-bit codes |
+| `pq2_0` | 142 | 34 bytes / 128 weights | f16 scale, then 32 bytes of 2-bit codes |
+| `ptq1_0` | 143 | 28 bytes / 128 weights | 26 bytes of base-3 digits (5 weights per byte), then the f16 scale |
+
+A 2-bit code `c` is the weight `c - 1` (weight `j` of a block in bits `2 * (j % 4)` of byte
+`j / 4`). The loader splits `q2_0` / `pq2_0` regions into a code buffer and a scale buffer as
+they stream, and expands `ptq1_0` to the same 2-bit codes, so the kernels see one layout (with a
+scale every 64 weights for `q2_0`, every 128 otherwise). Ternary tensors are only valid on the
+hybrid backbone.
+
+**Hadamard basis.** These models store their matrices rotated: the file holds `W_f` with
+`y = W_f . H(D * x)`, where `D` is a vector of +-1 signs and `H` the normalized Walsh-Hadamard
+transform applied to consecutive blocks of `block_size` inputs. `arch.hadamard` carries it:
+
+```jsonc
+"hadamard": {
+  "version": 2,                 // 2 = the head is tied to the embedding, 1 = untied
+  "block_size": 512,            // a power of two, at most 4096
+  "signs": { "2560": <ref INT8 [2560], src aux>, "4096": <ref>, "9216": <ref> },
+  "gdn_v_grouped": true         // optional, see below
+}
+```
+
+`signs` has one vector per matrix INPUT width (the model's hidden size, its MLP width, its
+attention output width). A tensor with `"hadamard": "input"` gets its input rotated that way
+before the product; the embedding has `"hadamard": "inverse"`: a gathered row `z` becomes the
+hidden state `D * H(z)`. The engine rotates activations on the GPU and never touches the
+weights. With `gdn_v_grouped`, the input of a linear-attention layer's `out_proj` is reordered
+from head-tiled to head-grouped order before its rotation (models whose value-head count
+differs from their key-head count).
+
+The decay projections `layers.<i>.linear.{a,b}` are dense: `{ kind: "f32", N, K, weight }`
+with `dtype` `FLOAT` or `BFLOAT16` (widened to f32 at load), and are not rotated.
+
 ### RoPE
 
 GGUF files bake no rope tables, so the manifest carries the parameters - `arch.rope`
@@ -96,19 +144,24 @@ its slice), so the manifest keeps them separate.
 ### The arch contract
 
 `arch` carries `layers, hidden, intermediate, heads, kv_heads, head_dim, rms_eps, vocab, eos,
-act, rope, max_positions, tie_word_embeddings` (and `hybrid` for the Qwen3.5 backbone). The
+act, rope, max_positions, tie_word_embeddings` (and `hybrid` for the Qwen3.5 backbone, plus
+`hadamard` for a rotated-basis model). The
 engine validates what its kernels assume and fails loudly otherwise: `version` must be 2, `act`
 must be `silu` (SwiGLU), `head_dim` <= 128 (256 for the hybrid), every 1-bit tensor must be a
 `q1_0` region with `block` 128, and `luts.tgt2` must be a 1-bit table (exactly one 2-bit code
-per weight-bit value). In practice that means **Qwen3-family models quantized with PrismML's
-1-bit (Q1_0) recipe**. A different attention/MLP topology needs kernel work, not just a manifest.
+per weight-bit value); a ternary model must use one container throughout, sit on the hybrid
+backbone, and carry a consistent `hadamard` block (sign vector lengths, block size, tied head
+vs version). In practice that means **Qwen3-family models quantized with PrismML's 1-bit
+(Q1_0) recipe, and the Ternary-Bonsai-2 family**. A different attention/MLP topology needs kernel work, not just a manifest.
 
 ## The aux file
 
 Raw concatenated bytes, no header; the manifest's `luts` refs carry all structure. `tgt2`
-(256x2 u8) expands a weight byte to 2-bit codes; `tgt4` (256x4 u8) to 4-bit codes. The file
-holds only these two tables (~1.5 KB, generated from their defining property; `fromGguf`
-computes them instead of fetching them). Everything else stays in the GGUF.
+(256x2 u8) expands a weight byte to 2-bit codes; `tgt4` (256x4 u8) to 4-bit codes. For a 1-bit
+model the file holds only these two tables (~1.5 KB, generated from their defining property;
+`fromGguf` computes them instead of fetching them). A Hadamard-basis model's file continues
+with its sign vectors, one int8 (+1 / -1) per input, copied from the header's
+`prism.hadamard.sign_values`. Everything else stays in the GGUF.
 
 ## Source of truth
 

@@ -2,13 +2,16 @@
 
 A fast, dependency-free WebGPU runtime for **low-bit LLMs** in the browser.
 
-Today it runs **1-bit (binary-weight)** models.
+Today it runs **1-bit (binary-weight)** and **ternary** models.
 Reference targets are Bonsai **1.7B, 4B and 8B** (Qwen3 architecture, sign-packed binary linear
 weights + 2/4-bit embeddings, tied or untied lm_head) - every size is gated bit-exact against the
 reference forward on real hardware - plus **Bonsai-27B** (Qwen3.5 *hybrid* backbone: a 3:1 mix of
 gated-DeltaNet linear attention and gated full attention), validated to matching greedy tokens and
 logits tolerance against transformers (its linear-attention recurrence keeps no fp64 path, so the
-bar is greedy-exact rather than bit-exact). GPU-resident decode (greedy or sampled), streaming, EOS stop,
+bar is greedy-exact rather than bit-exact). **Ternary-Bonsai-2 2B, 4B and 9B** (the same hybrid
+backbone with ternary weights stored in a Hadamard-rotated basis) run from their published GGUF
+files in any of the three packings (`Q2_0`, `PQ2_0`, `PTQ1_0`); each is gated against a numpy
+reference and reproduces llama.cpp's greedy tokens. GPU-resident decode (greedy or sampled), streaming, EOS stop,
 `AbortSignal`, cross-turn KV-cache reuse, optional f16/q8 KV-cache compression for long
 contexts in less VRAM, conversation snapshots (save/restore across page reloads), and an
 optional rolling window with attention sinks for unbounded chats in fixed memory. Runs the
@@ -97,13 +100,16 @@ const result = await engine.generate(promptTokenIds, {
 })
 console.log(result.tokens, result.tokensPerSecond)
 
-// Sampling (matches transformers.js v4.2.0 exactly): set a temperature other than 0/1.
+// Sampling (matches transformers.js v4.2.0 exactly): set a temperature above 0. (Up to 0.20 a
+// temperature of exactly 1 meant greedy; it now samples the unscaled distribution.)
 await engine.generate(promptTokenIds, { temperature: 0.5, topK: 20, repetitionPenalty: 1.15 })
 
 // Extra warpers, all off by default (the draw is bit-identical to the plain sampler when unset):
 // topP (nucleus over the top-K), minP (>= minP * top prob - robust for low-precision models),
 // presencePenalty (flat subtraction on seen tokens - the Qwen3.5 family's anti-repetition knob).
 await engine.generate(promptTokenIds, { temperature: 0.5, topP: 0.85, topK: 20, minP: 0.05, presencePenalty: 1.5 })
+// penaltyLastN limits repetitionPenalty / presencePenalty to the last N tokens (default: the
+// whole history; llama.cpp's default window is 64).
 
 // DRY ("don't repeat yourself"): penalizes only tokens that would EXTEND a repeated sequence
 // (exponentially in the repeat length), so verbatim loops break while ordinary word reuse is
@@ -391,9 +397,39 @@ and responses) are verified byte-exact against transformers.js (`npm run test:ch
 GPU gate proves the reuse paths bit-exact on real hardware. Prefer your own tokenizer? Skip
 `bitgpu/chat` entirely - the engine API is unchanged.
 
+### Ternary-Bonsai-2: thinking, sampling, reasoning effort
+
+The Ternary-Bonsai-2 models reason by default in other runtimes; here `think` is off unless you
+ask for it, like every other model. Their cards recommend different sampling per mode, which
+`bitgpu/chat` exports as `BONSAI2_SAMPLING` (penalties over the last 64 tokens, as the cards say):
+
+```ts
+import { createChat, BONSAI2_SAMPLING } from 'bitgpu/chat'
+
+// answer directly: temperature 0.7, top-p 0.8, top-k 20, presence penalty 1.5
+await chat.send(messages, { ...BONSAI2_SAMPLING.nonThinking })
+// reason first: temperature 1, top-p 0.95, top-k 20, presence penalty 1
+await chat.send(messages, { think: true, thinkBudget: 1500, maxTokens: 3072, ...BONSAI2_SAMPLING.thinking })
+```
+
+The cards advise against greedy decoding with thinking on (it can get stuck reasoning) and
+note that reasoning can run to thousands of tokens: either leave room (`maxTokens`, `maxSeqLen`)
+or cap it with `thinkBudget`. What the GGUF header itself records (`general.sampling.*`, the
+thinking-mode temperature / top-k / top-p) is in the manifest as `sampling` and on
+`engine.capabilities.sampling`; the engine never applies it on its own.
+
+Two more template switches pass through for the templates that have them (the Ternary-Bonsai-2
+27B and 2.5 27B templates; other templates ignore them):
+
+- `reasoningEffort: 'xhigh' | 'medium' | 'low'` - in thinking mode the template adds an
+  instruction to the system block (`'xhigh'` is its default, `'medium'` adds none).
+- `preserveThinking: false` - drop past turns' reasoning from the rendered history (the
+  template keeps it by default). The reasoning of a past turn is the message's
+  `reasoning_content`; fill it from `ChatResult.thinkText`.
+
 ## Bring your own model
 
-### Any 1-bit GGUF, zero steps: `bitgpu/gguf`
+### Any supported GGUF, zero steps: `bitgpu/gguf`
 
 For GGUF models there is no conversion step at all - `fromGguf` fetches ONLY the header
 (HTTP ranges, a few MB, never the weights), builds the manifest in memory, and derives the
@@ -423,6 +459,26 @@ for `tokenizer.json` + `tokenizer_config.json`. Recommended sampling (per the mo
 A hybrid upside: its 48 gated-DeltaNet layers cost O(1) per token, so decode throughput stays nearly
 flat as context grows (only the 16 full-attention layers scale with length) - a long-context
 durability edge over a same-size pure-attention model.
+
+**Ternary-Bonsai-2** (2B, 4B, 9B) loads the same way from any of its three packings, e.g.
+`prism-ml/Ternary-Bonsai-2-2B-gguf/resolve/main/Ternary-Bonsai-2-2B-PQ2_0.gguf`. All three hold
+the same weights and produce the same logits:
+
+| packing | bits / weight | 2B file | load (2B, M1, from disk) | notes |
+|---|---|---|---|---|
+| `PQ2_0` | 2.125 | 517 MB | 1.7 s | the layout the kernels read: fastest load; the [committed manifests](models/) |
+| `Q2_0` | 2.25 | 547 MB | not measured | the type upstream llama.cpp reads |
+| `PTQ1_0` | 1.75 | 429 MB | 2.6 s | 17% fewer bytes to download; expanded to 2-bit codes while it streams |
+
+So `PTQ1_0` wins a first visit on any ordinary connection (at 100 Mbit/s the 2B is ready in
+35 s instead of 42 s, the 4B in 75 s instead of 90 s) and costs about a second per later load
+(1.8 s on the 4B); the [demo](https://stfurkan.github.io/bitgpu/examples/chat.html) uses it.
+The GGUF repos ship no tokenizer: point `createChat` at
+[prism-ml/Ternary-Bonsai-2-4B-mlx-2bit](https://huggingface.co/prism-ml/Ternary-Bonsai-2-4B-mlx-2bit)
+for `tokenizer.json` + `tokenizer_config.json` (one tokenizer for the 2B, 4B and 9B). bitgpu
+runs the text trunk. The 27B members of the family (Ternary-Bonsai-2-27B, 2.5-27B) use the same
+code paths and are covered by synthetic tests only: they have not been run on a real GPU yet.
+Activation `'f16'` currently falls back to f32 on ternary models.
 
 The parse is gated: it must reproduce the committed manifests byte for byte AND an
 engine built from it must reproduce the known-good greedy ids bit-exactly on GPU. Prefer the
@@ -546,6 +602,10 @@ npm run test:27b                             # LIVE Bonsai-27B gate: streams the
                                              #   proves long-prompt segment parity + typed tool calling at real scale -
                                              #   the classes the tiny synth hybrid cannot catch (silent scratch-VRAM OOM
                                              #   only exists at ~31.5 MB/token). Run before releases touching the hybrid.
+npm run stage:model -- t2-2b-gguf && npm run test:t2
+                                             # Ternary-Bonsai-2 gate (also t2-4b-gguf, t2-9b-gguf as an argument): layer
+                                             #   outputs and logits vs a numpy reference, greedy tokens vs llama.cpp, the
+                                             #   chat layer end to end, the PTQ1_0 packing bit-identical to PQ2_0
 npm run test:safari                          # the real Safari via safaridriver: a long prompt on the real Bonsai-1.7B with
                                              #   default settings (WebKit kills GPU jobs that run 3 s - Chrome gates cannot
                                              #   see that). Needs Safari 26+ and "Allow remote automation". Local only (Safari

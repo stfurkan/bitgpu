@@ -898,7 +898,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
     // `ids` = the tokens to prefill this turn (the whole prompt, or [lastToken, ...delta] on reuse).
     // `history` = the FULL conversation token sequence (shared, mutated): the sampler's penalty/ngram
     // see the entire sequence, like transformers.js; generated tokens are pushed onto it.
-    const sampled = genOpts.temperature != null && genOpts.temperature > 0 && genOpts.temperature !== 1
+    const sampled = genOpts.temperature != null && genOpts.temperature > 0
     const vocab = W.lm_head.N!
     const K = Math.max(1, Math.min(genOpts.topK ?? 20, vocab))
     // logprobs: run extra argmax rounds when N exceeds the sampling top-K, but NEVER let it widen
@@ -909,6 +909,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
     const temperature = genOpts.temperature ?? 1
     const penalty = genOpts.repetitionPenalty ?? 1
     const presence = genOpts.presencePenalty ?? 0
+    const lastN = Math.max(0, Math.floor(genOpts.penaltyLastN ?? 0))
     const topP = genOpts.topP ?? 1
     const minP = genOpts.minP ?? 0
     const ngramN = genOpts.noRepeatNgramSize ?? 0
@@ -945,7 +946,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
 
     // upload the CPU-computed deduped id set + ngram bans for the current history; return their lengths
     const writeAffBan = (history: number[]): { affLen: number; banLen: number } => {
-      const aff = penalty !== 1 || presence !== 0 ? affectedIds(history) : new Uint32Array(0)
+      const aff = penalty !== 1 || presence !== 0 ? affectedIds(history, lastN) : new Uint32Array(0)
       if (aff.length) device.queue.writeBuffer((affBuf = grow(affBuf, aff.byteLength)), 0, aff)
       const ban = ngramN > 0 ? ngramBans(history, ngramN) : []
       if (ban.length) device.queue.writeBuffer((banBuf = grow(banBuf, ban.length * 4)), 0, Uint32Array.from(ban))
@@ -1198,12 +1199,13 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   // With no match the step degenerates to a normal single-token pass (S=1 keeps the fused path).
   async function generatePldImpl(ids: number[], posBase: number, nTokens: number, genOpts: GenerateOptions, history: number[], rngIn?: MT19937): Promise<RawGenResult> {
     await ensureKvCapacity(posBase + ids.length + nTokens)
-    const sampled = genOpts.temperature != null && genOpts.temperature > 0 && genOpts.temperature !== 1
+    const sampled = genOpts.temperature != null && genOpts.temperature > 0
     const vocab = W.lm_head.N!
     const K = Math.max(1, Math.min(genOpts.topK ?? 20, vocab))
     const temperature = genOpts.temperature ?? 1
     const penalty = genOpts.repetitionPenalty ?? 1
     const presence = genOpts.presencePenalty ?? 0
+    const lastN = Math.max(0, Math.floor(genOpts.penaltyLastN ?? 0))
     const topP = genOpts.topP ?? 1
     const minP = genOpts.minP ?? 0
     const ngramN = genOpts.noRepeatNgramSize ?? 0
@@ -1242,7 +1244,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
     const embIn = device.createBuffer({ size: (maxDraft + 1) * Hd * 4, usage: S_ | CD })
 
     const writeAffBan = (h: number[]): { affLen: number; banLen: number } => {
-      const aff = penalty !== 1 || presence !== 0 ? affectedIds(h) : new Uint32Array(0)
+      const aff = penalty !== 1 || presence !== 0 ? affectedIds(h, lastN) : new Uint32Array(0)
       if (aff.length) device.queue.writeBuffer((affBuf = grow(affBuf, aff.byteLength)), 0, aff)
       const ban = ngramN > 0 ? ngramBans(h, ngramN) : []
       if (ban.length) device.queue.writeBuffer((banBuf = grow(banBuf, ban.length * 4)), 0, Uint32Array.from(ban))
@@ -1509,12 +1511,13 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
     const K = Math.max(1, Math.min(genOpts.topK ?? 20, vocab))
     const penalty = genOpts.repetitionPenalty ?? 1
     const presence = genOpts.presencePenalty ?? 0
+    const lastN = Math.max(0, Math.floor(genOpts.penaltyLastN ?? 0))
     const ngramN = genOpts.noRepeatNgramSize ?? 0
     const lg = device.createBuffer({ size: vocab * 4, usage: S_ | CS })
     const candIds = device.createBuffer({ size: K * 4, usage: S_ | CS })
     const candVals = device.createBuffer({ size: K * 4, usage: S_ | CS })
     rt.transients?.push(lg, candIds, candVals)
-    const aff = penalty !== 1 || presence !== 0 ? affectedIds(ids) : new Uint32Array(0)
+    const aff = penalty !== 1 || presence !== 0 ? affectedIds(ids, lastN) : new Uint32Array(0)
     const ban = ngramN > 0 ? ngramBans(ids, ngramN) : []
     const affBuf = upload(aff.length ? aff : new Uint32Array(1), S_ | CD)
     const banBuf = upload(ban.length ? Uint32Array.from(ban) : new Uint32Array(1), S_ | CD)
@@ -1565,6 +1568,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
       maxComputeWorkgroupStorageSize: device.limits.maxComputeWorkgroupStorageSize,
     },
     timestampQuery: hasTS,
+    ...(manifest.sampling ? { sampling: { ...manifest.sampling } } : {}),
   }
 
   // Public generate: routes to sampled decode when a sampling temperature is set, else greedy.
@@ -1572,7 +1576,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   // to the cached conversation (the prior turn's last token is re-fed so its K/V lands); otherwise the
   // cache resets and `promptTokenIds` is the full prompt. The KV cache lives across calls in Kc/Vc.
   async function generate(promptTokenIds: number[], genOpts: GenerateOptions = {}): Promise<GenerateResult> {
-    const sampled = genOpts.temperature != null && genOpts.temperature > 0 && genOpts.temperature !== 1
+    const sampled = genOpts.temperature != null && genOpts.temperature > 0
     // transformers.js applies repetition_penalty / no_repeat_ngram under greedy search too, so a
     // greedy turn that requests them routes through the sampler-chain path (which picks the
     // penalized argmax instead of drawing); the plain GPU-resident greedy loop can't see history.

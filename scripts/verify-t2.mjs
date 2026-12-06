@@ -39,6 +39,8 @@ const f32 = (n) => new Float32Array(readFileSync(join(fx, n)).buffer.slice(0))
 const gold = { embed: f32('embed.bin'), layer0: f32('layer0.bin'), finalnorm: f32('finalnorm.bin'), logits: f32('logits.bin') }
 // other packings of the same weights, if staged beside the gated file
 const sibling = (pack) => manifest.data_file.replace(/-(PQ2_0|Q2_0|PTQ1_0)\.gguf$/, `-${pack}.gguf`)
+// the chat check needs the tokenizer next to the manifest (stage-model.mjs puts it there)
+const question = existsSync(join(modelDir, 'tokenizer.json')) ? (/<\|im_start\|>user\n([\s\S]*?)<\|im_end\|>/.exec(params.prompt ?? '')?.[1] ?? null) : null
 const extra = ['Q2_0', 'PTQ1_0'].map(sibling).filter((f) => f !== manifest.data_file && existsSync(join(modelDir, f)))
 
 const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.json': 'application/json' }
@@ -64,7 +66,7 @@ await new Promise((r) => server.listen(0, '127.0.0.1', r))
 const base = `http://127.0.0.1:${server.address().port}`
 
 // Runs in the page. One engine alive at a time (the gate also runs on 7 GB hosted runners).
-const pageRun = async ({ base, tag, ids, nGen, extra }) => {
+const pageRun = async ({ base, tag, ids, nGen, extra, question }) => {
   const errors = []
   try {
     const { createEngine } = await import(`${base}/dist/index.js`)
@@ -143,17 +145,34 @@ const pageRun = async ({ base, tag, ids, nGen, extra }) => {
     const eG = await createEngine({ ...parsed })
     watch(eG)
     out.ggufGen = (await eG.generate(ids, { maxTokens: 16 })).tokens
+    // the chat layer end to end (tokenizer files + the model's template + this engine)
+    if (question !== null) {
+      const { createChat, BONSAI2_SAMPLING } = await import(`${base}/dist/chat.js`)
+      const chat = await createChat(eG, { modelUrl: url })
+      const c1 = await chat.send([{ role: 'user', content: question }], { maxTokens: nGen })
+      const turn2 = [{ role: 'user', content: question }, { role: 'assistant', content: c1.text }, { role: 'user', content: 'Now say it in five words.' }]
+      const c2 = await chat.send(turn2, { maxTokens: 16 })
+      const th = (seed) => chat.send([{ role: 'user', content: 'What is 17 + 26?' }], { think: true, maxTokens: 40, seed, ...BONSAI2_SAMPLING.thinking })
+      const t1 = await th(1), t1b = await th(1)
+      // temperature 1 must sample: an open-ended prompt under a few seeds cannot give one reply
+      const open = []
+      for (const seed of [1, 2, 3]) open.push((await chat.send([{ role: 'user', content: 'Write one sentence about any animal you like.' }], { maxTokens: 24, seed, temperature: 1, topK: 20, topP: 0.95 })).text)
+      out.chat = { input: c1.inputTokenIds, tokens: c1.tokens, text: c1.text, reuse2: c2.reusedCache, text2: c2.text,
+        think: t1.thinkText, thinkVisible: t1.text, sameSeed: JSON.stringify(t1.tokens) === JSON.stringify(t1b.tokens), open,
+        sampling: eG.capabilities.sampling ?? null }
+    }
     eG.dispose()
     // other packings of the same weights
     out.extra = []
     for (const f of extra) {
       const p = await fromGguf(`${url}/${f}`)
+      const asBuilt = JSON.stringify(p.manifest) // before the engine sees it
       const eX = await createEngine({ ...p })
       watch(eX)
       const rx = await eX.forward(ids)
       eX.resetCache()
       const gx = (await eX.generate(ids, { maxTokens: nGen })).tokens
-      out.extra.push({ file: f, container: p.manifest.tensors.embed_tokens.container, hash: bits(rx.logits), gen: gx })
+      out.extra.push({ file: f, container: p.manifest.tensors.embed_tokens.container, hash: bits(rx.logits), gen: gx, manifest: asBuilt })
       eX.dispose()
     }
     return { ok: true, ...out }
@@ -171,7 +190,7 @@ try {
   page.on('pageerror', (e) => console.log('  [pageerror]', String(e)))
   await page.goto(`${base}/blank.html`)
   const KG = params.known_good
-  const t = await page.evaluate(pageRun, { base, tag, ids: params.ids, nGen: KG.length, extra })
+  const t = await page.evaluate(pageRun, { base, tag, ids: params.ids, nGen: KG.length, extra, question })
   const A = manifest.arch
   console.log(`===== ${tag}: ${manifest.data_file} (${manifest.tensors.embed_tokens.container}, ${A.layers} layers, hidden ${A.hidden}, Hadamard v${A.hadamard?.version} block ${A.hadamard?.block_size}) =====`)
   if (!t.ok) {
@@ -200,7 +219,20 @@ try {
     check(`q8 KV cache engaged, greedy tokens follow the reference`, t.q8mode === 'q8' && lead(t.q8Gen) >= 16, `${lead(t.q8Gen)}/${KG.length}`)
     check('fromGguf(staged .gguf) == committed manifest and aux', t.ggufManifestEq && t.ggufAuxEq)
     check('engine from fromGguf: same tokens', JSON.stringify(t.ggufGen) === JSON.stringify(t.gen.slice(0, 16)))
+    if (t.chat) {
+      const c = t.chat
+      check('chat: the rendered prompt tokenizes to the llama.cpp ids', JSON.stringify(c.input) === JSON.stringify(params.ids))
+      check('chat: greedy reply == llama.cpp', lead(c.tokens) === KG.length, `${lead(c.tokens)}/${KG.length} ${JSON.stringify(c.text.slice(0, 60))}`)
+      check('chat: second turn extends the cache and answers', c.reuse2 === true && c.text2.trim().length > 0, JSON.stringify(c.text2.slice(0, 60)))
+      check('chat: thinking turn at the card settings reasons into the think channel', c.think.trim().length > 0, JSON.stringify(c.think.slice(0, 60)))
+      check('chat: a seeded sampled turn repeats exactly', c.sameSeed)
+      check('chat: temperature 1 samples (three seeds, not one reply)', new Set(c.open).size > 1, JSON.stringify(c.open.map((x) => x.slice(0, 40))))
+      check('manifest carries the publisher sampling', c.sampling?.temperature === 1 && c.sampling?.topK === 20 && c.sampling?.topP === 0.95, JSON.stringify(c.sampling))
+    } else console.log('  [skip] chat checks: no tokenizer.json staged beside the model')
     for (const x of t.extra) {
+      // a packing with its own committed manifest (models/<name>-<packing>-gguf, used by the demo page)
+      const own = join(root, 'models', x.file.replace(/\.gguf$/, '-gguf').toLowerCase(), 'manifest.json')
+      if (existsSync(own)) check(`${x.file}: fromGguf == its committed manifest`, x.manifest === JSON.stringify(JSON.parse(readFileSync(own, 'utf8'))))
       if (x.container === 'ptq1_0') check(`${x.file}: trits expanded at load == PQ2_0 logits bit for bit, same tokens`, x.hash === t.logitsHash && JSON.stringify(x.gen) === JSON.stringify(t.gen))
       else check(`${x.file} (${x.container}): greedy decode == llama.cpp`, lead(x.gen) === KG.length, `${lead(x.gen)}/${KG.length}`)
     }

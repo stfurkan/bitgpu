@@ -2,6 +2,11 @@
  "version": 2,
  "data_file": "Bonsai-27B-Q1_0.gguf",
  "aux_file": "Bonsai-27B-Q1_0.aux.bin",
+ "sampling": {
+  "temperature": 1,
+  "topK": 20,
+  "topP": 0.95
+ },
  "arch": {
   "model_type": "qwen3_5",
   "layers": 64,

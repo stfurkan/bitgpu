@@ -1,0 +1,5001 @@
+{
+ "version": 2,
+ "data_file": "Ternary-Bonsai-2-2B-PTQ1_0.gguf",
+ "aux_file": "Ternary-Bonsai-2-2B-PTQ1_0.aux.bin",
+ "sampling": {
+  "temperature": 1,
+  "topK": 20,
+  "topP": 0.95,
+  "minP": 0,
+  "repetitionPenalty": 1
+ },
+ "arch": {
+  "model_type": "qwen3_5",
+  "layers": 24,
+  "hidden": 2048,
+  "intermediate": 6144,
+  "heads": 8,
+  "kv_heads": 2,
+  "head_dim": 256,
+  "rms_eps": 9.999999974752427e-07,
+  "rope": {
+   "rope_theta": 10000000.0
+  },
+  "max_positions": 262144,
+  "vocab": 248320,
+  "eos": 248046,
+  "tie_word_embeddings": true,
+  "act": "silu",
+  "hybrid": {
+   "layer_types": [
+    "linear",
+    "linear",
+    "linear",
+    "full",
+    "linear",
+    "linear",
+    "linear",
+    "full",
+    "linear",
+    "linear",
+    "linear",
+    "full",
+    "linear",
+    "linear",
+    "linear",
+    "full",
+    "linear",
+    "linear",
+    "linear",
+    "full",
+    "linear",
+    "linear",
+    "linear",
+    "full"
+   ],
+   "linear_key_heads": 16,
+   "linear_value_heads": 16,
+   "linear_head_dim": 128,
+   "conv_kernel": 4,
+   "rotary_dim": 64
+  },
+  "hadamard": {
+   "version": 2,
+   "block_size": 512,
+   "signs": {
+    "2048": {
+     "dtype": "INT8",
+     "shape": [
+      2048
+     ],
+     "src": "aux",
+     "off": 1536,
+     "len": 2048
+    },
+    "6144": {
+     "dtype": "INT8",
+     "shape": [
+      6144
+     ],
+     "src": "aux",
+     "off": 3584,
+     "len": 6144
+    }
+   }
+  }
+ },
+ "luts": {
+  "tgt2": {
+   "dtype": "UINT8",
+   "shape": [
+    256,
+    2
+   ],
+   "src": "aux",
+   "off": 0,
+   "len": 512
+  },
+  "tgt4": {
+   "dtype": "UINT8",
+   "shape": [
+    256,
+    4
+   ],
+   "src": "aux",
+   "off": 512,
+   "len": 1024
+  }
+ },
+ "tensors": {
+  "layers.0.input_layernorm": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     2048
+    ],
+    "src": "data",
+    "off": 123172064,
+    "len": 8192
+   }
+  },
+  "layers.0.post_attention_layernorm": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     2048
+    ],
+    "src": "data",
+    "off": 134190304,
+    "len": 8192
+   }
+  },
+  "layers.0.mlp.gate_proj": {
+   "kind": "ternary",
+   "N": 6144,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     6144,
+     448
+    ],
+    "src": "data",
+    "off": 128685280,
+    "len": 2752512
+   }
+  },
+  "layers.0.mlp.up_proj": {
+   "kind": "ternary",
+   "N": 6144,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     6144,
+     448
+    ],
+    "src": "data",
+    "off": 131437792,
+    "len": 2752512
+   }
+  },
+  "layers.0.mlp.down_proj": {
+   "kind": "ternary",
+   "N": 2048,
+   "K": 6144,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     2048,
+     1344
+    ],
+    "src": "data",
+    "off": 125932768,
+    "len": 2752512
+   }
+  },
+  "layers.0.linear.in_qkv": {
+   "kind": "ternary",
+   "N": 6144,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     6144,
+     448
+    ],
+    "src": "data",
+    "off": 123180256,
+    "len": 2752512
+   }
+  },
+  "layers.0.linear.z": {
+   "kind": "ternary",
+   "N": 2048,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     2048,
+     448
+    ],
+    "src": "data",
+    "off": 122254560,
+    "len": 917504
+   }
+  },
+  "layers.0.linear.a": {
+   "kind": "f32",
+   "N": 16,
+   "K": 2048,
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     16,
+     2048
+    ],
+    "src": "data",
+    "off": 134198560,
+    "len": 131072
+   }
+  },
+  "layers.0.linear.b": {
+   "kind": "f32",
+   "N": 16,
+   "K": 2048,
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     16,
+     2048
+    ],
+    "src": "data",
+    "off": 134329632,
+    "len": 131072
+   }
+  },
+  "layers.0.linear.conv1d": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     4,
+     6144
+    ],
+    "src": "data",
+    "off": 134460704,
+    "len": 98304
+   }
+  },
+  "layers.0.linear.A_log": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     16
+    ],
+    "src": "data",
+    "off": 134198496,
+    "len": 64
+   }
+  },
+  "layers.0.linear.dt_bias": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     16
+    ],
+    "src": "data",
+    "off": 134559008,
+    "len": 64
+   }
+  },
+  "layers.0.linear.norm": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     128
+    ],
+    "src": "data",
+    "off": 134559072,
+    "len": 512
+   }
+  },
+  "layers.0.linear.out_proj": {
+   "kind": "ternary",
+   "N": 2048,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     2048,
+     448
+    ],
+    "src": "data",
+    "off": 134559584,
+    "len": 917504
+   }
+  },
+  "layers.1.input_layernorm": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     2048
+    ],
+    "src": "data",
+    "off": 136394592,
+    "len": 8192
+   }
+  },
+  "layers.1.post_attention_layernorm": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     2048
+    ],
+    "src": "data",
+    "off": 147412832,
+    "len": 8192
+   }
+  },
+  "layers.1.mlp.gate_proj": {
+   "kind": "ternary",
+   "N": 6144,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     6144,
+     448
+    ],
+    "src": "data",
+    "off": 141907808,
+    "len": 2752512
+   }
+  },
+  "layers.1.mlp.up_proj": {
+   "kind": "ternary",
+   "N": 6144,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     6144,
+     448
+    ],
+    "src": "data",
+    "off": 144660320,
+    "len": 2752512
+   }
+  },
+  "layers.1.mlp.down_proj": {
+   "kind": "ternary",
+   "N": 2048,
+   "K": 6144,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     2048,
+     1344
+    ],
+    "src": "data",
+    "off": 139155296,
+    "len": 2752512
+   }
+  },
+  "layers.1.linear.in_qkv": {
+   "kind": "ternary",
+   "N": 6144,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     6144,
+     448
+    ],
+    "src": "data",
+    "off": 136402784,
+    "len": 2752512
+   }
+  },
+  "layers.1.linear.z": {
+   "kind": "ternary",
+   "N": 2048,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     2048,
+     448
+    ],
+    "src": "data",
+    "off": 135477088,
+    "len": 917504
+   }
+  },
+  "layers.1.linear.a": {
+   "kind": "f32",
+   "N": 16,
+   "K": 2048,
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     16,
+     2048
+    ],
+    "src": "data",
+    "off": 147421088,
+    "len": 131072
+   }
+  },
+  "layers.1.linear.b": {
+   "kind": "f32",
+   "N": 16,
+   "K": 2048,
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     16,
+     2048
+    ],
+    "src": "data",
+    "off": 147552160,
+    "len": 131072
+   }
+  },
+  "layers.1.linear.conv1d": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     4,
+     6144
+    ],
+    "src": "data",
+    "off": 147683232,
+    "len": 98304
+   }
+  },
+  "layers.1.linear.A_log": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     16
+    ],
+    "src": "data",
+    "off": 147421024,
+    "len": 64
+   }
+  },
+  "layers.1.linear.dt_bias": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     16
+    ],
+    "src": "data",
+    "off": 147781536,
+    "len": 64
+   }
+  },
+  "layers.1.linear.norm": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     128
+    ],
+    "src": "data",
+    "off": 147781600,
+    "len": 512
+   }
+  },
+  "layers.1.linear.out_proj": {
+   "kind": "ternary",
+   "N": 2048,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     2048,
+     448
+    ],
+    "src": "data",
+    "off": 147782112,
+    "len": 917504
+   }
+  },
+  "layers.2.input_layernorm": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     2048
+    ],
+    "src": "data",
+    "off": 149617120,
+    "len": 8192
+   }
+  },
+  "layers.2.post_attention_layernorm": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     2048
+    ],
+    "src": "data",
+    "off": 160635360,
+    "len": 8192
+   }
+  },
+  "layers.2.mlp.gate_proj": {
+   "kind": "ternary",
+   "N": 6144,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     6144,
+     448
+    ],
+    "src": "data",
+    "off": 155130336,
+    "len": 2752512
+   }
+  },
+  "layers.2.mlp.up_proj": {
+   "kind": "ternary",
+   "N": 6144,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     6144,
+     448
+    ],
+    "src": "data",
+    "off": 157882848,
+    "len": 2752512
+   }
+  },
+  "layers.2.mlp.down_proj": {
+   "kind": "ternary",
+   "N": 2048,
+   "K": 6144,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     2048,
+     1344
+    ],
+    "src": "data",
+    "off": 152377824,
+    "len": 2752512
+   }
+  },
+  "layers.2.linear.in_qkv": {
+   "kind": "ternary",
+   "N": 6144,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     6144,
+     448
+    ],
+    "src": "data",
+    "off": 149625312,
+    "len": 2752512
+   }
+  },
+  "layers.2.linear.z": {
+   "kind": "ternary",
+   "N": 2048,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     2048,
+     448
+    ],
+    "src": "data",
+    "off": 148699616,
+    "len": 917504
+   }
+  },
+  "layers.2.linear.a": {
+   "kind": "f32",
+   "N": 16,
+   "K": 2048,
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     16,
+     2048
+    ],
+    "src": "data",
+    "off": 160643616,
+    "len": 131072
+   }
+  },
+  "layers.2.linear.b": {
+   "kind": "f32",
+   "N": 16,
+   "K": 2048,
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     16,
+     2048
+    ],
+    "src": "data",
+    "off": 160774688,
+    "len": 131072
+   }
+  },
+  "layers.2.linear.conv1d": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     4,
+     6144
+    ],
+    "src": "data",
+    "off": 160905760,
+    "len": 98304
+   }
+  },
+  "layers.2.linear.A_log": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     16
+    ],
+    "src": "data",
+    "off": 160643552,
+    "len": 64
+   }
+  },
+  "layers.2.linear.dt_bias": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     16
+    ],
+    "src": "data",
+    "off": 161004064,
+    "len": 64
+   }
+  },
+  "layers.2.linear.norm": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     128
+    ],
+    "src": "data",
+    "off": 161004128,
+    "len": 512
+   }
+  },
+  "layers.2.linear.out_proj": {
+   "kind": "ternary",
+   "N": 2048,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     2048,
+     448
+    ],
+    "src": "data",
+    "off": 161004640,
+    "len": 917504
+   }
+  },
+  "layers.3.input_layernorm": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     2048
+    ],
+    "src": "data",
+    "off": 162152544,
+    "len": 8192
+   }
+  },
+  "layers.3.post_attention_layernorm": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     2048
+    ],
+    "src": "data",
+    "off": 173401184,
+    "len": 8192
+   }
+  },
+  "layers.3.mlp.gate_proj": {
+   "kind": "ternary",
+   "N": 6144,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     6144,
+     448
+    ],
+    "src": "data",
+    "off": 167896160,
+    "len": 2752512
+   }
+  },
+  "layers.3.mlp.up_proj": {
+   "kind": "ternary",
+   "N": 6144,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     6144,
+     448
+    ],
+    "src": "data",
+    "off": 170648672,
+    "len": 2752512
+   }
+  },
+  "layers.3.mlp.down_proj": {
+   "kind": "ternary",
+   "N": 2048,
+   "K": 6144,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     2048,
+     1344
+    ],
+    "src": "data",
+    "off": 165143648,
+    "len": 2752512
+   }
+  },
+  "layers.3.attn.q_proj": {
+   "kind": "ternary",
+   "N": 4096,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     4096,
+     448
+    ],
+    "src": "data",
+    "off": 163078240,
+    "len": 1835008
+   }
+  },
+  "layers.3.attn.k_proj": {
+   "kind": "ternary",
+   "N": 512,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     512,
+     448
+    ],
+    "src": "data",
+    "off": 161922144,
+    "len": 229376
+   }
+  },
+  "layers.3.attn.v_proj": {
+   "kind": "ternary",
+   "N": 512,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     512,
+     448
+    ],
+    "src": "data",
+    "off": 164914272,
+    "len": 229376
+   }
+  },
+  "layers.3.attn.o_proj": {
+   "kind": "ternary",
+   "N": 2048,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     2048,
+     448
+    ],
+    "src": "data",
+    "off": 162160736,
+    "len": 917504
+   }
+  },
+  "layers.3.attn.q_norm": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     256
+    ],
+    "src": "data",
+    "off": 164913248,
+    "len": 1024
+   }
+  },
+  "layers.3.attn.k_norm": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     256
+    ],
+    "src": "data",
+    "off": 162151520,
+    "len": 1024
+   }
+  },
+  "layers.4.input_layernorm": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     2048
+    ],
+    "src": "data",
+    "off": 174326880,
+    "len": 8192
+   }
+  },
+  "layers.4.post_attention_layernorm": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     2048
+    ],
+    "src": "data",
+    "off": 185345120,
+    "len": 8192
+   }
+  },
+  "layers.4.mlp.gate_proj": {
+   "kind": "ternary",
+   "N": 6144,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     6144,
+     448
+    ],
+    "src": "data",
+    "off": 179840096,
+    "len": 2752512
+   }
+  },
+  "layers.4.mlp.up_proj": {
+   "kind": "ternary",
+   "N": 6144,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     6144,
+     448
+    ],
+    "src": "data",
+    "off": 182592608,
+    "len": 2752512
+   }
+  },
+  "layers.4.mlp.down_proj": {
+   "kind": "ternary",
+   "N": 2048,
+   "K": 6144,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     2048,
+     1344
+    ],
+    "src": "data",
+    "off": 177087584,
+    "len": 2752512
+   }
+  },
+  "layers.4.linear.in_qkv": {
+   "kind": "ternary",
+   "N": 6144,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     6144,
+     448
+    ],
+    "src": "data",
+    "off": 174335072,
+    "len": 2752512
+   }
+  },
+  "layers.4.linear.z": {
+   "kind": "ternary",
+   "N": 2048,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     2048,
+     448
+    ],
+    "src": "data",
+    "off": 173409376,
+    "len": 917504
+   }
+  },
+  "layers.4.linear.a": {
+   "kind": "f32",
+   "N": 16,
+   "K": 2048,
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     16,
+     2048
+    ],
+    "src": "data",
+    "off": 185353376,
+    "len": 131072
+   }
+  },
+  "layers.4.linear.b": {
+   "kind": "f32",
+   "N": 16,
+   "K": 2048,
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     16,
+     2048
+    ],
+    "src": "data",
+    "off": 185484448,
+    "len": 131072
+   }
+  },
+  "layers.4.linear.conv1d": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     4,
+     6144
+    ],
+    "src": "data",
+    "off": 185615520,
+    "len": 98304
+   }
+  },
+  "layers.4.linear.A_log": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     16
+    ],
+    "src": "data",
+    "off": 185353312,
+    "len": 64
+   }
+  },
+  "layers.4.linear.dt_bias": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     16
+    ],
+    "src": "data",
+    "off": 185713824,
+    "len": 64
+   }
+  },
+  "layers.4.linear.norm": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     128
+    ],
+    "src": "data",
+    "off": 185713888,
+    "len": 512
+   }
+  },
+  "layers.4.linear.out_proj": {
+   "kind": "ternary",
+   "N": 2048,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     2048,
+     448
+    ],
+    "src": "data",
+    "off": 185714400,
+    "len": 917504
+   }
+  },
+  "layers.5.input_layernorm": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     2048
+    ],
+    "src": "data",
+    "off": 187549408,
+    "len": 8192
+   }
+  },
+  "layers.5.post_attention_layernorm": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     2048
+    ],
+    "src": "data",
+    "off": 198567648,
+    "len": 8192
+   }
+  },
+  "layers.5.mlp.gate_proj": {
+   "kind": "ternary",
+   "N": 6144,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     6144,
+     448
+    ],
+    "src": "data",
+    "off": 193062624,
+    "len": 2752512
+   }
+  },
+  "layers.5.mlp.up_proj": {
+   "kind": "ternary",
+   "N": 6144,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     6144,
+     448
+    ],
+    "src": "data",
+    "off": 195815136,
+    "len": 2752512
+   }
+  },
+  "layers.5.mlp.down_proj": {
+   "kind": "ternary",
+   "N": 2048,
+   "K": 6144,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     2048,
+     1344
+    ],
+    "src": "data",
+    "off": 190310112,
+    "len": 2752512
+   }
+  },
+  "layers.5.linear.in_qkv": {
+   "kind": "ternary",
+   "N": 6144,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     6144,
+     448
+    ],
+    "src": "data",
+    "off": 187557600,
+    "len": 2752512
+   }
+  },
+  "layers.5.linear.z": {
+   "kind": "ternary",
+   "N": 2048,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     2048,
+     448
+    ],
+    "src": "data",
+    "off": 186631904,
+    "len": 917504
+   }
+  },
+  "layers.5.linear.a": {
+   "kind": "f32",
+   "N": 16,
+   "K": 2048,
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     16,
+     2048
+    ],
+    "src": "data",
+    "off": 198575904,
+    "len": 131072
+   }
+  },
+  "layers.5.linear.b": {
+   "kind": "f32",
+   "N": 16,
+   "K": 2048,
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     16,
+     2048
+    ],
+    "src": "data",
+    "off": 198706976,
+    "len": 131072
+   }
+  },
+  "layers.5.linear.conv1d": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     4,
+     6144
+    ],
+    "src": "data",
+    "off": 198838048,
+    "len": 98304
+   }
+  },
+  "layers.5.linear.A_log": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     16
+    ],
+    "src": "data",
+    "off": 198575840,
+    "len": 64
+   }
+  },
+  "layers.5.linear.dt_bias": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     16
+    ],
+    "src": "data",
+    "off": 198936352,
+    "len": 64
+   }
+  },
+  "layers.5.linear.norm": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     128
+    ],
+    "src": "data",
+    "off": 198936416,
+    "len": 512
+   }
+  },
+  "layers.5.linear.out_proj": {
+   "kind": "ternary",
+   "N": 2048,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     2048,
+     448
+    ],
+    "src": "data",
+    "off": 198936928,
+    "len": 917504
+   }
+  },
+  "layers.6.input_layernorm": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     2048
+    ],
+    "src": "data",
+    "off": 200771936,
+    "len": 8192
+   }
+  },
+  "layers.6.post_attention_layernorm": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     2048
+    ],
+    "src": "data",
+    "off": 211790176,
+    "len": 8192
+   }
+  },
+  "layers.6.mlp.gate_proj": {
+   "kind": "ternary",
+   "N": 6144,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     6144,
+     448
+    ],
+    "src": "data",
+    "off": 206285152,
+    "len": 2752512
+   }
+  },
+  "layers.6.mlp.up_proj": {
+   "kind": "ternary",
+   "N": 6144,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     6144,
+     448
+    ],
+    "src": "data",
+    "off": 209037664,
+    "len": 2752512
+   }
+  },
+  "layers.6.mlp.down_proj": {
+   "kind": "ternary",
+   "N": 2048,
+   "K": 6144,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     2048,
+     1344
+    ],
+    "src": "data",
+    "off": 203532640,
+    "len": 2752512
+   }
+  },
+  "layers.6.linear.in_qkv": {
+   "kind": "ternary",
+   "N": 6144,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     6144,
+     448
+    ],
+    "src": "data",
+    "off": 200780128,
+    "len": 2752512
+   }
+  },
+  "layers.6.linear.z": {
+   "kind": "ternary",
+   "N": 2048,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     2048,
+     448
+    ],
+    "src": "data",
+    "off": 199854432,
+    "len": 917504
+   }
+  },
+  "layers.6.linear.a": {
+   "kind": "f32",
+   "N": 16,
+   "K": 2048,
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     16,
+     2048
+    ],
+    "src": "data",
+    "off": 211798432,
+    "len": 131072
+   }
+  },
+  "layers.6.linear.b": {
+   "kind": "f32",
+   "N": 16,
+   "K": 2048,
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     16,
+     2048
+    ],
+    "src": "data",
+    "off": 211929504,
+    "len": 131072
+   }
+  },
+  "layers.6.linear.conv1d": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     4,
+     6144
+    ],
+    "src": "data",
+    "off": 212060576,
+    "len": 98304
+   }
+  },
+  "layers.6.linear.A_log": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     16
+    ],
+    "src": "data",
+    "off": 211798368,
+    "len": 64
+   }
+  },
+  "layers.6.linear.dt_bias": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     16
+    ],
+    "src": "data",
+    "off": 212158880,
+    "len": 64
+   }
+  },
+  "layers.6.linear.norm": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     128
+    ],
+    "src": "data",
+    "off": 212158944,
+    "len": 512
+   }
+  },
+  "layers.6.linear.out_proj": {
+   "kind": "ternary",
+   "N": 2048,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     2048,
+     448
+    ],
+    "src": "data",
+    "off": 212159456,
+    "len": 917504
+   }
+  },
+  "layers.7.input_layernorm": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     2048
+    ],
+    "src": "data",
+    "off": 213307360,
+    "len": 8192
+   }
+  },
+  "layers.7.post_attention_layernorm": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     2048
+    ],
+    "src": "data",
+    "off": 224556000,
+    "len": 8192
+   }
+  },
+  "layers.7.mlp.gate_proj": {
+   "kind": "ternary",
+   "N": 6144,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     6144,
+     448
+    ],
+    "src": "data",
+    "off": 219050976,
+    "len": 2752512
+   }
+  },
+  "layers.7.mlp.up_proj": {
+   "kind": "ternary",
+   "N": 6144,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     6144,
+     448
+    ],
+    "src": "data",
+    "off": 221803488,
+    "len": 2752512
+   }
+  },
+  "layers.7.mlp.down_proj": {
+   "kind": "ternary",
+   "N": 2048,
+   "K": 6144,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     2048,
+     1344
+    ],
+    "src": "data",
+    "off": 216298464,
+    "len": 2752512
+   }
+  },
+  "layers.7.attn.q_proj": {
+   "kind": "ternary",
+   "N": 4096,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     4096,
+     448
+    ],
+    "src": "data",
+    "off": 214233056,
+    "len": 1835008
+   }
+  },
+  "layers.7.attn.k_proj": {
+   "kind": "ternary",
+   "N": 512,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     512,
+     448
+    ],
+    "src": "data",
+    "off": 213076960,
+    "len": 229376
+   }
+  },
+  "layers.7.attn.v_proj": {
+   "kind": "ternary",
+   "N": 512,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     512,
+     448
+    ],
+    "src": "data",
+    "off": 216069088,
+    "len": 229376
+   }
+  },
+  "layers.7.attn.o_proj": {
+   "kind": "ternary",
+   "N": 2048,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     2048,
+     448
+    ],
+    "src": "data",
+    "off": 213315552,
+    "len": 917504
+   }
+  },
+  "layers.7.attn.q_norm": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     256
+    ],
+    "src": "data",
+    "off": 216068064,
+    "len": 1024
+   }
+  },
+  "layers.7.attn.k_norm": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     256
+    ],
+    "src": "data",
+    "off": 213306336,
+    "len": 1024
+   }
+  },
+  "layers.8.input_layernorm": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     2048
+    ],
+    "src": "data",
+    "off": 225481696,
+    "len": 8192
+   }
+  },
+  "layers.8.post_attention_layernorm": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     2048
+    ],
+    "src": "data",
+    "off": 236499936,
+    "len": 8192
+   }
+  },
+  "layers.8.mlp.gate_proj": {
+   "kind": "ternary",
+   "N": 6144,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     6144,
+     448
+    ],
+    "src": "data",
+    "off": 230994912,
+    "len": 2752512
+   }
+  },
+  "layers.8.mlp.up_proj": {
+   "kind": "ternary",
+   "N": 6144,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     6144,
+     448
+    ],
+    "src": "data",
+    "off": 233747424,
+    "len": 2752512
+   }
+  },
+  "layers.8.mlp.down_proj": {
+   "kind": "ternary",
+   "N": 2048,
+   "K": 6144,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     2048,
+     1344
+    ],
+    "src": "data",
+    "off": 228242400,
+    "len": 2752512
+   }
+  },
+  "layers.8.linear.in_qkv": {
+   "kind": "ternary",
+   "N": 6144,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     6144,
+     448
+    ],
+    "src": "data",
+    "off": 225489888,
+    "len": 2752512
+   }
+  },
+  "layers.8.linear.z": {
+   "kind": "ternary",
+   "N": 2048,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     2048,
+     448
+    ],
+    "src": "data",
+    "off": 224564192,
+    "len": 917504
+   }
+  },
+  "layers.8.linear.a": {
+   "kind": "f32",
+   "N": 16,
+   "K": 2048,
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     16,
+     2048
+    ],
+    "src": "data",
+    "off": 236508192,
+    "len": 131072
+   }
+  },
+  "layers.8.linear.b": {
+   "kind": "f32",
+   "N": 16,
+   "K": 2048,
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     16,
+     2048
+    ],
+    "src": "data",
+    "off": 236639264,
+    "len": 131072
+   }
+  },
+  "layers.8.linear.conv1d": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     4,
+     6144
+    ],
+    "src": "data",
+    "off": 236770336,
+    "len": 98304
+   }
+  },
+  "layers.8.linear.A_log": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     16
+    ],
+    "src": "data",
+    "off": 236508128,
+    "len": 64
+   }
+  },
+  "layers.8.linear.dt_bias": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     16
+    ],
+    "src": "data",
+    "off": 236868640,
+    "len": 64
+   }
+  },
+  "layers.8.linear.norm": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     128
+    ],
+    "src": "data",
+    "off": 236868704,
+    "len": 512
+   }
+  },
+  "layers.8.linear.out_proj": {
+   "kind": "ternary",
+   "N": 2048,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     2048,
+     448
+    ],
+    "src": "data",
+    "off": 236869216,
+    "len": 917504
+   }
+  },
+  "layers.9.input_layernorm": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     2048
+    ],
+    "src": "data",
+    "off": 238704224,
+    "len": 8192
+   }
+  },
+  "layers.9.post_attention_layernorm": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     2048
+    ],
+    "src": "data",
+    "off": 249722464,
+    "len": 8192
+   }
+  },
+  "layers.9.mlp.gate_proj": {
+   "kind": "ternary",
+   "N": 6144,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     6144,
+     448
+    ],
+    "src": "data",
+    "off": 244217440,
+    "len": 2752512
+   }
+  },
+  "layers.9.mlp.up_proj": {
+   "kind": "ternary",
+   "N": 6144,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     6144,
+     448
+    ],
+    "src": "data",
+    "off": 246969952,
+    "len": 2752512
+   }
+  },
+  "layers.9.mlp.down_proj": {
+   "kind": "ternary",
+   "N": 2048,
+   "K": 6144,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     2048,
+     1344
+    ],
+    "src": "data",
+    "off": 241464928,
+    "len": 2752512
+   }
+  },
+  "layers.9.linear.in_qkv": {
+   "kind": "ternary",
+   "N": 6144,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     6144,
+     448
+    ],
+    "src": "data",
+    "off": 238712416,
+    "len": 2752512
+   }
+  },
+  "layers.9.linear.z": {
+   "kind": "ternary",
+   "N": 2048,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     2048,
+     448
+    ],
+    "src": "data",
+    "off": 237786720,
+    "len": 917504
+   }
+  },
+  "layers.9.linear.a": {
+   "kind": "f32",
+   "N": 16,
+   "K": 2048,
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     16,
+     2048
+    ],
+    "src": "data",
+    "off": 249730720,
+    "len": 131072
+   }
+  },
+  "layers.9.linear.b": {
+   "kind": "f32",
+   "N": 16,
+   "K": 2048,
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     16,
+     2048
+    ],
+    "src": "data",
+    "off": 249861792,
+    "len": 131072
+   }
+  },
+  "layers.9.linear.conv1d": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     4,
+     6144
+    ],
+    "src": "data",
+    "off": 249992864,
+    "len": 98304
+   }
+  },
+  "layers.9.linear.A_log": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     16
+    ],
+    "src": "data",
+    "off": 249730656,
+    "len": 64
+   }
+  },
+  "layers.9.linear.dt_bias": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     16
+    ],
+    "src": "data",
+    "off": 250091168,
+    "len": 64
+   }
+  },
+  "layers.9.linear.norm": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     128
+    ],
+    "src": "data",
+    "off": 250091232,
+    "len": 512
+   }
+  },
+  "layers.9.linear.out_proj": {
+   "kind": "ternary",
+   "N": 2048,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     2048,
+     448
+    ],
+    "src": "data",
+    "off": 250091744,
+    "len": 917504
+   }
+  },
+  "layers.10.input_layernorm": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     2048
+    ],
+    "src": "data",
+    "off": 251926752,
+    "len": 8192
+   }
+  },
+  "layers.10.post_attention_layernorm": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     2048
+    ],
+    "src": "data",
+    "off": 262944992,
+    "len": 8192
+   }
+  },
+  "layers.10.mlp.gate_proj": {
+   "kind": "ternary",
+   "N": 6144,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     6144,
+     448
+    ],
+    "src": "data",
+    "off": 257439968,
+    "len": 2752512
+   }
+  },
+  "layers.10.mlp.up_proj": {
+   "kind": "ternary",
+   "N": 6144,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     6144,
+     448
+    ],
+    "src": "data",
+    "off": 260192480,
+    "len": 2752512
+   }
+  },
+  "layers.10.mlp.down_proj": {
+   "kind": "ternary",
+   "N": 2048,
+   "K": 6144,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     2048,
+     1344
+    ],
+    "src": "data",
+    "off": 254687456,
+    "len": 2752512
+   }
+  },
+  "layers.10.linear.in_qkv": {
+   "kind": "ternary",
+   "N": 6144,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     6144,
+     448
+    ],
+    "src": "data",
+    "off": 251934944,
+    "len": 2752512
+   }
+  },
+  "layers.10.linear.z": {
+   "kind": "ternary",
+   "N": 2048,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     2048,
+     448
+    ],
+    "src": "data",
+    "off": 251009248,
+    "len": 917504
+   }
+  },
+  "layers.10.linear.a": {
+   "kind": "f32",
+   "N": 16,
+   "K": 2048,
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     16,
+     2048
+    ],
+    "src": "data",
+    "off": 262953248,
+    "len": 131072
+   }
+  },
+  "layers.10.linear.b": {
+   "kind": "f32",
+   "N": 16,
+   "K": 2048,
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     16,
+     2048
+    ],
+    "src": "data",
+    "off": 263084320,
+    "len": 131072
+   }
+  },
+  "layers.10.linear.conv1d": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     4,
+     6144
+    ],
+    "src": "data",
+    "off": 263215392,
+    "len": 98304
+   }
+  },
+  "layers.10.linear.A_log": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     16
+    ],
+    "src": "data",
+    "off": 262953184,
+    "len": 64
+   }
+  },
+  "layers.10.linear.dt_bias": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     16
+    ],
+    "src": "data",
+    "off": 263313696,
+    "len": 64
+   }
+  },
+  "layers.10.linear.norm": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     128
+    ],
+    "src": "data",
+    "off": 263313760,
+    "len": 512
+   }
+  },
+  "layers.10.linear.out_proj": {
+   "kind": "ternary",
+   "N": 2048,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     2048,
+     448
+    ],
+    "src": "data",
+    "off": 263314272,
+    "len": 917504
+   }
+  },
+  "layers.11.input_layernorm": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     2048
+    ],
+    "src": "data",
+    "off": 264462176,
+    "len": 8192
+   }
+  },
+  "layers.11.post_attention_layernorm": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     2048
+    ],
+    "src": "data",
+    "off": 275710816,
+    "len": 8192
+   }
+  },
+  "layers.11.mlp.gate_proj": {
+   "kind": "ternary",
+   "N": 6144,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     6144,
+     448
+    ],
+    "src": "data",
+    "off": 270205792,
+    "len": 2752512
+   }
+  },
+  "layers.11.mlp.up_proj": {
+   "kind": "ternary",
+   "N": 6144,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     6144,
+     448
+    ],
+    "src": "data",
+    "off": 272958304,
+    "len": 2752512
+   }
+  },
+  "layers.11.mlp.down_proj": {
+   "kind": "ternary",
+   "N": 2048,
+   "K": 6144,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     2048,
+     1344
+    ],
+    "src": "data",
+    "off": 267453280,
+    "len": 2752512
+   }
+  },
+  "layers.11.attn.q_proj": {
+   "kind": "ternary",
+   "N": 4096,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     4096,
+     448
+    ],
+    "src": "data",
+    "off": 265387872,
+    "len": 1835008
+   }
+  },
+  "layers.11.attn.k_proj": {
+   "kind": "ternary",
+   "N": 512,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     512,
+     448
+    ],
+    "src": "data",
+    "off": 264231776,
+    "len": 229376
+   }
+  },
+  "layers.11.attn.v_proj": {
+   "kind": "ternary",
+   "N": 512,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     512,
+     448
+    ],
+    "src": "data",
+    "off": 267223904,
+    "len": 229376
+   }
+  },
+  "layers.11.attn.o_proj": {
+   "kind": "ternary",
+   "N": 2048,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     2048,
+     448
+    ],
+    "src": "data",
+    "off": 264470368,
+    "len": 917504
+   }
+  },
+  "layers.11.attn.q_norm": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     256
+    ],
+    "src": "data",
+    "off": 267222880,
+    "len": 1024
+   }
+  },
+  "layers.11.attn.k_norm": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     256
+    ],
+    "src": "data",
+    "off": 264461152,
+    "len": 1024
+   }
+  },
+  "layers.12.input_layernorm": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     2048
+    ],
+    "src": "data",
+    "off": 276636512,
+    "len": 8192
+   }
+  },
+  "layers.12.post_attention_layernorm": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     2048
+    ],
+    "src": "data",
+    "off": 287654752,
+    "len": 8192
+   }
+  },
+  "layers.12.mlp.gate_proj": {
+   "kind": "ternary",
+   "N": 6144,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     6144,
+     448
+    ],
+    "src": "data",
+    "off": 282149728,
+    "len": 2752512
+   }
+  },
+  "layers.12.mlp.up_proj": {
+   "kind": "ternary",
+   "N": 6144,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     6144,
+     448
+    ],
+    "src": "data",
+    "off": 284902240,
+    "len": 2752512
+   }
+  },
+  "layers.12.mlp.down_proj": {
+   "kind": "ternary",
+   "N": 2048,
+   "K": 6144,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     2048,
+     1344
+    ],
+    "src": "data",
+    "off": 279397216,
+    "len": 2752512
+   }
+  },
+  "layers.12.linear.in_qkv": {
+   "kind": "ternary",
+   "N": 6144,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     6144,
+     448
+    ],
+    "src": "data",
+    "off": 276644704,
+    "len": 2752512
+   }
+  },
+  "layers.12.linear.z": {
+   "kind": "ternary",
+   "N": 2048,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     2048,
+     448
+    ],
+    "src": "data",
+    "off": 275719008,
+    "len": 917504
+   }
+  },
+  "layers.12.linear.a": {
+   "kind": "f32",
+   "N": 16,
+   "K": 2048,
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     16,
+     2048
+    ],
+    "src": "data",
+    "off": 287663008,
+    "len": 131072
+   }
+  },
+  "layers.12.linear.b": {
+   "kind": "f32",
+   "N": 16,
+   "K": 2048,
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     16,
+     2048
+    ],
+    "src": "data",
+    "off": 287794080,
+    "len": 131072
+   }
+  },
+  "layers.12.linear.conv1d": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     4,
+     6144
+    ],
+    "src": "data",
+    "off": 287925152,
+    "len": 98304
+   }
+  },
+  "layers.12.linear.A_log": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     16
+    ],
+    "src": "data",
+    "off": 287662944,
+    "len": 64
+   }
+  },
+  "layers.12.linear.dt_bias": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     16
+    ],
+    "src": "data",
+    "off": 288023456,
+    "len": 64
+   }
+  },
+  "layers.12.linear.norm": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     128
+    ],
+    "src": "data",
+    "off": 288023520,
+    "len": 512
+   }
+  },
+  "layers.12.linear.out_proj": {
+   "kind": "ternary",
+   "N": 2048,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     2048,
+     448
+    ],
+    "src": "data",
+    "off": 288024032,
+    "len": 917504
+   }
+  },
+  "layers.13.input_layernorm": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     2048
+    ],
+    "src": "data",
+    "off": 289859040,
+    "len": 8192
+   }
+  },
+  "layers.13.post_attention_layernorm": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     2048
+    ],
+    "src": "data",
+    "off": 300877280,
+    "len": 8192
+   }
+  },
+  "layers.13.mlp.gate_proj": {
+   "kind": "ternary",
+   "N": 6144,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     6144,
+     448
+    ],
+    "src": "data",
+    "off": 295372256,
+    "len": 2752512
+   }
+  },
+  "layers.13.mlp.up_proj": {
+   "kind": "ternary",
+   "N": 6144,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     6144,
+     448
+    ],
+    "src": "data",
+    "off": 298124768,
+    "len": 2752512
+   }
+  },
+  "layers.13.mlp.down_proj": {
+   "kind": "ternary",
+   "N": 2048,
+   "K": 6144,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     2048,
+     1344
+    ],
+    "src": "data",
+    "off": 292619744,
+    "len": 2752512
+   }
+  },
+  "layers.13.linear.in_qkv": {
+   "kind": "ternary",
+   "N": 6144,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     6144,
+     448
+    ],
+    "src": "data",
+    "off": 289867232,
+    "len": 2752512
+   }
+  },
+  "layers.13.linear.z": {
+   "kind": "ternary",
+   "N": 2048,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     2048,
+     448
+    ],
+    "src": "data",
+    "off": 288941536,
+    "len": 917504
+   }
+  },
+  "layers.13.linear.a": {
+   "kind": "f32",
+   "N": 16,
+   "K": 2048,
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     16,
+     2048
+    ],
+    "src": "data",
+    "off": 300885536,
+    "len": 131072
+   }
+  },
+  "layers.13.linear.b": {
+   "kind": "f32",
+   "N": 16,
+   "K": 2048,
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     16,
+     2048
+    ],
+    "src": "data",
+    "off": 301016608,
+    "len": 131072
+   }
+  },
+  "layers.13.linear.conv1d": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     4,
+     6144
+    ],
+    "src": "data",
+    "off": 301147680,
+    "len": 98304
+   }
+  },
+  "layers.13.linear.A_log": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     16
+    ],
+    "src": "data",
+    "off": 300885472,
+    "len": 64
+   }
+  },
+  "layers.13.linear.dt_bias": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     16
+    ],
+    "src": "data",
+    "off": 301245984,
+    "len": 64
+   }
+  },
+  "layers.13.linear.norm": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     128
+    ],
+    "src": "data",
+    "off": 301246048,
+    "len": 512
+   }
+  },
+  "layers.13.linear.out_proj": {
+   "kind": "ternary",
+   "N": 2048,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     2048,
+     448
+    ],
+    "src": "data",
+    "off": 301246560,
+    "len": 917504
+   }
+  },
+  "layers.14.input_layernorm": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     2048
+    ],
+    "src": "data",
+    "off": 303081568,
+    "len": 8192
+   }
+  },
+  "layers.14.post_attention_layernorm": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     2048
+    ],
+    "src": "data",
+    "off": 314099808,
+    "len": 8192
+   }
+  },
+  "layers.14.mlp.gate_proj": {
+   "kind": "ternary",
+   "N": 6144,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     6144,
+     448
+    ],
+    "src": "data",
+    "off": 308594784,
+    "len": 2752512
+   }
+  },
+  "layers.14.mlp.up_proj": {
+   "kind": "ternary",
+   "N": 6144,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     6144,
+     448
+    ],
+    "src": "data",
+    "off": 311347296,
+    "len": 2752512
+   }
+  },
+  "layers.14.mlp.down_proj": {
+   "kind": "ternary",
+   "N": 2048,
+   "K": 6144,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     2048,
+     1344
+    ],
+    "src": "data",
+    "off": 305842272,
+    "len": 2752512
+   }
+  },
+  "layers.14.linear.in_qkv": {
+   "kind": "ternary",
+   "N": 6144,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     6144,
+     448
+    ],
+    "src": "data",
+    "off": 303089760,
+    "len": 2752512
+   }
+  },
+  "layers.14.linear.z": {
+   "kind": "ternary",
+   "N": 2048,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     2048,
+     448
+    ],
+    "src": "data",
+    "off": 302164064,
+    "len": 917504
+   }
+  },
+  "layers.14.linear.a": {
+   "kind": "f32",
+   "N": 16,
+   "K": 2048,
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     16,
+     2048
+    ],
+    "src": "data",
+    "off": 314108064,
+    "len": 131072
+   }
+  },
+  "layers.14.linear.b": {
+   "kind": "f32",
+   "N": 16,
+   "K": 2048,
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     16,
+     2048
+    ],
+    "src": "data",
+    "off": 314239136,
+    "len": 131072
+   }
+  },
+  "layers.14.linear.conv1d": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     4,
+     6144
+    ],
+    "src": "data",
+    "off": 314370208,
+    "len": 98304
+   }
+  },
+  "layers.14.linear.A_log": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     16
+    ],
+    "src": "data",
+    "off": 314108000,
+    "len": 64
+   }
+  },
+  "layers.14.linear.dt_bias": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     16
+    ],
+    "src": "data",
+    "off": 314468512,
+    "len": 64
+   }
+  },
+  "layers.14.linear.norm": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     128
+    ],
+    "src": "data",
+    "off": 314468576,
+    "len": 512
+   }
+  },
+  "layers.14.linear.out_proj": {
+   "kind": "ternary",
+   "N": 2048,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     2048,
+     448
+    ],
+    "src": "data",
+    "off": 314469088,
+    "len": 917504
+   }
+  },
+  "layers.15.input_layernorm": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     2048
+    ],
+    "src": "data",
+    "off": 315616992,
+    "len": 8192
+   }
+  },
+  "layers.15.post_attention_layernorm": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     2048
+    ],
+    "src": "data",
+    "off": 326865632,
+    "len": 8192
+   }
+  },
+  "layers.15.mlp.gate_proj": {
+   "kind": "ternary",
+   "N": 6144,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     6144,
+     448
+    ],
+    "src": "data",
+    "off": 321360608,
+    "len": 2752512
+   }
+  },
+  "layers.15.mlp.up_proj": {
+   "kind": "ternary",
+   "N": 6144,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     6144,
+     448
+    ],
+    "src": "data",
+    "off": 324113120,
+    "len": 2752512
+   }
+  },
+  "layers.15.mlp.down_proj": {
+   "kind": "ternary",
+   "N": 2048,
+   "K": 6144,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     2048,
+     1344
+    ],
+    "src": "data",
+    "off": 318608096,
+    "len": 2752512
+   }
+  },
+  "layers.15.attn.q_proj": {
+   "kind": "ternary",
+   "N": 4096,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     4096,
+     448
+    ],
+    "src": "data",
+    "off": 316542688,
+    "len": 1835008
+   }
+  },
+  "layers.15.attn.k_proj": {
+   "kind": "ternary",
+   "N": 512,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     512,
+     448
+    ],
+    "src": "data",
+    "off": 315386592,
+    "len": 229376
+   }
+  },
+  "layers.15.attn.v_proj": {
+   "kind": "ternary",
+   "N": 512,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     512,
+     448
+    ],
+    "src": "data",
+    "off": 318378720,
+    "len": 229376
+   }
+  },
+  "layers.15.attn.o_proj": {
+   "kind": "ternary",
+   "N": 2048,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     2048,
+     448
+    ],
+    "src": "data",
+    "off": 315625184,
+    "len": 917504
+   }
+  },
+  "layers.15.attn.q_norm": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     256
+    ],
+    "src": "data",
+    "off": 318377696,
+    "len": 1024
+   }
+  },
+  "layers.15.attn.k_norm": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     256
+    ],
+    "src": "data",
+    "off": 315615968,
+    "len": 1024
+   }
+  },
+  "layers.16.input_layernorm": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     2048
+    ],
+    "src": "data",
+    "off": 327791328,
+    "len": 8192
+   }
+  },
+  "layers.16.post_attention_layernorm": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     2048
+    ],
+    "src": "data",
+    "off": 338809568,
+    "len": 8192
+   }
+  },
+  "layers.16.mlp.gate_proj": {
+   "kind": "ternary",
+   "N": 6144,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     6144,
+     448
+    ],
+    "src": "data",
+    "off": 333304544,
+    "len": 2752512
+   }
+  },
+  "layers.16.mlp.up_proj": {
+   "kind": "ternary",
+   "N": 6144,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     6144,
+     448
+    ],
+    "src": "data",
+    "off": 336057056,
+    "len": 2752512
+   }
+  },
+  "layers.16.mlp.down_proj": {
+   "kind": "ternary",
+   "N": 2048,
+   "K": 6144,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     2048,
+     1344
+    ],
+    "src": "data",
+    "off": 330552032,
+    "len": 2752512
+   }
+  },
+  "layers.16.linear.in_qkv": {
+   "kind": "ternary",
+   "N": 6144,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     6144,
+     448
+    ],
+    "src": "data",
+    "off": 327799520,
+    "len": 2752512
+   }
+  },
+  "layers.16.linear.z": {
+   "kind": "ternary",
+   "N": 2048,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     2048,
+     448
+    ],
+    "src": "data",
+    "off": 326873824,
+    "len": 917504
+   }
+  },
+  "layers.16.linear.a": {
+   "kind": "f32",
+   "N": 16,
+   "K": 2048,
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     16,
+     2048
+    ],
+    "src": "data",
+    "off": 338817824,
+    "len": 131072
+   }
+  },
+  "layers.16.linear.b": {
+   "kind": "f32",
+   "N": 16,
+   "K": 2048,
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     16,
+     2048
+    ],
+    "src": "data",
+    "off": 338948896,
+    "len": 131072
+   }
+  },
+  "layers.16.linear.conv1d": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     4,
+     6144
+    ],
+    "src": "data",
+    "off": 339079968,
+    "len": 98304
+   }
+  },
+  "layers.16.linear.A_log": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     16
+    ],
+    "src": "data",
+    "off": 338817760,
+    "len": 64
+   }
+  },
+  "layers.16.linear.dt_bias": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     16
+    ],
+    "src": "data",
+    "off": 339178272,
+    "len": 64
+   }
+  },
+  "layers.16.linear.norm": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     128
+    ],
+    "src": "data",
+    "off": 339178336,
+    "len": 512
+   }
+  },
+  "layers.16.linear.out_proj": {
+   "kind": "ternary",
+   "N": 2048,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     2048,
+     448
+    ],
+    "src": "data",
+    "off": 339178848,
+    "len": 917504
+   }
+  },
+  "layers.17.input_layernorm": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     2048
+    ],
+    "src": "data",
+    "off": 341013856,
+    "len": 8192
+   }
+  },
+  "layers.17.post_attention_layernorm": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     2048
+    ],
+    "src": "data",
+    "off": 352032096,
+    "len": 8192
+   }
+  },
+  "layers.17.mlp.gate_proj": {
+   "kind": "ternary",
+   "N": 6144,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     6144,
+     448
+    ],
+    "src": "data",
+    "off": 346527072,
+    "len": 2752512
+   }
+  },
+  "layers.17.mlp.up_proj": {
+   "kind": "ternary",
+   "N": 6144,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     6144,
+     448
+    ],
+    "src": "data",
+    "off": 349279584,
+    "len": 2752512
+   }
+  },
+  "layers.17.mlp.down_proj": {
+   "kind": "ternary",
+   "N": 2048,
+   "K": 6144,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     2048,
+     1344
+    ],
+    "src": "data",
+    "off": 343774560,
+    "len": 2752512
+   }
+  },
+  "layers.17.linear.in_qkv": {
+   "kind": "ternary",
+   "N": 6144,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     6144,
+     448
+    ],
+    "src": "data",
+    "off": 341022048,
+    "len": 2752512
+   }
+  },
+  "layers.17.linear.z": {
+   "kind": "ternary",
+   "N": 2048,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     2048,
+     448
+    ],
+    "src": "data",
+    "off": 340096352,
+    "len": 917504
+   }
+  },
+  "layers.17.linear.a": {
+   "kind": "f32",
+   "N": 16,
+   "K": 2048,
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     16,
+     2048
+    ],
+    "src": "data",
+    "off": 352040352,
+    "len": 131072
+   }
+  },
+  "layers.17.linear.b": {
+   "kind": "f32",
+   "N": 16,
+   "K": 2048,
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     16,
+     2048
+    ],
+    "src": "data",
+    "off": 352171424,
+    "len": 131072
+   }
+  },
+  "layers.17.linear.conv1d": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     4,
+     6144
+    ],
+    "src": "data",
+    "off": 352302496,
+    "len": 98304
+   }
+  },
+  "layers.17.linear.A_log": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     16
+    ],
+    "src": "data",
+    "off": 352040288,
+    "len": 64
+   }
+  },
+  "layers.17.linear.dt_bias": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     16
+    ],
+    "src": "data",
+    "off": 352400800,
+    "len": 64
+   }
+  },
+  "layers.17.linear.norm": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     128
+    ],
+    "src": "data",
+    "off": 352400864,
+    "len": 512
+   }
+  },
+  "layers.17.linear.out_proj": {
+   "kind": "ternary",
+   "N": 2048,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     2048,
+     448
+    ],
+    "src": "data",
+    "off": 352401376,
+    "len": 917504
+   }
+  },
+  "layers.18.input_layernorm": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     2048
+    ],
+    "src": "data",
+    "off": 354236384,
+    "len": 8192
+   }
+  },
+  "layers.18.post_attention_layernorm": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     2048
+    ],
+    "src": "data",
+    "off": 365254624,
+    "len": 8192
+   }
+  },
+  "layers.18.mlp.gate_proj": {
+   "kind": "ternary",
+   "N": 6144,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     6144,
+     448
+    ],
+    "src": "data",
+    "off": 359749600,
+    "len": 2752512
+   }
+  },
+  "layers.18.mlp.up_proj": {
+   "kind": "ternary",
+   "N": 6144,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     6144,
+     448
+    ],
+    "src": "data",
+    "off": 362502112,
+    "len": 2752512
+   }
+  },
+  "layers.18.mlp.down_proj": {
+   "kind": "ternary",
+   "N": 2048,
+   "K": 6144,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     2048,
+     1344
+    ],
+    "src": "data",
+    "off": 356997088,
+    "len": 2752512
+   }
+  },
+  "layers.18.linear.in_qkv": {
+   "kind": "ternary",
+   "N": 6144,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     6144,
+     448
+    ],
+    "src": "data",
+    "off": 354244576,
+    "len": 2752512
+   }
+  },
+  "layers.18.linear.z": {
+   "kind": "ternary",
+   "N": 2048,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     2048,
+     448
+    ],
+    "src": "data",
+    "off": 353318880,
+    "len": 917504
+   }
+  },
+  "layers.18.linear.a": {
+   "kind": "f32",
+   "N": 16,
+   "K": 2048,
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     16,
+     2048
+    ],
+    "src": "data",
+    "off": 365262880,
+    "len": 131072
+   }
+  },
+  "layers.18.linear.b": {
+   "kind": "f32",
+   "N": 16,
+   "K": 2048,
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     16,
+     2048
+    ],
+    "src": "data",
+    "off": 365393952,
+    "len": 131072
+   }
+  },
+  "layers.18.linear.conv1d": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     4,
+     6144
+    ],
+    "src": "data",
+    "off": 365525024,
+    "len": 98304
+   }
+  },
+  "layers.18.linear.A_log": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     16
+    ],
+    "src": "data",
+    "off": 365262816,
+    "len": 64
+   }
+  },
+  "layers.18.linear.dt_bias": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     16
+    ],
+    "src": "data",
+    "off": 365623328,
+    "len": 64
+   }
+  },
+  "layers.18.linear.norm": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     128
+    ],
+    "src": "data",
+    "off": 365623392,
+    "len": 512
+   }
+  },
+  "layers.18.linear.out_proj": {
+   "kind": "ternary",
+   "N": 2048,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     2048,
+     448
+    ],
+    "src": "data",
+    "off": 365623904,
+    "len": 917504
+   }
+  },
+  "layers.19.input_layernorm": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     2048
+    ],
+    "src": "data",
+    "off": 366771808,
+    "len": 8192
+   }
+  },
+  "layers.19.post_attention_layernorm": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     2048
+    ],
+    "src": "data",
+    "off": 378020448,
+    "len": 8192
+   }
+  },
+  "layers.19.mlp.gate_proj": {
+   "kind": "ternary",
+   "N": 6144,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     6144,
+     448
+    ],
+    "src": "data",
+    "off": 372515424,
+    "len": 2752512
+   }
+  },
+  "layers.19.mlp.up_proj": {
+   "kind": "ternary",
+   "N": 6144,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     6144,
+     448
+    ],
+    "src": "data",
+    "off": 375267936,
+    "len": 2752512
+   }
+  },
+  "layers.19.mlp.down_proj": {
+   "kind": "ternary",
+   "N": 2048,
+   "K": 6144,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     2048,
+     1344
+    ],
+    "src": "data",
+    "off": 369762912,
+    "len": 2752512
+   }
+  },
+  "layers.19.attn.q_proj": {
+   "kind": "ternary",
+   "N": 4096,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     4096,
+     448
+    ],
+    "src": "data",
+    "off": 367697504,
+    "len": 1835008
+   }
+  },
+  "layers.19.attn.k_proj": {
+   "kind": "ternary",
+   "N": 512,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     512,
+     448
+    ],
+    "src": "data",
+    "off": 366541408,
+    "len": 229376
+   }
+  },
+  "layers.19.attn.v_proj": {
+   "kind": "ternary",
+   "N": 512,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     512,
+     448
+    ],
+    "src": "data",
+    "off": 369533536,
+    "len": 229376
+   }
+  },
+  "layers.19.attn.o_proj": {
+   "kind": "ternary",
+   "N": 2048,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     2048,
+     448
+    ],
+    "src": "data",
+    "off": 366780000,
+    "len": 917504
+   }
+  },
+  "layers.19.attn.q_norm": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     256
+    ],
+    "src": "data",
+    "off": 369532512,
+    "len": 1024
+   }
+  },
+  "layers.19.attn.k_norm": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     256
+    ],
+    "src": "data",
+    "off": 366770784,
+    "len": 1024
+   }
+  },
+  "layers.20.input_layernorm": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     2048
+    ],
+    "src": "data",
+    "off": 378946144,
+    "len": 8192
+   }
+  },
+  "layers.20.post_attention_layernorm": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     2048
+    ],
+    "src": "data",
+    "off": 389964384,
+    "len": 8192
+   }
+  },
+  "layers.20.mlp.gate_proj": {
+   "kind": "ternary",
+   "N": 6144,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     6144,
+     448
+    ],
+    "src": "data",
+    "off": 384459360,
+    "len": 2752512
+   }
+  },
+  "layers.20.mlp.up_proj": {
+   "kind": "ternary",
+   "N": 6144,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     6144,
+     448
+    ],
+    "src": "data",
+    "off": 387211872,
+    "len": 2752512
+   }
+  },
+  "layers.20.mlp.down_proj": {
+   "kind": "ternary",
+   "N": 2048,
+   "K": 6144,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     2048,
+     1344
+    ],
+    "src": "data",
+    "off": 381706848,
+    "len": 2752512
+   }
+  },
+  "layers.20.linear.in_qkv": {
+   "kind": "ternary",
+   "N": 6144,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     6144,
+     448
+    ],
+    "src": "data",
+    "off": 378954336,
+    "len": 2752512
+   }
+  },
+  "layers.20.linear.z": {
+   "kind": "ternary",
+   "N": 2048,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     2048,
+     448
+    ],
+    "src": "data",
+    "off": 378028640,
+    "len": 917504
+   }
+  },
+  "layers.20.linear.a": {
+   "kind": "f32",
+   "N": 16,
+   "K": 2048,
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     16,
+     2048
+    ],
+    "src": "data",
+    "off": 389972640,
+    "len": 131072
+   }
+  },
+  "layers.20.linear.b": {
+   "kind": "f32",
+   "N": 16,
+   "K": 2048,
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     16,
+     2048
+    ],
+    "src": "data",
+    "off": 390103712,
+    "len": 131072
+   }
+  },
+  "layers.20.linear.conv1d": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     4,
+     6144
+    ],
+    "src": "data",
+    "off": 390234784,
+    "len": 98304
+   }
+  },
+  "layers.20.linear.A_log": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     16
+    ],
+    "src": "data",
+    "off": 389972576,
+    "len": 64
+   }
+  },
+  "layers.20.linear.dt_bias": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     16
+    ],
+    "src": "data",
+    "off": 390333088,
+    "len": 64
+   }
+  },
+  "layers.20.linear.norm": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     128
+    ],
+    "src": "data",
+    "off": 390333152,
+    "len": 512
+   }
+  },
+  "layers.20.linear.out_proj": {
+   "kind": "ternary",
+   "N": 2048,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     2048,
+     448
+    ],
+    "src": "data",
+    "off": 390333664,
+    "len": 917504
+   }
+  },
+  "layers.21.input_layernorm": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     2048
+    ],
+    "src": "data",
+    "off": 392168672,
+    "len": 8192
+   }
+  },
+  "layers.21.post_attention_layernorm": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     2048
+    ],
+    "src": "data",
+    "off": 403186912,
+    "len": 8192
+   }
+  },
+  "layers.21.mlp.gate_proj": {
+   "kind": "ternary",
+   "N": 6144,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     6144,
+     448
+    ],
+    "src": "data",
+    "off": 397681888,
+    "len": 2752512
+   }
+  },
+  "layers.21.mlp.up_proj": {
+   "kind": "ternary",
+   "N": 6144,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     6144,
+     448
+    ],
+    "src": "data",
+    "off": 400434400,
+    "len": 2752512
+   }
+  },
+  "layers.21.mlp.down_proj": {
+   "kind": "ternary",
+   "N": 2048,
+   "K": 6144,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     2048,
+     1344
+    ],
+    "src": "data",
+    "off": 394929376,
+    "len": 2752512
+   }
+  },
+  "layers.21.linear.in_qkv": {
+   "kind": "ternary",
+   "N": 6144,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     6144,
+     448
+    ],
+    "src": "data",
+    "off": 392176864,
+    "len": 2752512
+   }
+  },
+  "layers.21.linear.z": {
+   "kind": "ternary",
+   "N": 2048,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     2048,
+     448
+    ],
+    "src": "data",
+    "off": 391251168,
+    "len": 917504
+   }
+  },
+  "layers.21.linear.a": {
+   "kind": "f32",
+   "N": 16,
+   "K": 2048,
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     16,
+     2048
+    ],
+    "src": "data",
+    "off": 403195168,
+    "len": 131072
+   }
+  },
+  "layers.21.linear.b": {
+   "kind": "f32",
+   "N": 16,
+   "K": 2048,
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     16,
+     2048
+    ],
+    "src": "data",
+    "off": 403326240,
+    "len": 131072
+   }
+  },
+  "layers.21.linear.conv1d": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     4,
+     6144
+    ],
+    "src": "data",
+    "off": 403457312,
+    "len": 98304
+   }
+  },
+  "layers.21.linear.A_log": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     16
+    ],
+    "src": "data",
+    "off": 403195104,
+    "len": 64
+   }
+  },
+  "layers.21.linear.dt_bias": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     16
+    ],
+    "src": "data",
+    "off": 403555616,
+    "len": 64
+   }
+  },
+  "layers.21.linear.norm": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     128
+    ],
+    "src": "data",
+    "off": 403555680,
+    "len": 512
+   }
+  },
+  "layers.21.linear.out_proj": {
+   "kind": "ternary",
+   "N": 2048,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     2048,
+     448
+    ],
+    "src": "data",
+    "off": 403556192,
+    "len": 917504
+   }
+  },
+  "layers.22.input_layernorm": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     2048
+    ],
+    "src": "data",
+    "off": 405391200,
+    "len": 8192
+   }
+  },
+  "layers.22.post_attention_layernorm": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     2048
+    ],
+    "src": "data",
+    "off": 416409440,
+    "len": 8192
+   }
+  },
+  "layers.22.mlp.gate_proj": {
+   "kind": "ternary",
+   "N": 6144,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     6144,
+     448
+    ],
+    "src": "data",
+    "off": 410904416,
+    "len": 2752512
+   }
+  },
+  "layers.22.mlp.up_proj": {
+   "kind": "ternary",
+   "N": 6144,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     6144,
+     448
+    ],
+    "src": "data",
+    "off": 413656928,
+    "len": 2752512
+   }
+  },
+  "layers.22.mlp.down_proj": {
+   "kind": "ternary",
+   "N": 2048,
+   "K": 6144,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     2048,
+     1344
+    ],
+    "src": "data",
+    "off": 408151904,
+    "len": 2752512
+   }
+  },
+  "layers.22.linear.in_qkv": {
+   "kind": "ternary",
+   "N": 6144,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     6144,
+     448
+    ],
+    "src": "data",
+    "off": 405399392,
+    "len": 2752512
+   }
+  },
+  "layers.22.linear.z": {
+   "kind": "ternary",
+   "N": 2048,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     2048,
+     448
+    ],
+    "src": "data",
+    "off": 404473696,
+    "len": 917504
+   }
+  },
+  "layers.22.linear.a": {
+   "kind": "f32",
+   "N": 16,
+   "K": 2048,
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     16,
+     2048
+    ],
+    "src": "data",
+    "off": 416417696,
+    "len": 131072
+   }
+  },
+  "layers.22.linear.b": {
+   "kind": "f32",
+   "N": 16,
+   "K": 2048,
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     16,
+     2048
+    ],
+    "src": "data",
+    "off": 416548768,
+    "len": 131072
+   }
+  },
+  "layers.22.linear.conv1d": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     4,
+     6144
+    ],
+    "src": "data",
+    "off": 416679840,
+    "len": 98304
+   }
+  },
+  "layers.22.linear.A_log": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     16
+    ],
+    "src": "data",
+    "off": 416417632,
+    "len": 64
+   }
+  },
+  "layers.22.linear.dt_bias": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     16
+    ],
+    "src": "data",
+    "off": 416778144,
+    "len": 64
+   }
+  },
+  "layers.22.linear.norm": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     128
+    ],
+    "src": "data",
+    "off": 416778208,
+    "len": 512
+   }
+  },
+  "layers.22.linear.out_proj": {
+   "kind": "ternary",
+   "N": 2048,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     2048,
+     448
+    ],
+    "src": "data",
+    "off": 416778720,
+    "len": 917504
+   }
+  },
+  "layers.23.input_layernorm": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     2048
+    ],
+    "src": "data",
+    "off": 417926624,
+    "len": 8192
+   }
+  },
+  "layers.23.post_attention_layernorm": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     2048
+    ],
+    "src": "data",
+    "off": 429175264,
+    "len": 8192
+   }
+  },
+  "layers.23.mlp.gate_proj": {
+   "kind": "ternary",
+   "N": 6144,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     6144,
+     448
+    ],
+    "src": "data",
+    "off": 423670240,
+    "len": 2752512
+   }
+  },
+  "layers.23.mlp.up_proj": {
+   "kind": "ternary",
+   "N": 6144,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     6144,
+     448
+    ],
+    "src": "data",
+    "off": 426422752,
+    "len": 2752512
+   }
+  },
+  "layers.23.mlp.down_proj": {
+   "kind": "ternary",
+   "N": 2048,
+   "K": 6144,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     2048,
+     1344
+    ],
+    "src": "data",
+    "off": 420917728,
+    "len": 2752512
+   }
+  },
+  "layers.23.attn.q_proj": {
+   "kind": "ternary",
+   "N": 4096,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     4096,
+     448
+    ],
+    "src": "data",
+    "off": 418852320,
+    "len": 1835008
+   }
+  },
+  "layers.23.attn.k_proj": {
+   "kind": "ternary",
+   "N": 512,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     512,
+     448
+    ],
+    "src": "data",
+    "off": 417696224,
+    "len": 229376
+   }
+  },
+  "layers.23.attn.v_proj": {
+   "kind": "ternary",
+   "N": 512,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     512,
+     448
+    ],
+    "src": "data",
+    "off": 420688352,
+    "len": 229376
+   }
+  },
+  "layers.23.attn.o_proj": {
+   "kind": "ternary",
+   "N": 2048,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     2048,
+     448
+    ],
+    "src": "data",
+    "off": 417934816,
+    "len": 917504
+   }
+  },
+  "layers.23.attn.q_norm": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     256
+    ],
+    "src": "data",
+    "off": 420687328,
+    "len": 1024
+   }
+  },
+  "layers.23.attn.k_norm": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     256
+    ],
+    "src": "data",
+    "off": 417925600,
+    "len": 1024
+   }
+  },
+  "layers.24.final_norm_layernorm": {
+   "kind": "f32",
+   "weight": {
+    "dtype": "FLOAT",
+    "shape": [
+     2048
+    ],
+    "src": "data",
+    "off": 10999008,
+    "len": 8192
+   }
+  },
+  "embed_tokens": {
+   "kind": "ternary",
+   "N": 248320,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "inverse",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     248320,
+     448
+    ],
+    "src": "data",
+    "off": 11007200,
+    "len": 111247360
+   }
+  },
+  "lm_head": {
+   "kind": "ternary",
+   "N": 248320,
+   "K": 2048,
+   "block": 128,
+   "container": "ptq1_0",
+   "hadamard": "input",
+   "weight": {
+    "dtype": "UINT8",
+    "shape": [
+     248320,
+     448
+    ],
+    "src": "data",
+    "off": 11007200,
+    "len": 111247360
+   }
+  }
+ }
+}

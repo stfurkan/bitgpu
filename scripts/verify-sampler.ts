@@ -76,6 +76,9 @@ const history = [1, 2, 3, 4, 1, 2, 3] // unique {1,2,3,4} for rep; repeated 3-gr
   check('penalized logits identical (all vocab)', mismatches === 0, `${mismatches} mismatches`)
   check('ngram ban includes token 4', ngramBans(history, NG).includes(4))
   check('affected set is deduped {1,2,3,4}', JSON.stringify([...affectedIds(history)].sort((a, b) => a - b)) === '[1,2,3,4]')
+  // penaltyLastN: only the tail of the history counts; 0 or a window longer than the history = all of it
+  check('penalty window: last 2 tokens only', JSON.stringify([...affectedIds([1, 2, 3, 4, 3, 2], 2)].sort((a, b) => a - b)) === '[2,3]')
+  check('penalty window: 0 and an oversized window mean the whole history', affectedIds([1, 2, 3], 0).length === 3 && affectedIds([1, 2, 3], 64).length === 3)
 }
 
 // ---- (B) full sampler token matches the reference tail across many seeds ----

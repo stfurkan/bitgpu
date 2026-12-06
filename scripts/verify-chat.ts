@@ -14,7 +14,7 @@
 import { readFileSync, existsSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { createChat, ChatTokenizer, ThinkSplitter, ThinkBudget, ToolBodyMachine, ToolBodyMachineXml, ToolCallSplitter, parseToolCall, parseToolCallXml, validateTools, type ChatMessage, type ChatTool } from '../src/chat/index'
+import { BONSAI2_SAMPLING, createChat, ChatTokenizer, ThinkSplitter, ThinkBudget, ToolBodyMachine, ToolBodyMachineXml, ToolCallSplitter, parseToolCall, parseToolCallXml, validateTools, type ChatMessage, type ChatTool } from '../src/chat/index'
 import { JsonMachine, TokenByteTable, validateJsonSchema, type JsonSchema } from '../src/chat/json'
 import type { Engine, GenerateOptions, GenerateResult } from '../src/types'
 
@@ -1022,6 +1022,57 @@ if (!staged) {
   check('machine accepts a real-tokenized JSON doc token-by-token', jmOk && jm.complete)
 }
 
+// ── (C2) Ternary-Bonsai-2 tokenizer: parity vs transformers.js AND vs llama.cpp ─────────────
+console.log('\n(C2) Ternary-Bonsai-2 tokenizer (real files; auto-skips when not staged)')
+{
+  const staged2 = ['model-t2-2b-gguf', 'model-t2-4b-gguf', 'model-t2-9b-gguf'].find((d) => existsSync(join(root, 'examples', d, 'tokenizer.json')))
+  if (!staged2) console.log('  [skip] no staged Ternary-Bonsai-2 model has tokenizer.json')
+  else {
+    console.log(`  (using examples/${staged2})`)
+    const dir = join(root, 'examples', staged2)
+    const config = JSON.parse(readFileSync(join(dir, 'tokenizer_config.json'), 'utf8'))
+    const tk = new ChatTokenizer(JSON.parse(readFileSync(join(dir, 'tokenizer.json'), 'utf8')), config)
+    check('the tokenizer files carry the same template as the GGUF header', config.chat_template === readFileSync(join(root, 'test-fixtures', 'templates', 'ternary-bonsai-2.jinja'), 'utf8'))
+    const { env, AutoTokenizer } = await import('@huggingface/transformers')
+    env.allowRemoteModels = false
+    env.localModelPath = join(root, 'examples')
+    const ref = await AutoTokenizer.from_pretrained(staged2)
+    const tools = [{ type: 'function', function: { name: 'get_weather', description: 'Get the weather for a city', parameters: { type: 'object', required: ['city'], properties: { city: { type: 'string' } } } } }]
+    const convs: Array<[string, ChatMessage[], unknown[] | undefined]> = [
+      ['single user turn', [{ role: 'user', content: 'The capital of France is Paris. The capital of Japan is' }], undefined],
+      ['system + history + unicode', [
+        { role: 'system', content: 'You are terse.' },
+        { role: 'user', content: 'héllo wörld 👍🏽 中文 <tags> & "quotes"' },
+        { role: 'assistant', content: 'Reply one.\nSecond line.' },
+        { role: 'user', content: 'And again?' },
+      ], undefined],
+      ['tool round trip', [
+        { role: 'user', content: 'Weather in Paris?' },
+        { role: 'assistant', content: '', tool_calls: [{ name: 'get_weather', arguments: { city: 'Paris' } }] },
+        { role: 'tool', content: '{"temp": 21}' },
+      ], tools],
+    ]
+    for (const [name, msgs, tl] of convs) {
+      for (const thinking of [false, true]) {
+        const ours = tk.applyChatTemplate(msgs, { addGenerationPrompt: true, enableThinking: thinking, tools: tl })
+        const theirs = ref.apply_chat_template(msgs as never, { add_generation_prompt: true, tokenize: false, enable_thinking: thinking, ...(tl ? { tools: tl } : {}) } as never) as unknown as string
+        const ourIds = tk.encode(ours, false)
+        const theirIds = Array.from((ref as never as { encode: (t: string, o: object) => number[] }).encode(ours, { add_special_tokens: false }), Number)
+        check(`template + encode parity (${name}, thinking=${thinking})`, ours === theirs && JSON.stringify(ourIds) === JSON.stringify(theirIds), `${ourIds.length} ids`)
+      }
+    }
+    check('eos id', tk.eosTokenId === 248046, String(tk.eosTokenId))
+    // A third, independent tokenizer: the ids llama.cpp produced for the gate prompt (recorded in
+    // the committed fixtures), which is also this template's non-thinking render of one question.
+    for (const m of ['2b', '4b', '9b']) {
+      const p = JSON.parse(readFileSync(join(root, 'test-fixtures', `forward-t2-${m}-gguf`, 'params.json'), 'utf8')) as { prompt: string; ids: number[] }
+      const q = /<\|im_start\|>user\n([\s\S]*?)<\|im_end\|>/.exec(p.prompt)?.[1] ?? ''
+      const rendered = tk.applyChatTemplate([{ role: 'user', content: q }], { addGenerationPrompt: true, enableThinking: false })
+      check(`${m}: rendered prompt and its ids == llama.cpp`, rendered === p.prompt && JSON.stringify(tk.encode(rendered, false)) === JSON.stringify(p.ids), `${p.ids.length} ids`)
+    }
+  }
+}
+
 // ── (G) thinkBudget: budget-forcing for the think channel ────────────────────────────────────
 console.log('\n(G) thinkBudget (budget-forced </think>)')
 await (async () => {
@@ -1273,6 +1324,87 @@ await (async () => {
     threw = false
     try { makeToolFilter(tbl, { ...prep, tools: [badEnum] }) } catch { threw = true }
     check('xml setup: empty-string enum literal fails loudly', threw)
+  }
+})()
+
+// ── (L) Ternary-Bonsai-2 templates (the real template text, offline tokenizer) ───────────────
+console.log('\n(L) Ternary-Bonsai-2 chat templates')
+await (async () => {
+  const tmpl = (name: string): string => readFileSync(join(root, 'test-fixtures', 'templates', `${name}.jinja`), 'utf8')
+  const U = (content: string): ChatMessage => ({ role: 'user', content })
+  /** A chat over the mock engine that also records the options of each generate call. */
+  const setup = async (name: string) => {
+    const { json, config } = miniTokenizer(tmpl(name))
+    const tk = new ChatTokenizer(json, config)
+    const engine = mockEngine(tk)
+    const opts: GenerateOptions[] = []
+    const gen = engine.generate.bind(engine)
+    engine.generate = (ids: number[], o: GenerateOptions = {}) => {
+      opts.push(o)
+      return gen(ids, o)
+    }
+    return { tk, engine, opts, chat: await createChat(engine, { tokenizer: { json, config } }) }
+  }
+
+  // 2B / 4B / 9B template
+  {
+    const { tk, engine, opts, chat } = await setup('ternary-bonsai-2')
+    const off = tk.applyChatTemplate([U('hi')], { enableThinking: false })
+    const on = tk.applyChatTemplate([U('hi')], { enableThinking: true })
+    check('small: thinking off closes the think block in the prompt', off === '<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n', JSON.stringify(off))
+    check('small: thinking on pre-opens the think block', on === '<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n', JSON.stringify(on))
+    check('small: reasoning effort and preserve-thinking are ignored by this template',
+      tk.applyChatTemplate([U('hi')], { enableThinking: true, reasoningEffort: 'medium', preserveThinking: false }) === on)
+    engine.script(['weighing it\n</think>\n\nFour.'])
+    const r = await chat.send([U('2+2?')], { think: true, ...BONSAI2_SAMPLING.thinking })
+    check('small: a thinking turn splits reasoning from the reply', r.text.trim() === 'Four.' && r.thinkText.trim() === 'weighing it', JSON.stringify([r.text, r.thinkText]))
+    const o = opts[0]
+    check('small: the card sampling reaches the engine (temperature 1, 64-token penalty window)',
+      o.temperature === 1 && o.topP === 0.95 && o.topK === 20 && o.presencePenalty === 1 && o.penaltyLastN === 64, JSON.stringify([o.temperature, o.topP, o.topK, o.presencePenalty, o.penaltyLastN]))
+    // tools: the template instructs the XML call format; a scripted XML call parses
+    const tools: ChatTool[] = [{ type: 'function', function: { name: 'get_weather', description: 'Weather for a city', parameters: { type: 'object', required: ['city'], properties: { city: { type: 'string' } } } } }]
+    engine.script(['<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>'])
+    const t = await chat.send([U('Weather in Paris?')], { tools })
+    check('small: XML tool call parsed', t.toolCalls.length === 1 && t.toolCalls[0].name === 'get_weather' && (t.toolCalls[0].arguments as { city?: string }).city === 'Paris', JSON.stringify(t.toolCalls))
+    check('small: non-thinking preset', BONSAI2_SAMPLING.nonThinking.temperature === 0.7 && BONSAI2_SAMPLING.nonThinking.presencePenalty === 1.5)
+  }
+
+  // 2-27B / 2.5-27B template: reasoning_effort and preserve_thinking
+  {
+    const { tk, engine, chat } = await setup('ternary-bonsai-2-27b')
+    const XHIGH = 'Reasoning effort is set to xhigh.'
+    const LOW = 'Reasoning effort is set to low.'
+    const r = (o: Parameters<ChatTokenizer['applyChatTemplate']>[1], msgs: ChatMessage[] = [U('hi')]): string => tk.applyChatTemplate(msgs, o)
+    check('27B: thinking on, no effort given -> the xhigh instruction (the template default)', r({ enableThinking: true }).startsWith(`<|im_start|>system\n${XHIGH}`))
+    check('27B: effort medium -> no instruction, no system block', r({ enableThinking: true, reasoningEffort: 'medium' }) === '<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n')
+    check('27B: effort low -> the low instruction', r({ enableThinking: true, reasoningEffort: 'low' }).includes(LOW))
+    check('27B: thinking off -> no instruction whatever the effort', !r({ enableThinking: false, reasoningEffort: 'xhigh' }).includes('Reasoning effort'))
+    const sys = r({ enableThinking: true, reasoningEffort: 'xhigh' }, [{ role: 'system', content: 'Be terse.' }, U('hi')])
+    check('27B: the instruction goes before the system message', sys.startsWith(`<|im_start|>system\n${XHIGH}`) && sys.includes('\n\nBe terse.<|im_end|>'), JSON.stringify(sys.slice(0, 60)))
+    let threw = false
+    try { r({ enableThinking: true, reasoningEffort: 'huge' as never }) } catch { threw = true }
+    check('27B: an unknown effort is rejected by the template', threw)
+    const hist: ChatMessage[] = [U('q1'), { role: 'assistant', content: 'A1', reasoning_content: 'R1' }, U('q2')]
+    check('27B: past reasoning is kept by default', r({ enableThinking: false }, hist).includes('<|im_start|>assistant\n<think>\nR1\n</think>\n\nA1<|im_end|>'))
+    check('27B: preserveThinking false drops it', r({ enableThinking: false, preserveThinking: false }, hist).includes('<|im_start|>assistant\nA1<|im_end|>'))
+    // send() passes both through to the cold render
+    engine.script(['ok\n</think>\n\nA2'])
+    const s1 = await chat.send(hist, { think: true, reasoningEffort: 'low', preserveThinking: false })
+    const want = tk.encode(r({ enableThinking: true, reasoningEffort: 'low', preserveThinking: false }, hist), false)
+    check('27B: send() renders with the turn\'s effort and preserve setting', JSON.stringify(s1.inputTokenIds) === JSON.stringify(want))
+    check('27B: countTokens takes the same options', chat.countTokens(hist, { think: true, reasoningEffort: 'low', preserveThinking: false }) === want.length)
+    // Non-thinking cache reuse is token-exact against a cold render of the whole conversation:
+    // this template keeps the (empty) think block of past turns, which is what the cache holds.
+    chat.reset()
+    engine.calls.length = 0
+    engine.script(['First answer.', 'Second answer.'])
+    const a = await chat.send([U('one')])
+    const conv: ChatMessage[] = [U('one'), { role: 'assistant', content: a.text }, U('two')]
+    const b = await chat.send(conv)
+    const cached = [...engine.calls[0].ids, ...a.tokens, ...engine.calls[1].ids]
+    const cold = tk.encode(r({ enableThinking: false }, conv), false)
+    check('27B: second turn extends the cache', b.reusedCache === true)
+    check('27B: cached tokens == a cold render of the conversation', JSON.stringify(cached) === JSON.stringify(cold), `${cached.length} vs ${cold.length}`)
   }
 })()
 

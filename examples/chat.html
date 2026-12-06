@@ -83,6 +83,9 @@
     .msg.assistant.pending::after { content: '▍'; color: var(--accent); animation: blink 1s steps(1) infinite; }
     .msg.toolcall { align-self: flex-start; max-width: 95%; font: 12.5px/1.6 var(--mono); color: var(--muted); background: var(--tool); box-shadow: none; border-style: dashed; }
     .msg.toolcall b { color: var(--accent); font-weight: 600; }
+    .msg.think { align-self: flex-start; max-width: 95%; font-size: 12.5px; color: var(--muted); background: var(--tool); box-shadow: none; border-style: dashed; }
+    .msg.think summary { cursor: pointer; font-weight: 600; }
+    .msg.think > div { margin-top: 6px; }
     @keyframes blink { 50% { opacity: 0; } }
     .msg .meta { display: block; font: 11px/1.5 var(--mono); font-variant-numeric: tabular-nums; color: var(--muted); margin-top: 7px; }
     /* markdown-rendered assistant bubbles (plain bubbles keep pre-wrap) */
@@ -128,7 +131,7 @@
       header { padding: 10px 14px; }
       header .tag { display: none; }
       .controls select { flex: 1 1 100%; }
-      .msg.user, .msg.assistant, .msg.toolcall { max-width: 100%; }
+      .msg.user, .msg.assistant, .msg.toolcall, .msg.think { max-width: 100%; }
       .empty { padding: 28px 8px; }
     }
     @media (prefers-reduced-motion: reduce) {
@@ -140,7 +143,7 @@
 <body>
   <header>
     <span class="title">bitgpu chat</span>
-    <span class="tag">1-bit LLM · WebGPU · no server</span>
+    <span class="tag">1-bit and ternary LLMs · WebGPU · no server</span>
     <span class="spacer"></span>
     <a href="https://github.com/stfurkan/bitgpu" target="_blank" rel="noreferrer">GitHub</a>
     <button id="theme" class="icon" title="Toggle light/dark">◐</button>
@@ -153,9 +156,13 @@
         <option value="bonsai-4b-gguf">Bonsai 4B · ~570 MB</option>
         <option value="bonsai-8b-gguf">Bonsai 8B · ~1.2 GB</option>
         <option value="bonsai-27b-gguf">Bonsai 27B · hybrid · ~3.8 GB · 16 GB+</option>
+        <option value="ternary-bonsai-2-2b-ptq1_0-gguf">Ternary Bonsai 2 2B · ~430 MB</option>
+        <option value="ternary-bonsai-2-4b-ptq1_0-gguf">Ternary Bonsai 2 4B · ~950 MB</option>
+        <option value="ternary-bonsai-2-9b-ptq1_0-gguf">Ternary Bonsai 2 9B · ~2.0 GB · 16 GB+</option>
       </select>
       <button id="load" class="primary">Load model</button>
       <label class="chk"><input type="checkbox" id="jsonMode" /> JSON mode</label>
+      <label class="chk" title="Let the model reason before it answers (Ternary Bonsai 2 models). Slower: the reasoning is generated first, capped at 1,500 tokens here."><input type="checkbox" id="thinkMode" disabled /> Thinking</label>
       <label class="chk" title="The model can call a calculator and a clock that run inside this page - the call format is grammar-enforced, so it can never be malformed."><input type="checkbox" id="toolMode" /> Tools</label>
       <div class="right">
         <button id="clear" disabled>Clear chat</button>
@@ -213,6 +220,7 @@
     const PRISM = (r) => `https://huggingface.co/prism-ml/${r}/resolve/main`;
     // Weights are the PrismML GGUF files. The GGUF repos don't host tokenizer.json, so the
     // tokenizer files come from the matching onnx-community repos.
+    const BONSAI2_TOK = PRISM('Ternary-Bonsai-2-4B-mlx-2bit');
     const MODELS = {
       'bonsai-1.7b-gguf': { data: `${PRISM('Bonsai-1.7B-gguf')}/Bonsai-1.7B-Q1_0.gguf`, tok: HF('Bonsai-1.7B-ONNX'), aux: 'Bonsai-1.7B-Q1_0.aux.bin' },
       'bonsai-4b-gguf': { data: `${PRISM('Bonsai-4B-gguf')}/Bonsai-4B-Q1_0.gguf`, tok: HF('Bonsai-4B-ONNX'), aux: 'Bonsai-4B-Q1_0.aux.bin' },
@@ -221,6 +229,15 @@
       // from the -unpacked repo (the GGUF repo ships none). ~3.8 GB - wants 16 GB+. `gen` overrides the
       // sampling with PrismML's recommended settings for this model (temp 0.5 / top_p 0.85 / top_k 20).
       'bonsai-27b-gguf': { data: `${PRISM('Bonsai-27B-gguf')}/Bonsai-27B-Q1_0.gguf`, tok: PRISM('Bonsai-27B-unpacked'), aux: 'Bonsai-27B-Q1_0.aux.bin', gen: { temperature: 0.5, topP: 0.85, topK: 20 } },
+      // Ternary-Bonsai-2 (Qwen3.5 hybrid, ternary weights in a Hadamard-rotated basis). One
+      // tokenizer for all three, from the MLX repo of the 4B (the GGUF repos ship none).
+      // The PTQ1_0 packing: 17% fewer bytes to download than PQ2_0 for the same weights, at about
+      // 1 s (2B) to 2 s (4B) more load time each visit (the engine expands it while it streams).
+      // `bonsai2`: sampling comes from the model cards (BONSAI2_SAMPLING, one set per thinking
+      // mode) and the Thinking switch is available.
+      'ternary-bonsai-2-2b-ptq1_0-gguf': { data: `${PRISM('Ternary-Bonsai-2-2B-gguf')}/Ternary-Bonsai-2-2B-PTQ1_0.gguf`, tok: BONSAI2_TOK, aux: 'Ternary-Bonsai-2-2B-PTQ1_0.aux.bin', bonsai2: true },
+      'ternary-bonsai-2-4b-ptq1_0-gguf': { data: `${PRISM('Ternary-Bonsai-2-4B-gguf')}/Ternary-Bonsai-2-4B-PTQ1_0.gguf`, tok: BONSAI2_TOK, aux: 'Ternary-Bonsai-2-4B-PTQ1_0.aux.bin', bonsai2: true },
+      'ternary-bonsai-2-9b-ptq1_0-gguf': { data: `${PRISM('Ternary-Bonsai-2-9B-gguf')}/Ternary-Bonsai-2-9B-PTQ1_0.gguf`, tok: BONSAI2_TOK, aux: 'Ternary-Bonsai-2-9B-PTQ1_0.aux.bin', bonsai2: true },
     };
     const $ = (id) => document.getElementById(id);
     const status = (html) => { $('status').innerHTML = html; };
@@ -306,7 +323,7 @@
     const dropSession = () => { if (sessKey) idbOp('readwrite', (s) => s.delete(sessKey)).catch(() => {}); };
 
     // ── load ──
-    let engine = null, chat = null, busy = false, abort = null;
+    let engine = null, chat = null, busy = false, abort = null, bonsai2Sampling = null;
     const messages = [];
 
     async function markCached() {
@@ -328,7 +345,8 @@
       navigator.storage?.persist?.().catch(() => {});
       try {
         status('loading bitgpu...');
-        const [{ createEngine, WebGPUUnavailableError }, { createChat }] = await Promise.all([import(BITGPU), import(`${BITGPU}/chat`)]);
+        const [{ createEngine, WebGPUUnavailableError }, { createChat, BONSAI2_SAMPLING }] = await Promise.all([import(BITGPU), import(`${BITGPU}/chat`)]);
+        bonsai2Sampling = BONSAI2_SAMPLING;
         status(`loading <b>${key}</b> - first time streams from the Hugging Face Hub, afterwards it comes from your browser's cache...`);
         $('prog').hidden = false;
         try {
@@ -361,6 +379,7 @@
           fetchJson,
         });
         if (deviceLost) return; // lost while the tokenizer loaded: keep the reload notice
+        $('thinkMode').disabled = !m.bonsai2;
         $('prog').hidden = true;
         const cap = engine.capabilities;
         status(`<span class="ok">ready</span> - ${key} on ${cap.adapter.vendor ?? 'your GPU'} (${cap.useSubgroups ? 'subgroups' : 'fallback'} path, kv ${cap.kvCache}, window ${cap.maxSeqLen} tokens)`);
@@ -568,12 +587,30 @@
         // minP prunes candidates below 5% of the top token's probability - without it, a bare "hello"
         // (no language anchor) can sample a Spanish/Russian opening from the top-K tail, and the first
         // token locks the reply's language.
-        const gen = MODELS[$('model').value]?.gen ?? { temperature: 0.5, topK: 20, minP: 0.05, repetitionPenalty: 1.1 };
+        const model = MODELS[$('model').value];
+        // Thinking (Ternary Bonsai 2): off for JSON mode (a think block cannot be valid JSON)
+        const think = !!model?.bonsai2 && $('thinkMode').checked && !json;
+        const gen = model?.bonsai2 ? (think ? bonsai2Sampling.thinking : bonsai2Sampling.nonThinking)
+          : (model?.gen ?? { temperature: 0.5, topK: 20, minP: 0.05, repetitionPenalty: 1.1 });
+        let thinkEl = null, thinkRaw = '';
         const sendOnce = () => chat.send(messages, {
           ...gen,
           // generous cap - the engine clamps to the remaining KV window and stops cleanly there,
           // so long answers aren't cut short (512 was truncating the 27B's fuller replies)
-          maxTokens: json ? 512 : 2048,
+          maxTokens: json ? 512 : think ? 3072 : 2048,
+          // the cards say reasoning can run to thousands of tokens; cap it so the answer always
+          // fits this page's 4096-token window (past the cap the model is made to close the block)
+          think, thinkBudget: think ? 1500 : undefined,
+          onThink: (d) => {
+            if (!thinkEl) {
+              thinkEl = document.createElement('details');
+              thinkEl.className = 'msg think';
+              thinkEl.innerHTML = '<summary>Reasoning</summary><div></div>';
+              out.before(thinkEl);
+            }
+            thinkRaw += d;
+            thinkEl.lastChild.textContent = thinkRaw.trim();
+          },
           format,
           tools: toolsOn ? DEMO_TOOLS : undefined,
           logprobs: 5, // powers the confidence readout; the demo always samples, so this is ~free
@@ -612,6 +649,7 @@
           out = bubble('assistant', '');
           out.classList.add('pending', 'md');
           rawOut = '';
+          thinkEl = null; thinkRaw = '';
           r = await sendOnce(); // extends the KV cache: no re-prefill of the conversation
         }
         if (r.finishReason === 'abort') {

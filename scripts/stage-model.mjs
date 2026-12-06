@@ -29,6 +29,15 @@ const TOKENIZER = [
   { repo: 'onnx-community/Bonsai-4B-ONNX', rev: '584f02f4ca20c85ff8b5d38d2323cef2d24decd0', path: 'tokenizer_config.json',
     size: 4598, sha256: 'a8342e0e0e791a478f628dd1adf825ab1f9afe4a1075959ad32d77f1318b9841' },
 ]
+// Ternary-Bonsai-2 2B / 4B / 9B share one tokenizer and (given an explicit enable_thinking) one
+// chat template, identical to the template in the GGUF headers. The GGUF repos carry no
+// tokenizer files; the MLX repos of the same models do.
+const TOKENIZER_T2 = [
+  { repo: 'prism-ml/Ternary-Bonsai-2-4B-mlx-2bit', rev: 'dff2caaa23fa8706164c44c10f1b58feb405f76a', path: 'tokenizer.json',
+    size: 12807982, sha256: '5f9e4d4901a92b997e463c1f46055088b6cca5ca61a6522d1b9f64c4bb81cb42' },
+  { repo: 'prism-ml/Ternary-Bonsai-2-4B-mlx-2bit', rev: 'dff2caaa23fa8706164c44c10f1b58feb405f76a', path: 'tokenizer_config.json',
+    size: 16710, sha256: '316230d6a809701f4db5ea8f8fc862bc3a6f3229c937c174e674ff3ca0a64ac8' },
+]
 
 /** tag -> the weights file the committed manifest's data_file points at. */
 export const MODELS = {
@@ -41,15 +50,19 @@ export const MODELS = {
     size: 1158654496, sha256: '284a335aa3fb2ced3b1b01fcb40b08aa783e3b70832767f0dd2e3fdfa134bd54' },
   // Ternary-Bonsai-2 (qwen35 hybrid, Hadamard basis). `gate: 'ternary'`: gated by
   // scripts/verify-t2.mjs (numpy + llama.cpp references), not the dense verify page. `dir`:
-  // its folder under models/. No tokenizer: the gate feeds token ids.
+  // its folder under models/.
   't2-2b-gguf': { repo: 'prism-ml/Ternary-Bonsai-2-2B-gguf', rev: 'a6032a5089ac27e96be3a80c7b42d1ad0bd89887', path: 'Ternary-Bonsai-2-2B-PQ2_0.gguf',
-    size: 517312992, sha256: 'd5f01a4ecaf49239653308ee732ad1a0c5f802c0ddb997549fc7b694c8b45928', dir: 'ternary-bonsai-2-2b-gguf', gate: 'ternary', tokenizer: false },
+    size: 517312992, sha256: 'd5f01a4ecaf49239653308ee732ad1a0c5f802c0ddb997549fc7b694c8b45928', dir: 'ternary-bonsai-2-2b-gguf', gate: 'ternary', tokenizer: TOKENIZER_T2,
+    // the PTQ1_0 packing of the same weights (what the demo page loads): the gate checks it
+    // against its own committed manifest and requires logits bit-identical to PQ2_0
+    extra: [{ repo: 'prism-ml/Ternary-Bonsai-2-2B-gguf', rev: 'a6032a5089ac27e96be3a80c7b42d1ad0bd89887', path: 'Ternary-Bonsai-2-2B-PTQ1_0.gguf',
+      size: 429183456, sha256: '36061ad406df8a4903a6db005be350c50fabfaf717f9ef0acf4b76adcd9929fa' }] },
   // 4B: tied head like the 2B, plus the value-head regroup (value heads != key heads)
   't2-4b-gguf': { repo: 'prism-ml/Ternary-Bonsai-2-4B-gguf', rev: '50ebba61be85e5be07e8083db468ace0fc1bac43', path: 'Ternary-Bonsai-2-4B-PQ2_0.gguf',
-    size: 1146465120, sha256: 'd406b1e912c0d2a4c124ad10bf38a76ae662fdc4d24b176451403dc7b7f30409', dir: 'ternary-bonsai-2-4b-gguf', gate: 'ternary', tokenizer: false },
+    size: 1146465120, sha256: 'd406b1e912c0d2a4c124ad10bf38a76ae662fdc4d24b176451403dc7b7f30409', dir: 'ternary-bonsai-2-4b-gguf', gate: 'ternary', tokenizer: TOKENIZER_T2 },
   // 9B: untied head (Hadamard version 1) and the 4096-element rotation block
   't2-9b-gguf': { repo: 'prism-ml/Ternary-Bonsai-2-9B-gguf', rev: '82265ccc78ddaac4700286a35e9badcc32376dd9', path: 'Ternary-Bonsai-2-9B-PQ2_0.gguf',
-    size: 2416851840, sha256: '7a89ab48f5038c704480f60781f9b8d4035351f5f6beb7d11fad80001fde23f9', dir: 'ternary-bonsai-2-9b-gguf', gate: 'ternary', tokenizer: false },
+    size: 2416851840, sha256: '7a89ab48f5038c704480f60781f9b8d4035351f5f6beb7d11fad80001fde23f9', dir: 'ternary-bonsai-2-9b-gguf', gate: 'ternary', tokenizer: TOKENIZER_T2 },
 }
 
 const sha256 = async (file) => {
@@ -114,7 +127,8 @@ async function stage(tag) {
   copyFileSync(join(src, 'manifest.json'), join(dir, 'manifest.json'))
   copyFileSync(join(src, manifest.aux_file), join(dir, manifest.aux_file))
   await fetchFile(m, join(dir, manifest.data_file))
-  if (m.tokenizer !== false) for (const t of TOKENIZER) await fetchFile(t, join(dir, t.path))
+  for (const t of m.tokenizer ?? TOKENIZER) await fetchFile(t, join(dir, t.path))
+  for (const x of m.extra ?? []) await fetchFile(x, join(dir, x.path))
 }
 
 // CLI only when run directly, so importing MODELS has no side effects.
@@ -126,7 +140,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === realpathSync(process.a
     const m = MODELS[args[1]]
     if (!m) { console.error(`unknown model tag "${args[1]}"`); process.exit(2) }
     // changes exactly when one of the tag's downloaded files does
-    console.log(createHash('sha256').update([m, ...(m.tokenizer !== false ? TOKENIZER : [])].map((f) => f.sha256).join(' ')).digest('hex').slice(0, 16))
+    console.log(createHash('sha256').update([m, ...(m.tokenizer ?? TOKENIZER), ...(m.extra ?? [])].map((f) => f.sha256).join(' ')).digest('hex').slice(0, 16))
   } else if (args.length === 0) {
     console.error('usage: node scripts/stage-model.mjs <tag> [<tag> ...] | --list')
     process.exit(2)

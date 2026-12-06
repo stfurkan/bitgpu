@@ -17,6 +17,24 @@ export interface ChatMessage {
    *  blocks). Feed a turn's calls back verbatim from {@link ChatResult.toolCalls} when
    *  continuing a tool round trip; a `tool` role message then carries each result. */
   tool_calls?: { name: string; arguments: Record<string, unknown> | string }[]
+  /** The reasoning of a past assistant turn ({@link ChatResult.thinkText}). Templates that keep
+   *  reasoning in the history (see `preserveThinking`) render it back inside the turn's think
+   *  block; other templates ignore it. */
+  reasoning_content?: string
+}
+
+/** Reasoning effort levels of templates that take one (Ternary-Bonsai-2 27B / 2.5 27B). */
+export type ReasoningEffort = 'low' | 'medium' | 'xhigh'
+
+/** Template variables beyond the message list. */
+export interface TemplateOptions {
+  addGenerationPrompt?: boolean
+  enableThinking?: boolean
+  tools?: readonly unknown[]
+  /** `reasoning_effort`: passed only when set, so the template's own default applies otherwise. */
+  reasoningEffort?: ReasoningEffort
+  /** `preserve_thinking`: passed only when set. */
+  preserveThinking?: boolean
 }
 
 /** Incremental decoder for streaming generation: feed token ids as they arrive, get the newly
@@ -93,7 +111,7 @@ export class ChatTokenizer {
   /** Render a message list to a prompt string via the model's own Jinja chat template
    *  (matches transformers.js apply_chat_template byte-exactly). `tools` is passed to the
    *  template verbatim (Qwen-family templates serialize each entry into the system block). */
-  applyChatTemplate(messages: ChatMessage[], opts: { addGenerationPrompt?: boolean; enableThinking?: boolean; tools?: readonly unknown[] } = {}): string {
+  applyChatTemplate(messages: ChatMessage[], opts: TemplateOptions = {}): string {
     if (!this.template) throw new Error('bitgpu/chat: the model has no chat_template in tokenizer_config.json')
     return this.template.render({
       ...this.templateContext,
@@ -101,6 +119,9 @@ export class ChatTokenizer {
       tools: opts.tools ?? null,
       add_generation_prompt: opts.addGenerationPrompt ?? true,
       enable_thinking: opts.enableThinking ?? false,
+      // left undefined unless asked for: templates test `is undefined` to pick their default
+      ...(opts.reasoningEffort !== undefined ? { reasoning_effort: opts.reasoningEffort } : {}),
+      ...(opts.preserveThinking !== undefined ? { preserve_thinking: opts.preserveThinking } : {}),
     })
   }
 

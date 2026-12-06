@@ -72,9 +72,10 @@ export class MT19937 {
   }
 }
 
-/** Deduped set of token ids that repetition_penalty applies to (the full prompt+generated history). */
-export function affectedIds(history: number[]): Uint32Array {
-  return Uint32Array.from(new Set(history))
+/** Deduped set of token ids the repetition / presence penalties apply to: the full
+ *  prompt+generated history, or only its last `lastN` tokens when `lastN` > 0. */
+export function affectedIds(history: number[], lastN = 0): Uint32Array {
+  return Uint32Array.from(new Set(lastN > 0 && history.length > lastN ? history.slice(history.length - lastN) : history))
 }
 
 /** no_repeat_ngram banned next-tokens for the current step. Faithful port of

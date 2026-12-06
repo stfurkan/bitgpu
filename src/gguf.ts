@@ -17,7 +17,7 @@
 // (the Bonsai-27B hybrid: 3:1 gated-DeltaNet linear + gated full attention), every projection +
 // embedding + lm_head in Q1_0 (ggml tensor type 41), F32 norms/conv/decay params, plain or YaRN
 // rope - the PrismML Bonsai 1-bit releases. Anything else fails loudly here, not as garbage output.
-import type { HadamardArch, Manifest, ManifestRef, ManifestTensor } from './types'
+import type { HadamardArch, Manifest, ManifestRef, ManifestSampling, ManifestTensor } from './types'
 
 export interface GgufModel {
   manifest: Manifest
@@ -214,11 +214,36 @@ function basename(url: string): string {
   return decodeURIComponent(path.slice(path.lastIndexOf('/') + 1)) || 'model.gguf'
 }
 
+/** The publisher's recommended sampling (`general.sampling.*`), or undefined when the header
+ *  has none. GGUF stores f32; values are rounded to 6 significant digits (0.95, not 0.94999999). */
+function ggufSampling(meta: Header['meta']): ManifestSampling | undefined {
+  const out: ManifestSampling = {}
+  const num = (k: string): number | undefined => {
+    const v = meta[`general.sampling.${k}`]
+    return typeof v === 'number' && Number.isFinite(v) ? Number(v.toPrecision(6)) : undefined
+  }
+  const set = (field: keyof ManifestSampling, v: number | undefined): void => {
+    if (v !== undefined) out[field] = v
+  }
+  set('temperature', num('temp'))
+  set('topK', num('top_k'))
+  set('topP', num('top_p'))
+  set('minP', num('min_p'))
+  set('repetitionPenalty', num('penalty_repeat'))
+  return Object.keys(out).length ? out : undefined
+}
+
 /** Build the manifest and its aux bytes from a parsed header. */
 function buildManifest(h: Header, dataFile: string): { manifest: Manifest; aux: Uint8Array } {
   const archName = h.meta['general.architecture'] as string
-  if (archName === 'qwen35') return buildQwen35Manifest(h, dataFile)
-  return { manifest: buildQwen3Manifest(h, dataFile), aux: ggufLuts() }
+  const built = archName === 'qwen35' ? buildQwen35Manifest(h, dataFile) : { manifest: buildQwen3Manifest(h, dataFile), aux: ggufLuts() }
+  const sampling = ggufSampling(h.meta)
+  if (sampling) {
+    // keep the small header fields first in manifest.json (tensors is the long tail)
+    const { version, data_file, aux_file, ...rest } = built.manifest
+    built.manifest = { version, data_file, aux_file, sampling, ...rest }
+  }
+  return built
 }
 
 /** The dense `qwen3` backbone (Bonsai 1.7B / 4B / 8B): every projection Q1_0. */

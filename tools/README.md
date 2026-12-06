@@ -1,7 +1,7 @@
 # Model tooling
 
 Offline Python tools that produce the reference data the verification page checks against,
-and the converter that turns a 1-bit Q1_0 GGUF into a bitgpu model (`npm run convert:gguf`,
+and the converter that turns a 1-bit Q1_0 or ternary (Q2_0 / PQ2_0 / PTQ1_0) GGUF into a bitgpu model (`npm run convert:gguf`,
 [`scripts/convert-gguf.ts`](../scripts/convert-gguf.ts) - the same `src/gguf.ts` code the
 browser runs). Nothing here ships to the browser.
 
@@ -71,6 +71,26 @@ The hybrid-specific WGSL kernels (conv1d, gated-DeltaNet scan, gated RMSNorm, g/
 RoPE, head_dim-256 attention) are validated in isolation against the numpy oracle before the
 end-to-end gate: `npm run test:kernels` (needs numpy + system Chrome/WebGPU, a local GPU gate).
 `tools/gen-kernel-cases.py` emits the cases; `scripts/verify-kernels.mjs` runs the real shaders.
+
+## Ternary-Bonsai-2 (ternary weights, Hadamard basis)
+
+`tools/reference-qwen35.py` is a manifest-driven numpy forward for these models. It evaluates
+a rotated model in the plain basis by unrotating the weights (`W_eff = W_f . H . D`), which is
+independent of how the engine rotates activations, and reads all three packings. llama.cpp
+(a build that knows the Hadamard metadata) supplies the second reference: its greedy tokens
+for the same prompt are recorded in the fixture as `known_good`.
+
+```sh
+npm run convert:gguf -- --gguf <dir>/Ternary-Bonsai-2-2B-PQ2_0.gguf
+# layer outputs + the last two positions' logits (the full logits would be ~23 MB a set)
+python tools/reference-qwen35.py --model <dir> --ids <comma-separated prompt ids> \
+                                 --dump test-fixtures/forward-t2-2b-gguf --logit-rows 2
+npm run test:t2                                  # or: node scripts/verify-t2.mjs t2-4b-gguf
+```
+
+`tools/gen-synth-qwen35.py --variant pq2|ptq1|q2` builds laptop-sized ternary models (one per
+packing, covering tied and untied heads, the value-head regroup and BF16 decay projections)
+for `npm run test:hybrid`.
 
 ## Gating a converted model
 

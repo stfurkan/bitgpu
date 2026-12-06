@@ -99,10 +99,22 @@ export interface HybridArch {
 }
 /** The small model-description file bitgpu loads (see docs/FORMAT.md). Usually fetched as
  *  `manifest.json`; `bitgpu/gguf` builds one in memory straight from a GGUF header. */
+/** Sampling settings recommended by the model's publisher (GGUF `general.sampling.*`), in
+ *  {@link GenerateOptions} terms. Informational: the engine never applies them on its own. */
+export interface ManifestSampling {
+  temperature?: number
+  topK?: number
+  topP?: number
+  minP?: number
+  repetitionPenalty?: number
+}
+
 export interface Manifest {
   version?: number
   data_file: string
   aux_file: string
+  /** Publisher-recommended sampling, when the GGUF header carries it. */
+  sampling?: ManifestSampling
   arch: ManifestArch
   luts: Record<string, ManifestRef>
   tensors: Record<string, ManifestTensor>
@@ -237,7 +249,9 @@ export interface GenerateOptions {
   onToken?: (tokenId: number) => void
   /** Aborts generation when signaled (checked at each step). */
   signal?: AbortSignal
-  /** Softmax temperature. A value other than 0 or 1 enables sampling; 0 or 1 (or unset) is greedy. */
+  /** Softmax temperature. Any value above 0 enables sampling, including `1` (the unscaled
+   *  distribution, which several model cards recommend); `0` or unset is greedy. Up to 0.20 a
+   *  value of exactly `1` was treated as greedy. */
   temperature?: number
   /** Top-k sampling cutoff (candidate count). Default `20` when sampling; clamped to `[1, vocab]`
    *  (the GPU reduces the logits to this many candidates, so `0` cannot mean "disabled"). */
@@ -258,6 +272,10 @@ export interface GenerateOptions {
    *  additive anti-repetition knob the Qwen3.5 family recommends, applied after `repetitionPenalty`).
    *  Default `0` (off). Applied on the full vocab before top-k, under greedy decoding too. */
   presencePenalty?: number
+  /** Limit `repetitionPenalty` and `presencePenalty` to the last N tokens of the history (prompt
+   *  and generated). Default `0`: the whole history. llama.cpp's default window is 64, and the
+   *  Bonsai 2 model cards recommend their penalties over that window. */
+  penaltyLastN?: number
   /** DRY ("don't repeat yourself") repetition penalty strength. Default `0` (off). When a candidate
    *  token would EXTEND a repeat - the last L history tokens followed by it reproduce an earlier
    *  stretch - and L >= `dryAllowedLength`, its logit drops by
@@ -392,6 +410,9 @@ export interface EngineCapabilities {
   /** Whether the device has the `timestamp-query` feature (true GPU-side kernel timing is
    *  available to the dev profiler; see the profileDecode diagnostics). */
   timestampQuery: boolean
+  /** The publisher's recommended sampling settings from the manifest, when present. The engine
+   *  does not apply them; `bitgpu/chat`'s `recommendedSampling()` builds on them. */
+  sampling?: ManifestSampling
 }
 
 /** A saved KV cache + conversation token history, from {@link Engine.saveCache}. A plain object
