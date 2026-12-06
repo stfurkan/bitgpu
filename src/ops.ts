@@ -46,6 +46,14 @@ export interface RotOpts {
   gate?: [GPUBuffer, number]
 }
 
+// Leftover rows of a tiled prefill pass from which padding one more 64-row tile beats sending
+// them to the multi-row kernel (see tileSplit). Measured on an M1 with a 256-token segment
+// plus one tile plus the leftover. Ternary (2B): the multi-row kernel wins by 172 / 94 / 29 ms
+// at 8 / 16 / 24 leftover rows and loses by 150 ms at 45, so the crossover is near 27. 1-bit
+// (1.7B): it still wins at 45 rows (by 52 ms), so those never pad.
+const TILE_PAD_T2 = 28
+const TILE_PAD_B1 = 64
+
 export function createOps(env: OpsEnv) {
   const { A, W, rt, useSG, kv8, roll, COPY_KV, ROWS_MR } = env
   const { Kc, Vc, Ksc, Vsc } = env.kv
@@ -67,9 +75,11 @@ export function createOps(env: OpsEnv) {
   // A tiled pass of S rows: [rows in full 64-row tiles, leftover rows, rows per thread for the
   // leftover]. With the multi-row kernels off (test hook, or prefillTiling 'always' on a short
   // segment) the tiled kernel takes every row, padding its last tile as it did before 0.20.
-  const tileSplit = (S: number): [number, number, number] => {
+  // From `pad` leftover rows on the tiled kernel takes them too, as one more (padded) tile.
+  const tileSplit = (S: number, pad = TILE_PAD_B1): [number, number, number] => {
     const rest = S % 64
     if (rest === 0 || S < 64 || (globalThis as { __PREFILL_MR?: boolean }).__PREFILL_MR === false) return [S, 0, 0]
+    if (rest >= ((globalThis as { __TILE_PAD?: number }).__TILE_PAD ?? pad)) return [S, 0, 0]
     return [S - rest, rest, rest >= 8 ? 8 : 4]
   }
   // out16: write the normalized activation as f16 (activation:'f16' decode path; feeds the f16
@@ -118,7 +128,7 @@ export function createOps(env: OpsEnv) {
     } else if (tiledPrefill(S)) {
       // long segments (not on WebKit): the tiled GEMM over the full 64-row tiles, the multi-row
       // kernel for the leftover rows - the same split as the 1-bit path (see fusedMM)
-      const [full, rest, rows] = tileSplit(S)
+      const [full, rest, rows] = tileSplit(S, TILE_PAD_T2)
       if (full) runWG(pass, 'matmul_t2_split_tiled', [['u', full], ['u', w.K!], ['u', w.nb!], ['u', w.N0!], ['u', w.N1!], ['u', w.N2!]], ins, outs, Math.ceil(Ntot / 32), Math.ceil(full / 64))
       if (rest) runIO(pass, `matmul_t2_split_mr${rows}`, [['u', S], ['u', w.K!], ['u', w.nb!], ['u', w.N0!], ['u', w.N1!], ['u', w.N2!], ['u', full], ['u', 0]], ins, outs, Math.ceil(rest / rows) * Ntot)
     } else if (t2Rows(S)) {
@@ -147,7 +157,7 @@ export function createOps(env: OpsEnv) {
       const gx = Math.min(w.N!, 65535)
       runWG(pass, 'matmul_t2_resid_wg', [['u', w.N!], ['u', w.K!], ['u', w.nb!], ['u', gx], ['u', 0], ['u', 0]], ins, [out], gx, Math.ceil(w.N! / gx))
     } else if (tiledPrefill(S)) {
-      const [full, rest, rows] = tileSplit(S) // full tiles tiled, leftover rows multi-row
+      const [full, rest, rows] = tileSplit(S, TILE_PAD_T2) // full tiles tiled, leftover rows multi-row
       if (full) runWG(pass, 'matmul_t2_resid_tiled', [['u', full], ['u', w.N!], ['u', w.K!], ['u', w.nb!], ['u', 0], ['u', 0]], ins, [out], Math.ceil(w.N! / 32), Math.ceil(full / 64))
       if (rest) runIO(pass, `matmul_t2_resid_mr${rows}`, [['u', S], ['u', w.N!], ['u', w.K!], ['u', w.nb!], ['u', full], ['u', 0]], ins, [out], Math.ceil(rest / rows) * w.N!)
     } else if (t2Rows(S)) {
