@@ -4,7 +4,9 @@
 // cut into chunks of any size: a block may straddle any number of chunks.
 //
 // What the kernels read, for every packed tensor:
-//   codes   1 bit per weight (Q1_0), or 2 bits per weight lowest bits first (ternary)
+//   codes   1 bit per weight (Q1_0); ternary: 2 bits per weight, first as codes (lowest bits
+//           first, what the splitters below emit), then regrouped into +1 / -1 bit planes
+//           (ternaryPlanes), which is what reaches the GPU
 //   scales  one f16 per scale group, in tensor order
 //
 // These loops see every weight byte of the model, so they are the CPU cost of a load from disk
@@ -160,22 +162,21 @@ export function widenBf16(push: Push): Push {
   }
 }
 
-// A byte of four 2-bit ternary codes -> which of its weights are +1 (code 2) and which -1
-// (code 0), as two 4-bit masks; BAD marks a byte holding code 3, which no ternary file uses.
-const POS4 = /* @__PURE__ */ (() => {
-  const t = new Uint8Array(256)
-  for (let b = 0; b < 256; b++) for (let j = 0; j < 4; j++) if (((b >> (2 * j)) & 3) === 2) t[b] |= 1 << j
-  return t
-})()
-const NEG4 = /* @__PURE__ */ (() => {
-  const t = new Uint8Array(256)
-  for (let b = 0; b < 256; b++) for (let j = 0; j < 4; j++) if (((b >> (2 * j)) & 3) === 0) t[b] |= 1 << j
-  return t
-})()
-const BAD4 = /* @__PURE__ */ (() => {
-  const t = new Uint8Array(256)
-  for (let b = 0; b < 256; b++) for (let j = 0; j < 4; j++) if (((b >> (2 * j)) & 3) === 3) t[b] = 1
-  return t
+// Two bytes of 2-bit ternary codes (eight weights, as a little-endian u16) -> one byte marking
+// which of them are +1 (code 2), one marking which are -1 (code 0), and whether any holds the
+// code 3, which no ternary file uses. Indexed by the u16: one lookup per plane byte.
+const PLANES16 = /* @__PURE__ */ (() => {
+  const pos = new Uint8Array(65536)
+  const neg = new Uint8Array(65536)
+  const bad = new Uint8Array(65536)
+  for (let v = 0; v < 65536; v++)
+    for (let j = 0; j < 8; j++) {
+      const c = (v >> (2 * j)) & 3
+      if (c === 2) pos[v] |= 1 << j
+      else if (c === 0) neg[v] |= 1 << j
+      else if (c === 3) bad[v] = 1
+    }
+  return { pos, neg, bad }
 })()
 
 /** 2-bit ternary codes (four per byte, lowest bits first, weight = code - 1) regrouped into the
@@ -187,13 +188,13 @@ export function ternaryPlanes(push: Push): Push {
   const stage = new Uint8Array(32) // a 128-weight block cut by a chunk boundary
   let have = 0
   let bad = 0
+  const { pos: POS, neg: NEG, bad: BAD } = PLANES16
   const block = (src: Uint8Array, so: number, out: Uint8Array, oo: number): void => {
     for (let m = 0; m < 16; m++) {
-      const a = src[so + 2 * m]
-      const b = src[so + 2 * m + 1]
-      out[oo + m] = POS4[a] | (POS4[b] << 4)
-      out[oo + 16 + m] = NEG4[a] | (NEG4[b] << 4)
-      bad |= BAD4[a] | BAD4[b]
+      const v = src[so + 2 * m] | (src[so + 2 * m + 1] << 8)
+      out[oo + m] = POS[v]
+      out[oo + 16 + m] = NEG[v]
+      bad |= BAD[v]
     }
   }
   return (b: Uint8Array): void => {
