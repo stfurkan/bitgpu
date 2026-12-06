@@ -159,7 +159,7 @@ Reach for `'q8'` to run a 4x longer window in the same VRAM (or the same window 
 GPUs); keep the default `'f32'` when bit-exact reproducibility is the point.
 `engine.capabilities.kvCache` reports what is actually active.
 
-### Integer decode (`activation: 'int8'`, the Ternary-Bonsai-2 default)
+### Integer decode (`activation: 'int8'`: the Ternary-Bonsai-2 default, opt-in on the 1-bit models)
 
 Ternary-Bonsai-2 models decode with **integer arithmetic**. The input of every decode projection
 is rounded to int8 (one scale per 32 values) by the pass that produces it - the Hadamard rotation
@@ -226,8 +226,53 @@ What to know:
   state that differs from the same token *prefilled* by the int8 rounding - so a `reuseCache`
   turn is no longer guaranteed token-identical to a cold prefill of the same conversation
   (float decode keeps that guarantee; in practice the two agree, as the table says).
-- `activation: 'f32'` turns it off. The 1-bit models stay on the float kernels: there are no
-  integer kernels for them yet.
+- `activation: 'f32'` turns it off.
+
+#### On the 1-bit models (opt-in)
+
+The dense 1-bit Bonsai models (1.7B, 4B, 8B) run the same kernel when asked to -
+`createEngine({ ..., activation: 'int8' })`; their default stays the float kernels. A 1-bit
+weight is one sign bit, so the matmul is one AND + popcount per bit plane. These models have no
+rotation to quantize in: a small kernel (`quant_planes`) does it, fused with the two RMSNorms
+of a layer. Their activations fill a unit of 32 less evenly than rotated ones, so they are
+rounded to sign + 8 magnitude bits (-255..255) instead of 7; a plane costs no measurable time.
+The integer path also uses the context-independent decode attention of the hybrid models.
+
+| M1, tok/s | float decode | integer decode |
+| --- | --- | --- |
+| Bonsai 1.7B, Chrome, greedy | 51 | **118** |
+| Bonsai 1.7B, Chrome, sampled chat | 42.5 | **85-90** |
+| Bonsai 1.7B, Chrome, greedy after a 429-token prompt | 20 | **98** |
+| Bonsai 4B, Chrome, greedy | 25.8 | **57** |
+| Bonsai 4B, Chrome, sampled chat | 23.1 | **47** |
+| Bonsai 4B, Chrome, greedy after a 429-token prompt | 13.1 | **47** |
+| Bonsai 8B, Chrome, greedy | 15.0 | **37** |
+| Bonsai 8B, Chrome, sampled chat | 13.8 | **31.5** |
+| Bonsai 1.7B, Safari 27.2, greedy | 25.3 | **39.5** |
+| Bonsai 1.7B, Safari 27.2, sampled chat | 23.3 | **36.5** |
+
+(The float kernels' attention walks the cached positions in series, which is why float decode
+slows down so much deep into a conversation.)
+
+The same quality gate, on the real integer kernels (20,440 teacher-forced positions, then tasks):
+
+| integer vs float decode | gate | 1.7B | 4B | 8B |
+| --- | --- | --- | --- | --- |
+| signal-to-noise of every projection (worst) | >= 38 dB | 44.6 dB | 44.7 dB | 44.5 dB |
+| mean KL(float \|\| integer) | <= 0.002 | 0.00005 | 0.00004 | 0.00008 |
+| same top-1 token | >= 98.5 % | 99.63 % | 99.68 % | 99.59 % |
+| \|ln perplexity ratio\| | <= 0.005 | 0.00017 | 0.00021 | 0.00004 |
+| multiple-choice answers that flip (200) | <= 1.5 % | 0 | 0 | 0 |
+| forced tool calls valid, and identical to float (20) | no worse than float | 20, 20 | 20, 20 | 20, 20 |
+| JSON-schema replies valid, float vs integer (10) | no worse than float | 10 vs 10 | 10 vs 10 | 10 vs 10 |
+| fact recalled from a long prompt (5) | no worse than float | 5 | 5 | 5 |
+
+Greedy decode reproduces the float kernels' known-good tokens on the gate prompt (32 of 32) on
+all three models, in Chrome with and without subgroups, in Safari 27.2 (1.7B) and on the hosted
+gate's GPU. As with the ternary models that is a measurement, not a guarantee.
+
+The same two run-time checks guard it, and the same `reuseCache` note applies. The 1-bit hybrid
+Bonsai-27B stays on the float kernels.
 
 ### f16 activation-compute (`activation: 'f16'`)
 
