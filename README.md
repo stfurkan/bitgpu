@@ -153,10 +153,9 @@ deterministic (same seed -> same tokens; with float decode also cache reuse == f
 see [integer decode](#integer-decode) for its note on reuse turns), but f16/q8 outputs are
 **not guaranteed bit-identical to f32** - they are measured instead: the GPU gate compares
 greedy continuations against f32 on every Bonsai size and both kernel paths, and q8 currently
-agrees 96/96 tokens on short prompts, 24/24 after a 400-token prompt and 48/48 after a
-1500-token prompt (logits cosine >= 0.99997). Long contexts also get *faster* under q8 - decode
-at 1500 tokens of depth measured 37-58% quicker than f32 (attention there is memory-bound and
-reads a quarter of the bytes) - while shallow-context decode measures a few percent slower.
+agrees on the 32 gated tokens (67 to 96 of 96 over three short runs, by decode mode), 24/24 after a 400-token prompt and 48/48 after a
+1500-token prompt (logits cosine >= 0.99997). Decode speed is close to f32 at any depth
+(1.7B, float decode, 1500 tokens deep: 25 against 27 tok/s on an M1).
 Reach for `'q8'` to run a 4x longer window in the same VRAM (or the same window on smaller
 GPUs); keep the default `'f32'` when bit-exact reproducibility is the point.
 `engine.capabilities.kvCache` reports what is actually active.
@@ -251,19 +250,22 @@ timing).
 
 | M1, tok/s | float decode | integer decode |
 | --- | --- | --- |
-| Bonsai 1.7B, Chrome, greedy | 51 | **118** |
+| Bonsai 1.7B, Chrome, greedy | 55 | **118** |
 | Bonsai 1.7B, Chrome, sampled chat | 42.5 | **85-90** |
-| Bonsai 1.7B, Chrome, greedy after a 429-token prompt | 20 | **98** |
+| Bonsai 1.7B, Chrome, greedy after a 429-token prompt | 50 | **94-98** |
 | Bonsai 4B, Chrome, greedy | 25.8 | **57** |
 | Bonsai 4B, Chrome, sampled chat | 23.1 | **47** |
-| Bonsai 4B, Chrome, greedy after a 429-token prompt | 13.1 | **47** |
+| Bonsai 4B, Chrome, greedy after a 429-token prompt | 21 | **47** |
 | Bonsai 8B, Chrome, greedy | 15.0 | **37** |
 | Bonsai 8B, Chrome, sampled chat | 13.8 | **31.5** |
 | Bonsai 1.7B, Safari 27.2, greedy | 25.3 | **39.5** |
 | Bonsai 1.7B, Safari 27.2, sampled chat | 23.3 | **36.5** |
 
-(The float kernels' attention walks the cached positions in series, which is why float decode
-slows down so much deep into a conversation.)
+(Up to 0.21 a dense decode step's attention walked the cached positions in series, so decode
+slowed down deep into a conversation: 20 tok/s on the 1.7B and 13 on the 4B after that
+429-token prompt, 5.6 on the 1.7B at 1500 tokens of depth. Since 0.22 every decode step, float
+or integer, in every KV mode, gives each cached position its own thread - the kernels the
+hybrid models use - and the float 1.7B holds 27 tok/s at that depth, the integer one 52.)
 
 The same quality gate, on the real integer kernels (20,440 teacher-forced positions, then tasks):
 
