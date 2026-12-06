@@ -156,9 +156,9 @@
         <option value="bonsai-4b-gguf">Bonsai 4B · ~570 MB</option>
         <option value="bonsai-8b-gguf">Bonsai 8B · ~1.2 GB</option>
         <option value="bonsai-27b-gguf">Bonsai 27B · hybrid · ~3.8 GB · 16 GB+</option>
-        <option value="ternary-bonsai-2-2b-ptq1_0-gguf" disabled>Ternary Bonsai 2 2B · ~430 MB · needs bitgpu 0.21</option>
-        <option value="ternary-bonsai-2-4b-ptq1_0-gguf" disabled>Ternary Bonsai 2 4B · ~950 MB · needs bitgpu 0.21</option>
-        <option value="ternary-bonsai-2-9b-ptq1_0-gguf" disabled>Ternary Bonsai 2 9B · ~2.0 GB · 16 GB+ · needs bitgpu 0.21</option>
+        <option value="ternary-bonsai-2-2b-ptq1_0-gguf">Ternary Bonsai 2 2B · ~430 MB</option>
+        <option value="ternary-bonsai-2-4b-ptq1_0-gguf">Ternary Bonsai 2 4B · ~950 MB</option>
+        <option value="ternary-bonsai-2-9b-ptq1_0-gguf">Ternary Bonsai 2 9B · ~2.0 GB · 16 GB+</option>
       </select>
       <button id="load" class="primary">Load model</button>
       <label class="chk"><input type="checkbox" id="jsonMode" /> JSON mode</label>
@@ -214,7 +214,7 @@
   <script type="module">
     // Pinned published package from a CDN: this single file runs on GitHub Pages, any static
     // host, or saved locally. For development against a checkout use examples/verify.html.
-    const BITGPU = 'https://esm.sh/bitgpu@0.20.0';
+    const BITGPU = 'https://esm.sh/bitgpu@0.21.0';
     const REPO = 'https://cdn.jsdelivr.net/gh/stfurkan/bitgpu@main/models';
     const HF = (r) => `https://huggingface.co/onnx-community/${r}/resolve/main`;
     const PRISM = (r) => `https://huggingface.co/prism-ml/${r}/resolve/main`;
