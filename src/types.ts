@@ -220,6 +220,13 @@ export interface EngineOptions {
    *
    *  Default: `'int8'` for Ternary-Bonsai-2 models, `'f32'` otherwise. */
   activation?: 'f32' | 'f16' | 'int8'
+  /** Integer decode (`activation: 'int8'`) only. The kernel's thread layout is timed per kind of
+   *  matrix on the first load on a device (a few hundred milliseconds, on the model's own weight
+   *  buffers) and the result kept in IndexedDB, keyed by adapter, browser version and model
+   *  dimensions; later loads read it back. Every layout computes the same values - this only
+   *  picks the fastest. `false` skips the timing and the storage and uses the built-in default.
+   *  Default `true`. */
+  tune?: boolean
   /** What happens when a conversation outgrows `maxSeqLen`. `'error'` (default): generate
    *  throws, exactly as before. `'sinks'`: StreamingLLM-style rolling window - the first
    *  `sinkTokens` positions (attention sinks) plus the most recent window are kept and the

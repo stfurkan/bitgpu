@@ -355,7 +355,7 @@ try {
           const P = ids.slice(0, K), M = 10
           const floatFrom = async (hist, n) => { eF.resetCache(); return (await eF.generate(hist, { maxTokens: n })).tokens }
           globalThis.__POP_FAULT_LOAD = true
-          const eL = await createEngine({ modelUrl: url })
+          const eL = await createEngine({ modelUrl: url, tune: false })
           delete globalThis.__POP_FAULT_LOAD
           out.faultLoad = [eL.capabilities.activation, (await eL.generate(P, { maxTokens: M })).tokens]
           out.faultLoadWant = ['f32', await floatFrom(P, M)]
@@ -364,7 +364,7 @@ try {
           for (const [label, go, pipe1] of [['greedy', {}, false], ['greedy, one batch at a time', {}, true], ['sampled path', { temperature: 0.01, topK: 1, seed: 1 }, false]]) {
             for (const n of [1, 2, 3, 5, 6, 8]) {
               globalThis.__POP_FAULT = n
-              const e = await createEngine({ modelUrl: url })
+              const e = await createEngine({ modelUrl: url, tune: false })
               delete globalThis.__POP_FAULT
               if (pipe1) globalThis.__DECODE_PIPE = 1
               const before = e.capabilities.activation
@@ -379,6 +379,10 @@ try {
           }
           eF.dispose()
         }
+        // a tuned engine (shapes timed at load, or read back) decodes the same tokens as the default shapes
+        const eT = await createEngine({ modelUrl: url, tune: false })
+        out.intUntuned = (await eT.generate(ids.slice(0, K), { maxTokens: N })).tokens
+        eT.dispose()
         return { ok: true, ...out }
       } catch (e) { return { ok: false, error: String(e && e.stack || e) } }
     }, { base: `http://127.0.0.1:${port}`, name, ids: tp.ids })
@@ -408,6 +412,7 @@ try {
     same('integer decode is deterministic', t.intGen2, t.intGen)
     same('integer decode: sampled path == greedy', t.intSamp, t.intGen)
     same('integer decode: no-subgroup device == subgroup device', t.intNosg, t.intGen)
+    same('integer decode: tuned kernel shapes == default shapes', t.intUntuned, t.intGen)
     same('integer decode: a failed self-check at load leaves a float engine', t.faultLoad, t.faultLoadWant)
     { const ok = t.faults.length === 0; console.log(`  [${ok ? 'PASS' : 'FAIL'}] integer decode: an out-of-range step at checks 1,2,3,5,6,8 (greedy, one batch at a time, sampled path) falls back to float from that step${ok ? '' : '\n      ' + t.faults.join('\n      ')}`); if (!ok) fail++ }
     // 35 dB here: these tiny random models (hidden 256, Hadamard blocks down to 64) quantize a little

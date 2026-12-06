@@ -19,6 +19,7 @@ import { createHybridLayer, hybridScratchPerTok as hybridScratchBytesPerTok, REC
 import { checkManifest, createAuxReader, createWeightLoader, finalNormName, isHeadShared, openDataStream, planWeights, signTables, synthRope, weightFormat } from './loader'
 import { createOps, type KvCache, type LayerEnv } from './ops'
 import { compilePipelines, planKernels, type PopCfg } from './pipelines'
+import { POP_CANDIDATES, tuneGet, tuneKey, tunePop, tuneSet, type PopUse } from './tune'
 import { draftNgram, pldWorthIt, PLD_PROBATION } from './pld'
 import { createRuntime, isWebKit } from './runtime'
 import { MT19937, affectedIds, applyDry, ngramBans, sampleFromCandidates } from './sampler'
@@ -314,8 +315,27 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   const popO = typeof popHook === 'object' ? popHook : {}
   const pop: PopCfg | null =
     fmt.ternary && A.hadamard && A.hadamard.block_size % 32 === 0 && (opts.activation ?? 'int8') === 'int8' && popHook !== false
-      ? { mb: popO.mb ?? 7, def: popO.def ?? [1, 4], shapes: popO.shapes ?? {} }
+      ? { mb: popO.mb ?? 7, def: popO.def ?? POP_CANDIDATES[0], shapes: popO.shapes ?? {} }
       : null
+  // The kernel shape per kind of matrix: a stored tuning result for this adapter + browser +
+  // model, else every candidate is compiled and timed once the weights are in (see src/tune.ts).
+  const popKey = pop ? tuneKey(adapter, `g${fmt.group}|mb${pop.mb}|h${A.hidden}|i${A.intermediate}|v${A.vocab}|L${A.layers}`) : ''
+  let popTune = false // time the candidate shapes after the load
+  let popStore = false // keep the outcome
+  let popChecked = false // the self-check already ran on this adapter + browser + model ...
+  let popFailed = false //  ... and failed: float kernels, without checking again
+  if (pop && (opts.tune ?? true) && !popO.shapes && !popO.def) {
+    popStore = true
+    const stored = await tuneGet(popKey)
+    if (stored) {
+      pop.shapes = stored.shapes
+      popChecked = true
+      popFailed = stored.checked === false
+    } else {
+      pop.tune = POP_CANDIDATES
+      popTune = true
+    }
+  }
   const kernels = planKernels({ A, useSG, sgMax, WG_NS, kv16, kv8, actF16, roll, ternary: fmt.ternary, group: fmt.group, pop })
   const { ROWS_MR, ATT, ROPE_K, COPY_KV } = kernels
   // Cold-start overlap, part 2: compilation is not awaited here. It runs while the weights
@@ -2292,11 +2312,29 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
       poolInvalidate()
     },
   }
+  // Integer decode, first load on this adapter + browser: time the candidate kernel shapes on
+  // the model's own matrices - the largest of each kind - and keep the fastest (src/tune.ts).
+  if (pop && popTune) {
+    const uses = new Map<string, PopUse>()
+    for (const [name, w] of Object.entries(W)) {
+      if (!w.ternary || !w.rot || !w.sign || w.K! % 128 !== 0) continue
+      const head = name === 'lm_head'
+      const mode = head ? 0 : name.endsWith('mlp.gateup') ? 2 : w.N1 || name.endsWith('.qkv') || name.endsWith('.inz') ? 0 : 1
+      const n: [number, number, number] = head ? [w.N!, 0, 0] : mode === 2 ? [w.N0!, 0, 0] : mode === 1 ? [w.N!, 0, 0] : [w.N0!, w.N1!, w.N2!]
+      const key = head ? 'head' : `${mode}:${w.K}`
+      const had = uses.get(key)
+      if (!had || n[0] + n[1] + n[2] > had.n[0] + had.n[1] + had.n[2]) uses.set(key, { key, mode, w, n })
+    }
+    pop.shapes = await tunePop(device, pipelines, pop, [...uses.values()], POP_CANDIDATES)
+    poolInvalidate()
+  }
   // Integer decode's load-time self-check: two decode steps from an empty cache on the float
   // kernels and on the integer ones must give the same logits up to the int8 rounding (a cosine
   // of 0.9995 or more on every model measured; a broken popcount path on some driver gives
-  // noise). Failing it, the engine runs the float kernels.
-  if (pop) {
+  // noise). Failing it, the engine runs the float kernels. The outcome is stored with the
+  // tuning record, so the check runs once per adapter + browser version + model.
+  if (pop && popFailed) popOff('logits that did not match the float kernels when this device was first checked')
+  if (pop && !popChecked) {
     const toks = [A.eos % A.vocab, 100 % A.vocab]
     let f: Float32Array = new Float32Array(0),
       q: Float32Array = f
@@ -2314,6 +2352,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
     if (!(cos >= POP_SELFCHECK_COS) || (globalThis as { __POP_FAULT_LOAD?: boolean }).__POP_FAULT_LOAD === true) popOff(`logits that do not match the float kernels at load (cosine ${cos.toFixed(4)})`)
     fullHistory = []
     cacheLen = 0
+    if (popStore) void tuneSet(popKey, { shapes: pop.shapes, checked: popLive() })
     if ((globalThis as { __POP_LOG?: boolean }).__POP_LOG) console.log(`bitgpu: integer decode self-check cosine ${cos.toFixed(6)}`)
   }
   return api

@@ -41,6 +41,8 @@ export interface PopCfg {
   mb: number
   def: [number, number]
   shapes: Record<string, [number, number]>
+  /** shapes to compile for every mode besides the ones in use: the micro-tuner's candidates */
+  tune?: Array<[number, number]>
 }
 /** The compiled name of matmul_t2_pop for a mode and shape. */
 export const popKernel = (mode: number, [rows, ks]: [number, number]): string => `matmul_t2_pop_m${mode}r${rows}k${ks}`
@@ -151,6 +153,7 @@ export function planKernels(cfg: KernelCfg) {
       }
       for (const mode of [0, 1, 2]) add(mode, pop.def)
       for (const [key, sh] of Object.entries(pop.shapes)) add(key === 'head' ? 0 : Number(key.split(':')[0]), sh)
+      for (const sh of pop.tune ?? []) for (const mode of [0, 1, 2]) add(mode, sh)
       specs.push(...want.values())
     }
   }
