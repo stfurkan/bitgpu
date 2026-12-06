@@ -53,6 +53,19 @@ export function createHybridLayer(env: LayerEnv) {
   const { Kc, Vc, Ksc, Vsc } = env.kv
   const { actBuf, actBuf16, setup, run, runN, grid2d } = rt
   const { rms, fusedMM, residMM, appendKV, rotIn, rmsIn, rotate, denseMM } = env.ops
+  // attn1_scores' output [heads, positions], shared by every full-attention layer (their
+  // dispatches run in order) and regrown by doubling as the context grows. The decode pool
+  // rebuilds a bind group when a bound buffer changes, and a destroyed buffer lives on until the
+  // submitted work that uses it is done.
+  let attScores: GPUBuffer | null = null
+  const scoresFor = (L: number): GPUBuffer => {
+    const need = A.heads * L * 4
+    if (!attScores || attScores.size < need) {
+      attScores?.destroy()
+      attScores = device.createBuffer({ size: Math.max(A.heads * 1024 * 4, 1 << (32 - Math.clz32(need - 1))), usage: GPUBufferUsage.STORAGE })
+    }
+    return attScores
+  }
   const hy = A.hybrid!
   const KV = A.kv_heads,
     Dh = A.head_dim,
@@ -252,7 +265,20 @@ export function createHybridLayer(env: LayerEnv) {
       appendKV(pass, vv, 1, li, S * KV, posBase * KV)
       const att = actBuf(S * H * Dh)
       const aP: Array<['u' | 'f', number]> = [['u', S], ['u', H], ['u', KV], ['u', Dh], ['f', 1 / Math.sqrt(Dh)], ['u', posBase], ['u', 0], ['u', 0]]
-      if (kv8) runN(pass, 'attention_online_cache_kv8', aP, [qr, Kc[li], Ksc[li], Vc[li], Vsc[li]], att, S * H)
+      if (S === 1 && !rt.FORCE_SLOW && (globalThis as { __ATTN1?: boolean }).__ATTN1 !== false) {
+        // a decode step: every cached position its own thread (attn1_scores), then softmax and
+        // the weighted sum of V (attn1_mix) - two short dispatches whose time does not grow with
+        // the context, where the online kernel below walks the positions in series
+        const L = posBase + 1
+        const sc = scoresFor(L)
+        const sP: Array<['u' | 'f', number]> = [['u', H], ['u', KV], ['u', Dh], ['u', L], ['f', 1 / Math.sqrt(Dh)], ['u', 0], ['u', 0], ['u', 0]]
+        setup(pass, kv8 ? 'attn1_scores_kv8' : 'attn1_scores', sP, kv8 ? [qr, Kc[li], Ksc[li]] : [qr, Kc[li]], [sc])
+        const [sx, sy] = grid2d(Math.ceil((H * L) / 64))
+        pass.dispatchWorkgroups(rt.isFull('attn1_scores') ? sx : 1, rt.isFull('attn1_scores') ? sy : 1, 1)
+        setup(pass, kv8 ? 'attn1_mix_kv8' : 'attn1_mix', [['u', H], ['u', KV], ['u', Dh], ['u', L], ['u', 0], ['u', 0], ['u', 0], ['u', 0]], kv8 ? [sc, Vc[li], Vsc[li]] : [sc, Vc[li]], [att])
+        const [mx, my] = grid2d((H * Dh) / 4)
+        pass.dispatchWorkgroups(rt.isFull('attn1_mix') ? mx : 1, rt.isFull('attn1_mix') ? my : 1, 1)
+      } else if (kv8) runN(pass, 'attention_online_cache_kv8', aP, [qr, Kc[li], Ksc[li], Vc[li], Vsc[li]], att, S * H)
       else runN(pass, 'attention_online_cache', aP, [qr, Kc[li], Vc[li]], att, S * H)
       // output gate: att * sigmoid(gate), the gate being the second half of the doubled q
       // projection. A Hadamard-basis o_proj takes it inside its input rotation.

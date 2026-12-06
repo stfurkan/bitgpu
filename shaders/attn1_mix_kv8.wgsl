@@ -1,0 +1,53 @@
+// Decode-step attention for the Qwen3.5 full-attention layers, stage 2 of 2: softmax over the
+// scores of attn1_scores.wgsl and the weighted sum of the cached values. One workgroup per
+// (head, four output dims); its 64 threads split the positions between them (thread t takes
+// positions t, t + 64, ...), find the largest score, then sum exp(score - max) and
+// exp(score - max) * v, each through a workgroup reduction. The softmax is redone by every
+// workgroup of a head (64 of them at head_dim 256): cheap, and it keeps this to one dispatch.
+// This is the q8 KV variant of attn1_mix.wgsl (values read as 4 x snorm8 times a block scale).
+struct Params { H: u32, KV: u32, D: u32, L: u32, _0: u32, _1: u32, _2: u32, _3: u32 };
+@group(0) @binding(0) var<uniform> p: Params;
+@group(0) @binding(1) var<storage, read> scores: array<f32>;      // [H, L]
+@group(0) @binding(2) var<storage, read> vcQ: array<u32>;         // cache [cap*KV, D/4] packed snorm8
+@group(0) @binding(3) var<storage, read> vcS: array<f32>;         // cache [cap*KV, D/32] block scales
+@group(0) @binding(4) var<storage, read_write> outp: array<vec4<f32>>; // [H, D/4]
+var<workgroup> rmax: array<f32, 64>;
+var<workgroup> racc: array<vec4<f32>, 64>;
+var<workgroup> rsum: array<f32, 64>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+  let w = wid.y * nwg.x + wid.x;          // (head, chunk of four dims)
+  let D4 = p.D / 4u;
+  let live = w < p.H * D4;                // a padded grid can overshoot: compute, write nothing
+  let h = min(w / D4, p.H - 1u);
+  let c = w % D4;
+  let t = lid.x;
+  let sb = h * p.L;
+  let hkv = h / (p.H / p.KV);
+  var m = -3.0e38;
+  for (var j = t; j < p.L; j = j + 64u) { m = max(m, scores[sb + j]); }
+  rmax[t] = m;
+  workgroupBarrier();
+  for (var s = 32u; s > 0u; s = s >> 1u) {
+    if (t < s) { rmax[t] = max(rmax[t], rmax[t + s]); }
+    workgroupBarrier();
+  }
+  let top = rmax[0];
+  var acc = vec4<f32>(0.0);
+  var l = 0.0;
+  for (var j = t; j < p.L; j = j + 64u) {
+    let e = exp(scores[sb + j] - top);
+    l = l + e;
+    let row = j * p.KV + hkv;
+    acc = acc + (e * vcS[row * (p.D / 32u) + (c >> 3u)]) * unpack4x8snorm(vcQ[row * D4 + c]);
+  }
+  racc[t] = acc;
+  rsum[t] = l;
+  workgroupBarrier();
+  for (var s = 32u; s > 0u; s = s >> 1u) {
+    if (t < s) { racc[t] = racc[t] + racc[t + s]; rsum[t] = rsum[t] + rsum[t + s]; }
+    workgroupBarrier();
+  }
+  if (t == 0u && live) { outp[h * D4 + c] = racc[0] / rsum[0]; }
+}

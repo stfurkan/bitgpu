@@ -13,6 +13,7 @@
 //            prefill-without   prefill: cost of each part = full minus without it
 //            seq       every dispatch of one decode step, by kernel and size
 //            sampled   generate() tok/s: greedy vs the per-step sampler path
+//   PROFILE_PROMPT=429 runs the decode modes after a prompt of that many tokens.
 //   PROFILE_GLOBALS='{"__HADAMARD2":true}' sets engine test hooks in the page (here: the older
 //   two-pass rotation kernel), for A/B runs of one build.
 //
@@ -44,7 +45,7 @@ try {
   page.on('pageerror', (e) => console.log('[pageerror]', e.message))
   page.on('console', (m) => console.log(m.text()))
   await page.goto(`${base}/examples/worker.html`, { waitUntil: 'load' })
-  await page.evaluate(async ({ tag, mode, PF, extra, globals }) => {
+  await page.evaluate(async ({ tag, mode, PF, extra, globals, promptLen }) => {
     for (const [k, v] of Object.entries(globals)) globalThis[k] = v // engine test hooks, e.g. PROFILE_GLOBALS='{"__HADAMARD2":true}'
     const log = (...a) => console.log(...a)
     // ---- instrumentation ----
@@ -73,6 +74,7 @@ try {
     // role of a dispatch: by kernel, and for the ternary matmuls by size (the head has one workgroup or thread group per vocab row)
     function roleOf(label, n) {
       if (/^hadamard/.test(label)) return 'rotation'
+      if (/^attn1/.test(label)) return 'full attention + glue'
       if (/^matmul_t2/.test(label)) return n >= VOCAB * 0.9 ? 'lm_head' : 'layer matmul'
       if (/^embed_gather/.test(label)) return 'embed'
       if (/^(argmax|sampler|topk)/.test(label)) return 'argmax'
@@ -90,7 +92,11 @@ try {
     const engine = await createEngine({ modelUrl: `./model-${tag}`, ...opts })
     const cap = engine.capabilities
     log(`${tag}: ${man.arch.layers} layers, hidden ${man.arch.hidden}, subgroups=${cap.useSubgroups} (${cap.subgroupSize}), timestamp-query=${cap.timestampQuery}, kv ${cap.kvCache}`)
-    const ids = fp.ids
+    // decode modes run after this prompt: the fixture's, or with PROFILE_PROMPT=<n> the fixture's
+    // prompt and reply repeated to n tokens (decode cost grows with the context on the
+    // full-attention layers)
+    let ids = fp.ids
+    if (promptLen > 0) { const long = []; while (long.length < promptLen) long.push(...fp.ids, ...fp.known_good); ids = long.slice(0, promptLen) }
     const src = (r) => (cap.timestampQuery ? r.tsMs : r.gpuMs)
     if (mode === 'seq' || mode === 'decode') {
       await engine.profileDecode(ids, 6, null)
@@ -215,5 +221,5 @@ try {
       log(`  sum of parts ${sum.toFixed(0)} ms vs full ${best.full.toFixed(0)} ms`)
     }
     engine.dispose()
-  }, { tag, mode, PF: Number(pfArg), extra: extraArg, globals: JSON.parse(process.env.PROFILE_GLOBALS || '{}') })
+  }, { tag, mode, PF: Number(pfArg), extra: extraArg, globals: JSON.parse(process.env.PROFILE_GLOBALS || '{}'), promptLen: Number(process.env.PROFILE_PROMPT || 0) })
 } finally { await browser.close(); server.close() }

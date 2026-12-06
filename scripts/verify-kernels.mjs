@@ -408,6 +408,72 @@ console.log('\ntop-K (topk_scan + topk_merge) and greedy argmax (argmax_chunks +
   }
   await page.close()
 }
+// 4. Decode attention: attn1_scores + attn1_mix (and their q8 KV variants) against the online
+//    kernel they replace on a decode step, attention_online_cache(_kv8), on the same query and
+//    cache - short and long contexts, a context that is not a multiple of the 64 threads.
+const runAttn1 = async ({ src, cases }) => {
+  const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' })
+  const device = await adapter.requestDevice()
+  device.pushErrorScope('validation')
+  const U = GPUBufferUsage
+  const mk = (code, constants) => device.createComputePipeline({ layout: 'auto', compute: { module: device.createShaderModule({ code }), entryPoint: 'main', constants } })
+  const uni = (words) => { const b = device.createBuffer({ size: 32, usage: U.UNIFORM | U.COPY_DST }); device.queue.writeBuffer(b, 0, words); return b }
+  const up = (a) => { const b = device.createBuffer({ size: a.byteLength, usage: U.STORAGE | U.COPY_DST | U.COPY_SRC }); device.queue.writeBuffer(b, 0, a); return b }
+  const sto = (n) => device.createBuffer({ size: n * 4, usage: U.STORAGE | U.COPY_SRC })
+  const bind = (p, bufs) => device.createBindGroup({ layout: p.getBindGroupLayout(0), entries: bufs.map((buffer, binding) => ({ binding, resource: { buffer } })) })
+  const read = async (b, n) => { const rb = device.createBuffer({ size: n * 4, usage: U.MAP_READ | U.COPY_DST }); const e = device.createCommandEncoder(); e.copyBufferToBuffer(b, 0, rb, 0, n * 4); device.queue.submit([e.finish()]); await rb.mapAsync(GPUMapMode.READ); const o = new Float32Array(rb.getMappedRange().slice(0)); rb.destroy(); return o }
+  const out = []
+  for (const { name, H, KV, D, L, q8, seed } of cases) {
+    let s = seed >>> 0
+    const rnd = () => ((s = (Math.imul(s, 1664525) + 1013904223) >>> 0) / 4294967296) - 0.5
+    const q = new Float32Array(H * D).map(() => rnd() * 2)
+    const params = (a, b, c, d, f) => { const buf = new ArrayBuffer(32); const dv = new DataView(buf); [a, b, c, d].forEach((v, i) => dv.setUint32(i * 4, v, true)); if (f !== undefined) dv.setFloat32(16, f, true); return new Uint8Array(buf) }
+    const scale = 1 / Math.sqrt(D)
+    let kB, vB
+    if (q8) { // packed snorm8 + one scale per 32 elements
+      const pack = () => { const w = new Uint32Array(L * KV * D / 4).map(() => (Math.random() * 4294967296) >>> 0); const sc = new Float32Array(L * KV * D / 32).map(() => 0.5 + Math.abs(rnd())); return [up(w), up(sc)] }
+      kB = pack(); vB = pack()
+    } else { kB = [up(new Float32Array(L * KV * D).map(() => rnd() * 2))]; vB = [up(new Float32Array(L * KV * D).map(() => rnd() * 2))] }
+    const qB = up(q), sc = sto(H * L), a = sto(H * D), b = sto(H * D)
+    const sfx = q8 ? '_kv8' : ''
+    const pS = mk(src['attn1_scores' + sfx]), pM = mk(src['attn1_mix' + sfx]), pR = mk(src['attention_online_cache' + sfx], { WGD: D })
+    const enc = device.createCommandEncoder()
+    const pass = enc.beginComputePass()
+    pass.setPipeline(pS); pass.setBindGroup(0, bind(pS, [uni(params(H, KV, D, L, scale)), qB, ...kB, sc])); pass.dispatchWorkgroups(Math.ceil((H * L) / 64))
+    pass.setPipeline(pM); pass.setBindGroup(0, bind(pM, [uni(params(H, KV, D, L)), sc, ...vB, a])); pass.dispatchWorkgroups((H * D) / 4)
+    // the reference: S = 1 query at position L - 1 (Params: S, H, KV, D, scale, posBase)
+    const rp = new ArrayBuffer(32); const dv = new DataView(rp); [1, H, KV, D].forEach((v, i) => dv.setUint32(i * 4, v, true)); dv.setFloat32(16, scale, true); dv.setUint32(20, L - 1, true)
+    pass.setPipeline(pR); pass.setBindGroup(0, bind(pR, [uni(new Uint8Array(rp)), qB, ...(q8 ? [kB[0], kB[1], vB[0], vB[1]] : [kB[0], vB[0]]), b])); pass.dispatchWorkgroups(H)
+    pass.end()
+    device.queue.submit([enc.finish()])
+    const ga = await read(a, H * D), gb = await read(b, H * D)
+    let mad = 0, ref = 0
+    for (let i = 0; i < ga.length; i++) { mad = Math.max(mad, Math.abs(ga[i] - gb[i])); ref = Math.max(ref, Math.abs(gb[i])) }
+    out.push({ name, mad, ref })
+  }
+  const val = await device.popErrorScope()
+  device.destroy()
+  return { out, err: val && val.message }
+}
+console.log('\ndecode attention (attn1_scores + attn1_mix) vs the online kernel')
+{
+  const page = await browser.newPage()
+  page.on('console', (m) => { if (m.type() === 'error') console.log('  [page error]', m.text()) })
+  await page.goto(`http://127.0.0.1:${port}/`)
+  await page.waitForFunction(() => !!navigator.gpu, { timeout: 10000 })
+  const src = Object.fromEntries(['attn1_scores', 'attn1_mix', 'attn1_scores_kv8', 'attn1_mix_kv8', 'attention_online_cache', 'attention_online_cache_kv8'].map((n) => [n, readFileSync(join(REPO, 'shaders', `${n}.wgsl`), 'utf8')]))
+  const cases = []
+  let seed = 11
+  for (const q8 of [false, true]) for (const [H, KV, D, L] of [[8, 2, 256, 1], [8, 2, 256, 37], [8, 2, 256, 430], [16, 4, 256, 1500], [4, 2, 128, 65]]) cases.push({ name: `${q8 ? 'q8 ' : 'f32'} H=${H} KV=${KV} D=${D} L=${L}`, H, KV, D, L, q8, seed: seed++ })
+  const r = await page.evaluate(runAttn1, { src, cases })
+  if (r.err) { console.log(`  [FAIL] validation: ${r.err}`); fails++ }
+  for (const c of r.out) {
+    const ok = c.mad <= 2e-5 * Math.max(1, c.ref) && c.ref > 0
+    if (!ok) fails++
+    console.log(`  [${ok ? 'PASS' : 'FAIL'}] ${c.name.padEnd(28)} max|Δ|=${c.mad.toExponential(2)} (largest value ${c.ref.toFixed(2)})`)
+  }
+  await page.close()
+}
 await browser.close()
 server.close()
 console.log(fails === 0 ? '\nALL KERNELS PASS' : `\n${fails} KERNEL(S) FAILED`)

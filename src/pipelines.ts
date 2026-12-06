@@ -127,6 +127,7 @@ export function planKernels(cfg: KernelCfg) {
     specs.push(['deltanet_norm_gate', { WG: 64 }])
     specs.push(['attention_online', { WGD: A.head_dim }])
     specs.push([kv8 ? 'attention_online_cache_kv8' : 'attention_online_cache', { WGD: A.head_dim }])
+    for (const n of ['attn1_scores', 'attn1_mix']) specs.push([kv8 ? `${n}_kv8` : n]) // the decode step's form
   }
   // short-segment prefill GEMMs: the multi-row scalar kernels at 4 and 8 rows per thread
   for (const n of ['matmul_split_mr', 'matmul_resid_mr']) for (const rows of [4, 8]) specs.push([n, { ROWS: rows }, `${n}${rows}`])

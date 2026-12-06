@@ -176,6 +176,10 @@ about twice the speed of the float kernels (which do one float multiply per weig
 | Ternary-Bonsai-2 2B, Safari 27.2, greedy | 22.5 | **31** |
 | Ternary-Bonsai-2 2B, Safari 27.2, sampled chat | 18.2 | **28** |
 
+The 2B keeps that speed deep into a conversation: 74 tok/s for 128 tokens after a 429-token
+prompt (sampled chat 59). A decode step's attention used to walk the cached positions one by
+one, which cost a third of the step at that depth; it now gives every position its own thread.
+
 (Float decode as it was before the integer path existed. The float kernels that remain as its
 fallback, and behind `activation: 'f32'`, are slower than that - 29 tok/s on the 2B in Chrome,
 16 in Safari - because the weights are now stored for the integer kernel.)
