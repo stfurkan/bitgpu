@@ -17,6 +17,9 @@
 //        8 = also write the normed vector to y2
 //       16 = read the input regrouped: element g takes x[h + hd * (g/hd/rep + nk * (g/hd % rep))]
 //            with h = g % hd (value heads tiled -> grouped, see gdn_regroup.wgsl)
+//       32 = gated attention output: multiply the input by sigmoid(gate), the gate read in place
+//            from the doubled q projection bound as `gamma`: [rows, W / hd heads, 2 hd], gate in
+//            the second half of each head (gate_sigmoid.wgsl after split_head.wgsl)
 // Workgroup memory is 4 * BSZ bytes: exactly WebGPU's guaranteed 16 KB at BSZ = 4096.
 override LN: u32 = 128u;                  // threads per workgroup, a power of two, BSZ/16 <= LN <= BSZ
 override BSZ: u32 = 512u;                 // Hadamard block size
@@ -25,7 +28,7 @@ struct Params { rows: u32, W: u32, flags: u32, eps: f32, scale: f32, hd: u32, nk
 @group(0) @binding(0) var<uniform> p: Params;
 @group(0) @binding(1) var<storage, read> x: array<f32>;         // [rows, W]
 @group(0) @binding(2) var<storage, read> signs: array<f32>;     // [W] +1 / -1
-@group(0) @binding(3) var<storage, read> gamma: array<f32>;     // [W] norm weight (flag 4)
+@group(0) @binding(3) var<storage, read> gamma: array<f32>;     // [W] norm weight (flag 4), or the gate source (flag 32)
 @group(0) @binding(4) var<storage, read_write> y: array<f32>;   // [rows, W]
 @group(0) @binding(5) var<storage, read_write> y2: array<f32>;  // [rows, W] (flag 8)
 var<workgroup> a: array<f32, BSZ>;
@@ -63,6 +66,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
     }
     var v = x[rbase + src];
     if (norm) { v = v * inv * gamma[src]; }
+    if ((p.flags & 32u) != 0u) { v = v / (1.0 + exp(-gamma[2u * rbase + (g / p.hd) * 2u * p.hd + p.hd + g % p.hd])); }
     if ((p.flags & 8u) != 0u && live) { y2[rbase + g] = v; }
     if ((p.flags & 1u) != 0u) { v = v * signs[g]; }
     loc[j] = v;

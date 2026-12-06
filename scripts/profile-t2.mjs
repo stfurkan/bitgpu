@@ -74,7 +74,7 @@ try {
       if (/^matmul_t2/.test(label)) return n >= VOCAB * 0.9 ? 'lm_head' : 'layer matmul'
       if (/^embed_gather/.test(label)) return 'embed'
       if (/^(argmax|sampler|topk)/.test(label)) return 'argmax'
-      if (/^attention/.test(label) || /^(rope|rmsnorm_rope|copy_kv|split_head|gate_sigmoid|slice_cols)/.test(label)) return 'full attention + glue'
+      if (/^attention/.test(label) || /^(rope|norm_rope|rmsnorm_rope|copy_kv|split_head|gate_sigmoid|slice_cols)/.test(label)) return 'full attention + glue'
       if (/^(deltanet|conv1d|gdn_regroup|matmul_f32)/.test(label)) return 'GDN recurrence + glue'
       if (/^rmsnorm/.test(label)) return 'rmsnorm'
       if (/^(swiglu|copy|add)/.test(label)) return 'swiglu + copies'

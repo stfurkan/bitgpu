@@ -97,7 +97,10 @@ export function createHybridLayer(env: LayerEnv) {
     // attention stay f32, and the residual stream stays f32. Pays on packed-f16 GPUs (NVIDIA/AMD).
     const af = actF16 && S === 1 && !rt.FORCE_SLOW
     const linear = hy.layer_types[li] === 'linear'
-    const wIn = w(linear ? 'linear.in_qkv' : 'attn.q_proj')
+    // Ternary models carry the projections of one input fused (see the weight loader): in_qkv|z,
+    // q|k|v and gate|up are one weight and one dispatch each; 1-bit hybrids keep them apart.
+    const fusedW = W[`layers.${li}.mlp.gateup`] !== undefined
+    const wIn = w(fusedW ? (linear ? 'linear.inz' : 'attn.qkv') : linear ? 'linear.in_qkv' : 'attn.q_proj')
     // The normed hidden, and the form the layer's input projections read: the same buffer for
     // plain-basis weights (the 1-bit 27B); for Hadamard-basis weights (Ternary-Bonsai-2) the
     // rotated copy, produced by the same dispatch as the norm. The rotation depends only on the
@@ -115,7 +118,12 @@ export function createHybridLayer(env: LayerEnv) {
     let h2: GPUBuffer
     if (linear) {
       const mixed = actBuf(S * CONVDIM)
-      fusedMM(pass, w('linear.in_qkv'), n1r, S, [mixed, dummy, dummy2], af) // hidden -> q|k|v
+      const z = actBuf(S * VALDIM)
+      if (fusedW) fusedMM(pass, wIn, n1r, S, [mixed, z, dummy], af) // hidden -> q|k|v and the output gate z
+      else {
+        fusedMM(pass, wIn, n1r, S, [mixed, dummy, dummy2], af) // hidden -> q|k|v
+        fusedMM(pass, w('linear.z'), n1r, S, [z, dummy, dummy2], af)
+      }
       const convd = actBuf(S * CONVDIM)
       const cvSt = (CONVK - 1) * CONVDIM
       setup(pass, 'conv1d_causal', [['u', S], ['u', CONVDIM], ['u', CONVK], ['u', ls]], [mixed, w('linear.conv1d').buf!, hyCS[li][par]], [convd, hyCS[li][par ^ 1]])
@@ -173,8 +181,6 @@ export function createHybridLayer(env: LayerEnv) {
           }
         }
       }
-      const z = actBuf(S * VALDIM)
-      fusedMM(pass, w('linear.z'), n1r, S, [z, dummy, dummy2], af)
       const normed = actBuf(S * VALDIM)
       runN(pass, 'deltanet_norm_gate', [['u', S * NV], ['u', DKV], ['f', A.rms_eps], ['u', 0]], [core, z, w('linear.norm').buf!], normed, S * NV)
       // out_proj reads the value heads grouped when the file says so (its folded columns could
@@ -185,47 +191,67 @@ export function createHybridLayer(env: LayerEnv) {
       residMM(pass, wo, wo.rot ? rotate(pass, normed, S, VALDIM, grouped ? { regroup: [DKV, NK, NV / NK] } : {}) : normed, h, S, h2)
     } else {
       const qg = actBuf(S * H * Dh * 2)
-      fusedMM(pass, w('attn.q_proj'), n1r, S, [qg, dummy, dummy2], af) // doubled: query | gate
-      const query = actBuf(S * H * Dh),
-        gate = actBuf(S * H * Dh)
-      run(pass, 'split_head', [['u', S], ['u', H], ['u', Dh], ['u', 0]], [qg], query, S * H * Dh)
-      run(pass, 'split_head', [['u', S], ['u', H], ['u', Dh], ['u', Dh]], [qg], gate, S * H * Dh)
-      const qn = actBuf(S * H * Dh),
-        qr = actBuf(S * H * Dh)
-      rms(pass, query, `layers.${li}.attn.q_norm`, S * H, Dh, qn)
-      run(pass, 'rope_partial', [['u', S], ['u', H], ['u', Dh], ['u', ROPE_D]], [qn, cos, sin], qr, S * H * Dh)
       const kk = actBuf(S * KV * Dh)
-      fusedMM(pass, w('attn.k_proj'), n1r, S, [kk, dummy, dummy2], af)
-      const kn = actBuf(S * KV * Dh),
-        kr = actBuf(S * KV * Dh)
-      rms(pass, kk, `layers.${li}.attn.k_norm`, S * KV, Dh, kn)
-      run(pass, 'rope_partial', [['u', S], ['u', KV], ['u', Dh], ['u', ROPE_D]], [kn, cos, sin], kr, S * KV * Dh)
       const vv = actBuf(S * KV * Dh)
-      fusedMM(pass, w('attn.v_proj'), n1r, S, [vv, dummy, dummy2], af)
+      if (fusedW) fusedMM(pass, wIn, n1r, S, [qg, kk, vv], af) // q (doubled: query | gate), k, v
+      else {
+        fusedMM(pass, wIn, n1r, S, [qg, dummy, dummy2], af)
+        fusedMM(pass, w('attn.k_proj'), n1r, S, [kk, dummy, dummy2], af)
+        fusedMM(pass, w('attn.v_proj'), n1r, S, [vv, dummy, dummy2], af)
+      }
+      // q and k: per-head RMSNorm + partial RoPE in one dispatch each; the query half of the
+      // doubled q projection is read in place
+      const qr = actBuf(S * H * Dh),
+        kr = actBuf(S * KV * Dh)
+      const prep = (x: GPUBuffer, norm: string, heads: number, stride: number, out: GPUBuffer): void => {
+        setup(pass, 'norm_rope', [['u', S], ['u', heads], ['u', Dh], ['u', ROPE_D], ['u', stride], ['f', A.rms_eps], ['u', 0], ['u', 0]], [x, W[norm].buf!, cos, sin], [out])
+        const [gx, gy] = grid2d(S * heads)
+        pass.dispatchWorkgroups(gx, gy, 1)
+      }
+      prep(qg, `layers.${li}.attn.q_norm`, H, 2 * Dh, qr)
+      prep(kk, `layers.${li}.attn.k_norm`, KV, Dh, kr)
       appendKV(pass, kr, 0, li, S * KV, posBase * KV) // roped K + V into the KV cache (f32 or q8)
       appendKV(pass, vv, 1, li, S * KV, posBase * KV)
       const att = actBuf(S * H * Dh)
       const aP: Array<['u' | 'f', number]> = [['u', S], ['u', H], ['u', KV], ['u', Dh], ['f', 1 / Math.sqrt(Dh)], ['u', posBase], ['u', 0], ['u', 0]]
       if (kv8) runN(pass, 'attention_online_cache_kv8', aP, [qr, Kc[li], Ksc[li], Vc[li], Vsc[li]], att, S * H)
       else runN(pass, 'attention_online_cache', aP, [qr, Kc[li], Vc[li]], att, S * H)
-      const gated = actBuf(S * H * Dh)
-      run(pass, 'gate_sigmoid', [['u', S * H * Dh], ['u', 0], ['u', 0], ['u', 0]], [att, gate], gated, S * H * Dh)
+      // output gate: att * sigmoid(gate), the gate being the second half of the doubled q
+      // projection. A Hadamard-basis o_proj takes it inside its input rotation.
+      const wo = w('attn.o_proj')
+      let oin: GPUBuffer
+      if (wo.rot) oin = rotate(pass, att, S, H * Dh, { gate: [qg, Dh] })
+      else {
+        const gate = actBuf(S * H * Dh)
+        run(pass, 'split_head', [['u', S], ['u', H], ['u', Dh], ['u', Dh]], [qg], gate, S * H * Dh)
+        oin = actBuf(S * H * Dh)
+        run(pass, 'gate_sigmoid', [['u', S * H * Dh], ['u', 0], ['u', 0], ['u', 0]], [att, gate], oin, S * H * Dh)
+      }
       h2 = actBuf(S * Hd)
-      residMM(pass, w('attn.o_proj'), rotIn(pass, w('attn.o_proj'), gated, S), h, S, h2)
+      residMM(pass, wo, oin, h, S, h2)
     }
-    const wg = w('mlp.gate_proj')
+    const wg = w(fusedW ? 'mlp.gateup' : 'mlp.gate_proj')
     let n2r: GPUBuffer
     if (wg.rot) n2r = rmsIn(pass, wg, h2, `layers.${li}.post_attention_layernorm`, S, Hd)
     else {
       n2r = af ? actBuf16(S * Hd) : actBuf(S * Hd)
       rms(pass, h2, `layers.${li}.post_attention_layernorm`, S, Hd, n2r, af)
     }
-    const g = actBuf(S * F),
-      u = actBuf(S * F)
-    fusedMM(pass, w('mlp.gate_proj'), n2r, S, [g, dummy, dummy2], af)
-    fusedMM(pass, w('mlp.up_proj'), n2r, S, [u, dummy, dummy2], af)
     const sw = actBuf(S * F)
-    run(pass, 'swiglu', [['u', S * F], ['u', 0], ['u', 0], ['u', 0]], [g, u], sw, S * F)
+    if (fusedW && S === 1 && !rt.FORCE_SLOW) {
+      // decode: gate, up and SwiGLU in one dispatch (one workgroup per intermediate index)
+      const gx = Math.min(F, 65535)
+      rt.runWG(pass, env.useSG ? 'matmul_t2_swiglu_sg' : 'matmul_t2_swiglu_wg', [['u', wg.K!], ['u', wg.nb!], ['u', F], ['u', gx], ['u', 0], ['u', 0]], [n2r, wg.sign!, wg.scales!], [sw], gx, Math.ceil(F / gx))
+    } else {
+      const g = actBuf(S * F),
+        u = actBuf(S * F)
+      if (fusedW) fusedMM(pass, wg, n2r, S, [g, u, dummy], af)
+      else {
+        fusedMM(pass, wg, n2r, S, [g, dummy, dummy2], af)
+        fusedMM(pass, w('mlp.up_proj'), n2r, S, [u, dummy, dummy2], af)
+      }
+      run(pass, 'swiglu', [['u', S * F], ['u', 0], ['u', 0], ['u', 0]], [g, u], sw, S * F)
+    }
     const hn = actBuf(S * Hd)
     residMM(pass, w('mlp.down_proj'), rotIn(pass, w('mlp.down_proj'), sw, S), h2, S, hn)
     return hn

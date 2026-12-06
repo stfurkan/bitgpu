@@ -150,6 +150,16 @@ cosr, sinr = np.cos(emb).astype(np.float32), np.sin(emb).astype(np.float32)
 dump("rope_partial", "rope_partial.wgsl", [["u", Sr], ["u", Hr], ["u", Dr], ["u", ROT]],
      [xr, cosr, sinr], q._rope_partial(xr, cosr, sinr, ROT), Sr * Hr * Dr)
 
+# per-head RMSNorm + partial RoPE in one dispatch, reading the head from a strided row
+# (stride 2D: the query half of the doubled q projection; stride D: k)
+for tagn, stride in (("q", 2 * Dr), ("k", Dr)):
+    xs = np.random.randn(Sr, Hr, stride).astype(np.float32)
+    gm = np.random.randn(Dr).astype(np.float32)
+    hv = xs[:, :, :Dr].astype(np.float64)
+    nv = hv / np.sqrt((hv * hv).mean(-1, keepdims=True) + 1e-6) * gm
+    dump(f"norm_rope_{tagn}", "norm_rope.wgsl", [["u", Sr], ["u", Hr], ["u", Dr], ["u", ROT], ["u", stride], ["f", 1e-6], ["u", 0], ["u", 0]],
+         [xs, gm, cosr, sinr], q._rope_partial(nv.astype(np.float32), cosr, sinr, ROT), Sr * Hr * Dr, dispatch=[Sr * Hr, 1])
+
 # causal GQA attention core, head_dim 256 (online softmax)
 Sa, Ha, KVa, Da = 6, 4, 2, 256
 qa2 = np.random.randn(Sa, Ha, Da).astype(np.float32)
@@ -215,6 +225,13 @@ for group in (128, 64):   # PQ2_0 / PTQ1_0 and Q2_0
     for nm, shader, ov, sg in (("sg", "matmul_t2_split_sg.wgsl", {"GROUP": group}, True), ("wg", "matmul_t2_split_wg.wgsl", {"GROUP": group, "WG": 64}, False)):
         dump(f"t2_split_{nm}_{tag}", shader, [["u", K], ["u", K // group], ["u", N0], ["u", N1], ["u", N2], ["u", Nt]],
              [x1, words, sc], exp3, Nt, overrides=ov, dispatch=[Nt, 1], outs=[N0, N1, N2], sg=sg)
+    # decode gate/up + SwiGLU from the fused [2F, K] weight
+    Fm = 20
+    Wg, wordsg, scg = tern(2 * Fm, K, group)
+    gu = Wg @ x1
+    for nm, ov, sg in (("sg", {"GROUP": group}, True), ("wg", {"GROUP": group, "WG": 64}, False)):
+        dump(f"t2_swiglu_{nm}_{tag}", f"matmul_t2_swiglu_{nm}.wgsl", [["u", K], ["u", K // group], ["u", Fm], ["u", Fm], ["u", 0], ["u", 0]],
+             [x1, wordsg, scg], q._silu(gu[:Fm]) * gu[Fm:], Fm, overrides=ov, dispatch=[Fm, 1], sg=sg)
     # residual-fused
     N, M = 45, 5
     Wt, words, sc = tern(N, K, group)
@@ -287,7 +304,7 @@ hadamard_cases("b64inv", 2, 256, 64, True)        # single pass, inverse (pre of
 hadamard_cases("b32", 2, 96, 32, False)           # single pass, forward
 
 # the same rotation in one dispatch (workgroup-memory butterflies), with the folded-in steps
-def hadamard_wg_case(tag, rows, Wd, B, inverse=False, norm=False, plain=False, regroup=None):
+def hadamard_wg_case(tag, rows, Wd, B, inverse=False, norm=False, plain=False, regroup=None, gate=0):
     x = np.random.randn(rows, Wd)
     D = np.where(np.random.rand(Wd) < 0.5, -1.0, 1.0)
     gamma = np.random.randn(Wd) if norm else D
@@ -298,12 +315,16 @@ def hadamard_wg_case(tag, rows, Wd, B, inverse=False, norm=False, plain=False, r
         hd, nk, rep = regroup
         v = v.reshape(rows, rep, nk, hd).transpose(0, 2, 1, 3).reshape(rows, Wd)
     normed = v
+    if gate:      # gated attention output: x * sigmoid(gate), gate = second half of each head of [rows, heads, 2 hd]
+        qg = np.random.randn(rows, Wd // gate, 2 * gate)
+        gamma = qg
+        v = v / (1.0 + np.exp(-qg[:, :, gate:].reshape(rows, Wd)))
     t = v if inverse else v * D
     out = (t.reshape(rows, Wd // B, B) @ sylv(B).T / np.sqrt(B)).reshape(rows, Wd)
     if inverse:
         out = out * D
-    flags = (2 if inverse else 1) | (4 if norm else 0) | (8 if plain else 0) | (16 if regroup else 0)
-    hd, nk, rep = regroup or (1, 1, 1)
+    flags = (2 if inverse else 1) | (4 if norm else 0) | (8 if plain else 0) | (16 if regroup else 0) | (32 if gate else 0)
+    hd, nk, rep = regroup or (gate or 1, 1, 1)
     LN = min(128, B) if B <= 2048 else 256
     y2 = normed if plain else np.zeros((rows, Wd))
     dump(f"hadamard_wg_{tag}", "hadamard_wg.wgsl", [["u", rows], ["u", Wd], ["u", flags], ["f", 1e-6], ["f", float(1 / np.sqrt(B))], ["u", hd], ["u", nk], ["u", rep]],
@@ -321,6 +342,8 @@ hadamard_wg_case("b4096regroup", 1, 8192, 4096, regroup=(128, 16, 4))
 hadamard_wg_case("b1024", 2, 5120, 1024, norm=True)                        # 27B block
 hadamard_wg_case("b64inv", 2, 256, 64, inverse=True)
 hadamard_wg_case("b32", 2, 96, 32)
+hadamard_wg_case("b512gate", 2, 2048, 512, gate=256)                         # o_proj input: att * sigmoid(gate)
+hadamard_wg_case("b4096gate", 1, 4096, 4096, gate=256)
 hadamard_wg_case("b2048", 1, 4096, 2048)                                   # 128 threads x 16 elements
 
 # dense f32 matmul (the DeltaNet a/b projections: [value_heads, hidden])

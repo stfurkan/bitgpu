@@ -39,6 +39,8 @@ export interface RotOpts {
   norm?: string
   plain?: GPUBuffer
   regroup?: [number, number, number]
+  /** multiply by sigmoid(gate): the doubled q projection [rows, heads, 2 * headDim] and headDim */
+  gate?: [GPUBuffer, number]
 }
 
 export function createOps(env: OpsEnv) {
@@ -126,11 +128,11 @@ export function createOps(env: OpsEnv) {
     const scale = 1 / Math.sqrt(HB)
     if ((globalThis as { __HADAMARD2?: boolean }).__HADAMARD2 !== true) {
       const out = o.dst ?? actBuf(n)
-      const flags = (inverse ? 2 : 1) | (o.norm ? 4 : 0) | (o.plain ? 8 : 0) | (o.regroup ? 16 : 0)
-      const [hd, nk, rep] = o.regroup ?? [1, 1, 1]
+      const flags = (inverse ? 2 : 1) | (o.norm ? 4 : 0) | (o.plain ? 8 : 0) | (o.regroup ? 16 : 0) | (o.gate ? 32 : 0)
+      const [hd, nk, rep] = o.regroup ?? [o.gate ? o.gate[1] : 1, 1, 1]
       const fields: Field[] = [['u', rows], ['u', width], ['u', flags], ['f', A.rms_eps], ['f', scale], ['u', hd], ['u', nk], ['u', rep]]
       // unused bindings still need a buffer: the sign vector for gamma (both read-only), a sink for y2
-      setup(pass, 'hadamard_wg', fields, [x, signs, o.norm ? W[o.norm].buf! : signs], [out, o.plain ?? env.dummy])
+      setup(pass, 'hadamard_wg', fields, [x, signs, o.norm ? W[o.norm].buf! : o.gate ? o.gate[0] : signs], [out, o.plain ?? env.dummy])
       const [gx, gy] = rt.grid2d((rows * width) / HB)
       pass.dispatchWorkgroups(isFull('hadamard_wg') ? gx : 1, isFull('hadamard_wg') ? gy : 1, 1)
       return out
@@ -141,6 +143,14 @@ export function createOps(env: OpsEnv) {
       rms(pass, x, o.norm, rows, width, src)
     }
     if (o.regroup) src = regroup(pass, src, rows, ...o.regroup)
+    if (o.gate) {
+      const [qg, hd] = o.gate
+      const gate = actBuf(n)
+      const gated = actBuf(n)
+      run(pass, 'split_head', [['u', rows], ['u', width / hd], ['u', hd], ['u', hd]], [qg], gate, n)
+      run(pass, 'gate_sigmoid', [['u', n], ['u', 0], ['u', 0], ['u', 0]], [src, gate], gated, n)
+      src = gated
+    }
     const R1 = Math.min(HB, 64)
     const R2 = HB / R1
     const pre = inverse ? 0 : 1 // input signs on the first pass

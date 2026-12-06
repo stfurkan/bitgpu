@@ -261,6 +261,13 @@ export function planWeights(manifest: Manifest, headShared: boolean): { needBind
         : ['linear.in_qkv', 'linear.z', 'linear.a', 'linear.b', 'linear.out_proj']
       // (a dense a/b projection - Ternary-Bonsai-2 - was tracked above with the other f32 tensors)
       groups = [...roles, 'mlp.gate_proj', 'mlp.up_proj', 'mlp.down_proj'].map((s) => [`layers.${li}.${s}`]).filter(([nm]) => T[nm].kind !== 'f32')
+      if (ternary) {
+        // ternary: the projections of one input share a buffer (see the weight loader)
+        const L = (s: string): string => `layers.${li}.${s}`
+        groups = [[L('mlp.gate_proj'), L('mlp.up_proj')], [L('mlp.down_proj')]]
+        if (A.hybrid.layer_types[li] === 'full') groups.push([L('attn.q_proj'), L('attn.k_proj'), L('attn.v_proj')], [L('attn.o_proj')])
+        else groups.push([L('linear.in_qkv'), L('linear.z')], [L('linear.out_proj')])
+      }
     } else {
       groups = [
         [`layers.${li}.attn.q_proj`, `layers.${li}.attn.k_proj`, `layers.${li}.attn.v_proj`],
@@ -441,11 +448,30 @@ export function createWeightLoader(device: GPUDevice, manifest: Manifest, readRe
         ? { N: r.N!, K: r.K!, nb: r.K! / fmt.group, N0: r.N!, N1: 0, N2: 0, ternary: true, group: fmt.group, rot: r.hadamard === 'input', ...fuse([r]) }
         : { N: r.N!, K: r.K!, nb: r.K! / 128, N0: r.N!, N1: 0, N2: 0, ...fuse([r]) }
     }
+    // Ternary models fuse the projections that read the same input into one buffer, so one
+    // dispatch serves them: gate|up (with SwiGLU in the decode kernel), q|k|v, and in_qkv|z.
+    const fused = (nm: string, parts: string[]): void => {
+      const rs = parts.map((p) => T[p])
+      W[nm] = { K: rs[0].K!, nb: rs[0].K! / fmt.group, N0: rs[0].N!, N1: rs[1].N!, N2: rs[2]?.N ?? 0, ternary: true, group: fmt.group, rot: rs[0].hadamard === 'input', ...fuse(rs) }
+    }
     for (let li = 0; li < A.layers; li++) {
-      for (const s of ['mlp.gate_proj', 'mlp.up_proj', 'mlp.down_proj']) bin(`layers.${li}.${s}`)
-      if (manifest.arch.hybrid.layer_types[li] === 'full')
-        for (const s of ['attn.q_proj', 'attn.k_proj', 'attn.v_proj', 'attn.o_proj']) bin(`layers.${li}.${s}`)
-      else for (const s of ['linear.in_qkv', 'linear.z', 'linear.a', 'linear.b', 'linear.out_proj']) bin(`layers.${li}.${s}`)
+      const L = (s: string): string => `layers.${li}.${s}`
+      const full = manifest.arch.hybrid.layer_types[li] === 'full'
+      if (fmt.ternary) {
+        fused(L('mlp.gateup'), [L('mlp.gate_proj'), L('mlp.up_proj')])
+        bin(L('mlp.down_proj'))
+        if (full) {
+          fused(L('attn.qkv'), [L('attn.q_proj'), L('attn.k_proj'), L('attn.v_proj')])
+          bin(L('attn.o_proj'))
+        } else {
+          fused(L('linear.inz'), [L('linear.in_qkv'), L('linear.z')])
+          for (const s of ['linear.a', 'linear.b', 'linear.out_proj']) bin(L(s))
+        }
+        continue
+      }
+      for (const s of ['mlp.gate_proj', 'mlp.up_proj', 'mlp.down_proj']) bin(L(s))
+      if (full) for (const s of ['attn.q_proj', 'attn.k_proj', 'attn.v_proj', 'attn.o_proj']) bin(L(s))
+      else for (const s of ['linear.in_qkv', 'linear.z', 'linear.a', 'linear.b', 'linear.out_proj']) bin(L(s))
     }
   } else {
     for (let li = 0; li < A.layers; li++) {

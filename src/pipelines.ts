@@ -93,7 +93,7 @@ export function planKernels(cfg: KernelCfg) {
   const COPY_KV = kv16 ? 'copy_kv16' : 'copy' //                      K/V append into the cache (f32/f16; q8 branches)
   if (A.hybrid) {
     // qwen3_5 hybrid backbone kernels (gated DeltaNet linear layers + gated full attention).
-    for (const n of ['conv1d_causal', 'deltanet_gbeta', 'rope_partial', 'slice_cols', 'split_head', 'gate_sigmoid']) specs.push([n])
+    for (const n of ['conv1d_causal', 'deltanet_gbeta', 'rope_partial', 'norm_rope', 'slice_cols', 'split_head', 'gate_sigmoid']) specs.push([n])
     specs.push(['deltanet_recur', { WGV: A.hybrid.linear_head_dim }])
     // the decode step's single-token forms
     specs.push(['deltanet_recur1'])
@@ -111,10 +111,10 @@ export function planKernels(cfg: KernelCfg) {
     for (const n of ['matmul_t2_split', 'matmul_t2_resid', 'embed_gather_t2', 'embed_gather_t2_batch']) specs.push([n, G])
     for (const n of ['matmul_t2_split_mr', 'matmul_t2_resid_mr']) for (const rows of [4, 8]) specs.push([n, { ...G, ROWS: rows }, `${n}${rows}`])
     if (useSG) {
-      specs.push(['matmul_t2_split_sg', { ...G, SG: sgMax }])
+      for (const n of ['matmul_t2_split_sg', 'matmul_t2_swiglu_sg']) specs.push([n, { ...G, SG: sgMax }])
       specs.push(['matmul_t2_resid_mr_sg', { ...G, SG: sgMax, ROWS: ROWS_MR }])
     } else {
-      for (const n of ['matmul_t2_split_wg', 'matmul_t2_resid_wg']) specs.push([n, { ...G, WG: WG_NS }])
+      for (const n of ['matmul_t2_split_wg', 'matmul_t2_swiglu_wg', 'matmul_t2_resid_wg']) specs.push([n, { ...G, WG: WG_NS }])
     }
     for (const n of ['hadamard', 'matmul_f32', 'gdn_regroup']) specs.push([n])
     if (A.hadamard) specs.push(['hadamard_wg', { LN: hadamardThreads(A.hadamard.block_size), BSZ: A.hadamard.block_size }])
