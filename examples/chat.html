@@ -357,9 +357,10 @@
             // q8 KV: quarter-of-f32 cache memory on ANY adapter (no shader-f16 needed), which
             // pays for the 4096-token window and keeps session snapshots small.
             kvCache: 'q8',
-            // f16 activation-compute: auto-falls-back to f32 where shader-f16 is missing; a real
-            // decode win on packed-f16 GPUs (NVIDIA/AMD), ~neutral on Apple. Bit-exact, safe to default.
-            activation: 'f16',
+            // activation: the engine's default - integer decode on every model that has it (the
+            // Ternary-Bonsai-2 family and the dense 1-bit models). The 1-bit hybrid 27B has no
+            // integer kernels; it keeps f16 activations (falls back to f32 without shader-f16).
+            ...(key === 'bonsai-27b-gguf' ? { activation: 'f16' } : {}),
             maxSeqLen: 4096,
             fetchJson, fetchArrayBuffer, fetchStream,
             onProgress: (p) => { if (p.total) $('prog').value = p.loaded / p.total; },
@@ -382,7 +383,7 @@
         $('thinkMode').disabled = !m.bonsai2;
         $('prog').hidden = true;
         const cap = engine.capabilities;
-        status(`<span class="ok">ready</span> - ${key} on ${cap.adapter.vendor ?? 'your GPU'} (${cap.useSubgroups ? 'subgroups' : 'fallback'} path, kv ${cap.kvCache}, window ${cap.maxSeqLen} tokens)`);
+        status(`<span class="ok">ready</span> - ${key} on ${cap.adapter.vendor ?? 'your GPU'} (${cap.useSubgroups ? 'subgroups' : 'fallback'} path, ${cap.activation} decode, kv ${cap.kvCache}, window ${cap.maxSeqLen} tokens)`);
         // restore the previous session for this model, KV cache included - no re-prefill
         sessKey = `${key}:${cap.kvCache}`;
         try {
