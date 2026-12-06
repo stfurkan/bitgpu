@@ -1,8 +1,7 @@
 // Mean/variance statistics of the (penalty-filtered) logits for the top-n-sigma warper
 // (arXiv 2411.07641): the CPU keeps candidates with logit >= max - n * sigma, where sigma is the
 // standard deviation of the FULL logit vector (the paper's statistic - a top-K-only estimate is
-// biased). Runs AFTER sampler_penalty and BEFORE the argmax_masked rounds (those mask winners in
-// place, which would corrupt the moments). Banned entries (-inf sentinel) are excluded; numerical
+// biased). Runs AFTER sampler_penalty, on the logits the top-K selection reads. Banned entries (-inf sentinel) are excluded; numerical
 // stability comes from centering on the global max before accumulating (logits are O(10), so
 // sum-of-squares around the max stays well inside f32). Three f32s are read back:
 // out = [sum(x - max), sum((x - max)^2), count] -> CPU: var = q/c - (s/c)^2.

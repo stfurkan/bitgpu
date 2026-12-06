@@ -40,7 +40,7 @@ export type KernelSpec = [name: string, constants?: Record<string, number>, as?:
 export function planKernels(cfg: KernelCfg) {
   const { A, useSG, sgMax, WG_NS, kv16, kv8, actF16, roll, ternary, group } = cfg
   const ROWS_MR = 4 // output rows per workgroup in the multi-row GEMV
-  const specs: KernelSpec[] = [...WGSLS.map((n): [string] => [n]), ['matmul_split_tiled'], ['matmul_resid_tiled'], ['argmax'], ['embed_gather'], ['embed_gather_batch'], ['sampler_penalty'], ['argmax_masked'], ['logsumexp'], ['sampler_sigma']]
+  const specs: KernelSpec[] = [...WGSLS.map((n): [string] => [n]), ['matmul_split_tiled'], ['matmul_resid_tiled'], ['argmax'], ['embed_gather'], ['embed_gather_batch'], ['sampler_penalty'], ['argmax_masked'], ['topk_scan'], ['topk_merge'], ['logsumexp'], ['sampler_sigma']]
   if (useSG) {
     for (const n of ['rmsnorm_sg', 'attention_sg', 'matmul_split_sg', 'rmsnorm_rope_sg']) specs.push([n, { SG: sgMax }])
     specs.push(['matmul_b1_sg', { SG: sgMax, ROWS: ROWS_MR }])

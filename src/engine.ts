@@ -84,6 +84,7 @@ const PREFILL_SEG = 256 // prefill segment length; see runPrefill for why prefil
 // longer without trouble and gets real throughput from large ones, so it keeps the full segment.
 const WEBKIT_SEG_BUDGET_MS = 1000 // target GPU time per prefill segment (3x under the observed limit)
 const SEG_PROBE = 4 // first segment under a time budget: small, so even a slow device's probe stays far under the limit
+const TOPK_CHUNK = 128 // logits per thread in the top-K scans (topk_scan): short loops, a GPU thread is slow in series
 // Target GPU time for ONE submission, 0 = no limit. Prefill segments, chained decode steps and
 // prompt-lookup verify rows are all sized against it. __SEG_BUDGET_MS forces it on any browser
 // (the gates use it to run the WebKit sizing in Chrome).
@@ -986,12 +987,49 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   }
 
   // Sampled decode (do_sample): the GPU pre-filters the logits in place (repetition_penalty +
-  // no_repeat_ngram bans) and selects the top-K via K masked-argmax passes; only K (id, logit) pairs
+  // no_repeat_ngram bans) and selects the top-K on the GPU (makeTopK); only K (id, logit) pairs
   // are read back, and the CPU does temperature + softmax + MT19937 multinomial (exact transformers.js
   // semantics). Per-step (syncN=1) because the chosen token is picked on the CPU and feeds the next
   // step's embed gather. A GREEDY turn with processors (repetition_penalty / no_repeat_ngram) also
   // runs here - the chain filters, then pick() takes the penalized argmax without touching the RNG.
   // Plain greedy decode (generateImpl) is the separate, untouched GPU-resident path.
+  // Exact top-K of one row of logits into candIds/candVals, in descending order (lowest id first
+  // among equals): four dispatches that read the vocabulary twice, in parallel, instead of K
+  // single-workgroup scans (see topk_scan.wgsl). Same result as K rounds of argmax_masked, which
+  // globalThis.__TOPK_ROUNDS selects for A/B runs.
+  function makeTopK(K: number, vocab: number): { bufs: GPUBuffer[]; run: (pass: GPUComputePassEncoder, lg: GPUBuffer, candIds: GPUBuffer, candVals: GPUBuffer) => void } {
+    if ((globalThis as { __TOPK_ROUNDS?: boolean }).__TOPK_ROUNDS === true)
+      return {
+        bufs: [],
+        run: (pass, lg, candIds, candVals) => {
+          for (let r = 0; r < K; r++) {
+            setup(pass, 'argmax_masked', [['u', vocab], ['u', r], ['u', 0], ['u', 0]], [lg], [candIds, candVals])
+            pass.dispatchWorkgroups(1)
+          }
+        },
+      }
+    const C = (globalThis as { __TOPK_CHUNK?: number }).__TOPK_CHUNK ?? TOPK_CHUNK
+    const chunks = Math.ceil(vocab / C)
+    const cap = Math.max(1024, 8 * K)
+    const mk = (n: number): GPUBuffer => device.createBuffer({ size: n * 4, usage: S_ })
+    const chunkMax = mk(chunks), topIds = mk(K), topVals = mk(K), count = mk(1), listIds = mk(cap), listVals = mk(cap)
+    const scan = (pass: GPUComputePassEncoder, lg: GPUBuffer, mode: number): void => {
+      setup(pass, 'topk_scan', [['u', vocab], ['u', K], ['u', C], ['u', mode], ['u', cap], ['u', 0], ['u', 0], ['u', 0]], [lg, topVals], [chunkMax, count, listIds, listVals])
+      pass.dispatchWorkgroups(Math.ceil(chunks / 64))
+    }
+    return {
+      bufs: [chunkMax, topIds, topVals, count, listIds, listVals],
+      run: (pass, lg, candIds, candVals) => {
+        scan(pass, lg, 0) // chunk maxima
+        setup(pass, 'topk_merge', [['u', 0], ['u', K], ['u', chunks], ['u', 2]], [listIds, listVals, chunkMax, count], [topIds, topVals]) // threshold = the K-th largest
+        pass.dispatchWorkgroups(1)
+        scan(pass, lg, 1) // candidates: every logit >= threshold
+        setup(pass, 'topk_merge', [['u', cap], ['u', K], ['u', vocab], ['u', 1]], [listIds, listVals, lg, count], [candIds, candVals])
+        pass.dispatchWorkgroups(1)
+      },
+    }
+  }
+
   async function generateSampledImpl(ids: number[], posBase: number, nTokens: number, genOpts: GenerateOptions, history: number[], rngIn?: MT19937): Promise<RawGenResult> {
     await ensureKvCapacity(posBase + ids.length + nTokens)
     // `ids` = the tokens to prefill this turn (the whole prompt, or [lastToken, ...delta] on reuse).
@@ -1026,6 +1064,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
     const lg = device.createBuffer({ size: vocab * 4, usage: S_ | CS })
     const candIds = device.createBuffer({ size: KT * 4, usage: S_ | CS })
     const candVals = device.createBuffer({ size: KT * 4, usage: S_ | CS })
+    const topk = makeTopK(KT, vocab)
     const lseBuf = device.createBuffer({ size: 4, usage: S_ | CS }) // log-sum-exp normalizer (logprobs)
     const sigBuf = device.createBuffer({ size: 12, usage: S_ | CS }) // top-n-sigma moments [sum, sumsq, count] centered on max
     const sigOff = KT * 8 + (lpN ? 4 : 0)
@@ -1051,9 +1090,8 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
       if (ban.length) device.queue.writeBuffer((banBuf = grow(banBuf, ban.length * 4)), 0, Uint32Array.from(ban))
       return { affLen: aff.length, banLen: ban.length }
     }
-    // penalty pre-filter (+ logprobs normalizer) + KT masked-argmax, all in the given pass (after
-    // lm_head wrote lg). The log-sum-exp runs BEFORE the argmax rounds: those mask their winners
-    // in lg in place, which would corrupt the sum.
+    // penalty pre-filter (+ logprobs normalizer) + top-KT, all in the given pass (after
+    // lm_head wrote lg). The log-sum-exp and sigma run first, on the same logits.
     const samplerChain = (pass: GPUComputePassEncoder, affLen: number, banLen: number): void => {
       setup(pass, 'sampler_penalty', [['u', affLen], ['u', banLen], ['f', penalty], ['u', 0xff800000], ['f', presence]], [affBuf, banBuf], [lg])
       pass.dispatchWorkgroups(1)
@@ -1065,10 +1103,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
         setup(pass, 'sampler_sigma', [['u', vocab], ['u', 0], ['u', 0], ['u', 0]], [lg], [sigBuf])
         pass.dispatchWorkgroups(1)
       }
-      for (let r = 0; r < KT; r++) {
-        setup(pass, 'argmax_masked', [['u', vocab], ['u', r], ['u', 0], ['u', 0]], [lg], [candIds, candVals])
-        pass.dispatchWorkgroups(1)
-      }
+      topk.run(pass, lg, candIds, candVals)
     }
     const copyCands = (enc: GPUCommandEncoder): void => {
       enc.copyBufferToBuffer(candIds, 0, rbBuf, 0, KT * 4)
@@ -1157,8 +1192,8 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
       }
     }
     const chooseTokenSlow = async (ciAll: Uint32Array, cvAll: Float32Array): Promise<number> => {
-      const all = await readback(lg, vocab) // penalized logits; every argmax round masked its winner in place
-      // Restore the masked entries from the candidates already read back: the filter-rejected
+      const all = await readback(lg, vocab) // penalized logits
+      // The candidates already read back are written over their entries (same values): the filter-rejected
       // top-K re-check and fail again (filters are deterministic), and the extra logprobs-only
       // rounds (K..KT) must stay reachable or logprobs would change constrained output.
       for (let i = 0; i < ciAll.length; i++) all[ciAll[i]] = cvAll[i]
@@ -1168,7 +1203,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
       const B = 512
       for (let i = 0; i < order.length && pIds.length < K; i += B) {
         // Once at least one finite permitted token exists, the -inf tail (ngram-banned entries;
-        // masked argmax winners were restored above) cannot outrank it - stop. With NOTHING
+        // which no candidate is) cannot outrank it - stop. With NOTHING
         // permitted yet, keep walking INTO the -inf tail: a grammar/filter-required token that an
         // n-gram ban soft-banned must stay reachable (constraint outranks repetition heuristic) -
         // otherwise a schema needing e.g. one more ',' in a repetitive array throws mid-turn.
@@ -1289,7 +1324,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
       poolUse(null)
       flushTransients()
       rt.transients = null
-      for (const b of [tokBuf, lg, candIds, candVals, lseBuf, sigBuf, affBuf, banBuf, rbBuf, embG]) b.destroy()
+      for (const b of [tokBuf, lg, candIds, candVals, lseBuf, sigBuf, affBuf, banBuf, rbBuf, embG, ...topk.bufs]) b.destroy()
     }
   }
 
@@ -1335,6 +1370,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
     const idsOut = device.createBuffer({ size: (maxDraft + 1) * 4, usage: S_ | CS }) // greedy: argmax per row
     const candIds = device.createBuffer({ size: K * 4, usage: S_ | CS })
     const candVals = device.createBuffer({ size: K * 4, usage: S_ | CS })
+    const topk = makeTopK(K, vocab)
     let affBuf = device.createBuffer({ size: (maxSeqLen + maxDraft + 1) * 4, usage: S_ | CD })
     let banBuf = device.createBuffer({ size: (maxSeqLen + maxDraft + 1) * 4, usage: S_ | CD })
     const grow = (b: GPUBuffer, bytes: number): GPUBuffer => {
@@ -1360,10 +1396,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
     const samplerChain = (pass: GPUComputePassEncoder, affLen: number, banLen: number): void => {
       setup(pass, 'sampler_penalty', [['u', affLen], ['u', banLen], ['f', penalty], ['u', 0xff800000], ['f', presence]], [affBuf, banBuf], [lg])
       pass.dispatchWorkgroups(1)
-      for (let r = 0; r < K; r++) {
-        setup(pass, 'argmax_masked', [['u', vocab], ['u', r], ['u', 0], ['u', 0]], [lg], [candIds, candVals])
-        pass.dispatchWorkgroups(1)
-      }
+      topk.run(pass, lg, candIds, candVals)
     }
     // draw the row-j candidates from a mapped copy of rbAll (candidates are descending, so
     // index 0 is the penalized argmax for a greedy-with-processors turn - no RNG draw)
@@ -1545,7 +1578,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
       poolUse(null)
       flushTransients()
       rt.transients = null
-      for (const b of [lg, lgAll, idsOut, candIds, candVals, affBuf, banBuf, rbAll, embIn, pldIds]) b.destroy()
+      for (const b of [lg, lgAll, idsOut, candIds, candVals, affBuf, banBuf, rbAll, embIn, pldIds, ...topk.bufs]) b.destroy()
     }
   }
 
@@ -1609,7 +1642,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   // Debug hook for the browser harness: run a prefill for `ids` (history = ids), then return the GPU
   // lm_head logits (base, pre-penalty), the GPU penalized logits, and the GPU top-K. The page penalizes
   // `base` on the CPU and diffs vs `penalized` (exact, same input), and compares its top-K vs candIds,
-  // validating sampler_penalty.wgsl and argmax_masked.wgsl in isolation against the headless-checked math.
+  // validating sampler_penalty.wgsl and the top-K kernels in isolation against the headless-checked math.
   async function debugSampler(ids: number[], genOpts: GenerateOptions): Promise<{ base: Float32Array; penalized: Float32Array; candIds: Uint32Array; candVals: Float32Array }> {
     fullHistory = [] // clobbers K/V from position 0, like debugDecode
     cacheLen = 0
@@ -1623,7 +1656,8 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
     const lg = device.createBuffer({ size: vocab * 4, usage: S_ | CS })
     const candIds = device.createBuffer({ size: K * 4, usage: S_ | CS })
     const candVals = device.createBuffer({ size: K * 4, usage: S_ | CS })
-    rt.transients?.push(lg, candIds, candVals)
+    const topk = makeTopK(K, vocab)
+    rt.transients?.push(lg, candIds, candVals, ...topk.bufs)
     const aff = penalty !== 1 || presence !== 0 ? affectedIds(ids, lastN) : new Uint32Array(0)
     const ban = ngramN > 0 ? ngramBans(ids, ngramN) : []
     const affBuf = upload(aff.length ? aff : new Uint32Array(1), S_ | CD)
@@ -1640,15 +1674,12 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
     device.queue.submit([enc1.finish()])
     await device.queue.onSubmittedWorkDone()
     const base = await readback(lg, vocab)
-    // pass 2: penalty (in place on lg) + K masked-argmax
+    // pass 2: penalty (in place on lg) + top-K
     const enc2 = device.createCommandEncoder()
     pass = enc2.beginComputePass()
     setup(pass, 'sampler_penalty', [['u', aff.length], ['u', ban.length], ['f', penalty], ['u', 0xff800000], ['f', presence]], [affBuf, banBuf], [lg])
     pass.dispatchWorkgroups(1)
-    for (let r = 0; r < K; r++) {
-      setup(pass, 'argmax_masked', [['u', vocab], ['u', r], ['u', 0], ['u', 0]], [lg], [candIds, candVals])
-      pass.dispatchWorkgroups(1)
-    }
+    topk.run(pass, lg, candIds, candVals)
     pass.end()
     device.queue.submit([enc2.finish()])
     await device.queue.onSubmittedWorkDone()

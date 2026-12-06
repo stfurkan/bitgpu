@@ -1,5 +1,5 @@
 // Headless verification of the CPU sampler math against transformers.js v4.2.0 (no browser needed).
-// The GPU kernels (sampler_penalty, argmax_masked) are validated in the browser; here we prove that
+// The GPU kernels (sampler_penalty, topk_scan + topk_merge, argmax_masked) are validated in the browser; here we prove that
 // every CPU-side and GPU-emulated piece - the MT19937 RNG, the repetition_penalty + no_repeat_ngram
 // pre-filter, the temperature + softmax + multinomial tail, and the top-K selection - matches the
 // reference exactly, using the real exported transformers.js functions. Run: npx tsx scripts/verify-sampler.ts
@@ -36,7 +36,7 @@ if (buf.byteLength !== VOCAB * 4) throw new Error(`logits-row.bin: expected ${VO
 const baseRow = new Float32Array(buf.buffer, buf.byteOffset, VOCAB)
 console.log(`loaded test-fixtures/logits-row.bin: 1 row x ${VOCAB}`)
 
-// top-K by value, descending, lowest-index tie-break (matches argmax_masked + ORT TopK in practice)
+// top-K by value, descending, lowest-index tie-break (matches the GPU top-K kernels + ORT TopK in practice)
 function topKSort(data: Float32Array, k: number): { ids: number[]; vals: number[] } {
   const idx = Array.from({ length: data.length }, (_, i) => i)
   idx.sort((a, b) => data[b] - data[a] || a - b)

@@ -145,7 +145,7 @@
       const cpuTop = topKSort(cpu, 20);
       let candOk = true; for (let i = 0; i < 20; i++) if (dbg.candIds[i] !== cpuTop[i]) candOk = false;
       ok = ok && candOk;
-      log(`  ${candOk ? '[PASS]' : '[FAIL]'} argmax_masked top-20 == CPU top-20`);
+      log(`  ${candOk ? '[PASS]' : '[FAIL]'} GPU top-20 == CPU top-20`);
 
       // (b) determinism: same seed -> identical sequence twice
       const s1 = await engine.generate(ids, { ...SOPT, maxTokens: 24, seed: 42 });

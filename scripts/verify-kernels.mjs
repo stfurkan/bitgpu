@@ -274,6 +274,90 @@ console.log('\ngenerated variants vs base kernel')
   for (const name of Object.keys(VARIANT_CASES)) if (!variants[name]) { console.log(`  [FAIL] ${name}: has a case but is not a generated variant`); fails++ }
   await page.close()
 }
+// 3. Top-K: the topk_scan + topk_merge chain must give, bit for bit, what K rounds of
+//    argmax_masked give and what a CPU sort gives (descending value, lowest id first among
+//    equals) - on logits with many exact ties (the candidate list overflows: the full-vocabulary
+//    path), banned (-inf) entries, chunks that do not divide the vocabulary, a vocabulary with
+//    fewer finite logits than K or fewer chunks than K, and K from 1 to 64.
+const runTopK = async ({ scanSrc, mergeSrc, roundsSrc, cases }) => {
+  const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' })
+  const device = await adapter.requestDevice()
+  device.pushErrorScope('validation')
+  const U = GPUBufferUsage
+  const mk = (code) => device.createComputePipeline({ layout: 'auto', compute: { module: device.createShaderModule({ code }), entryPoint: 'main' } })
+  const pScan = mk(scanSrc), pMerge = mk(mergeSrc), pRounds = mk(roundsSrc)
+  const uni = (a) => { const b = device.createBuffer({ size: 32, usage: U.UNIFORM | U.COPY_DST }); device.queue.writeBuffer(b, 0, new Uint32Array(a)); return b }
+  const sto = (n) => device.createBuffer({ size: Math.max(n, 1) * 4, usage: U.STORAGE | U.COPY_SRC | U.COPY_DST })
+  const bind = (p, bufs) => device.createBindGroup({ layout: p.getBindGroupLayout(0), entries: bufs.map((buffer, binding) => ({ binding, resource: { buffer } })) })
+  const read = async (b, n) => {
+    const rb = device.createBuffer({ size: n * 4, usage: U.MAP_READ | U.COPY_DST })
+    const e = device.createCommandEncoder(); e.copyBufferToBuffer(b, 0, rb, 0, n * 4); device.queue.submit([e.finish()])
+    await rb.mapAsync(GPUMapMode.READ)
+    const out = Array.from(new Uint32Array(rb.getMappedRange().slice(0))); rb.destroy(); return out
+  }
+  const out = []
+  for (const { name, N, K, C, kind, seed, cap } of cases) {
+    // logits (deterministic LCG); `ties` draws from 9 distinct values, `bans` sets 30% to -inf,
+    // `sparse` leaves only K-3 finite logits
+    let s = seed >>> 0
+    const rnd = () => ((s = (Math.imul(s, 1664525) + 1013904223) >>> 0) / 4294967296)
+    const lg = new Float32Array(N)
+    for (let i = 0; i < N; i++) lg[i] = kind === 'ties' ? Math.floor(rnd() * 9) - 4 : (rnd() - 0.5) * 30
+    if (kind === 'bans') for (let i = 0; i < N; i++) if (rnd() < 0.3) lg[i] = -Infinity
+    if (kind === 'sparse') { for (let i = 0; i < N; i++) if (i % Math.ceil(N / (K - 3)) !== 0) lg[i] = -Infinity }
+    const lgBuf = sto(N); device.queue.writeBuffer(lgBuf, 0, lg)
+    const chunks = Math.ceil(N / C), CAP = cap ?? 1024
+    const cMax = sto(chunks), tI = sto(K), tV = sto(K), cnt = sto(1), lI = sto(CAP), lV = sto(CAP), cI = sto(K), cV = sto(K), rI = sto(K), rV = sto(K)
+    const enc = device.createCommandEncoder()
+    const pass = enc.beginComputePass()
+    const wgs = Math.ceil(chunks / 64)
+    pass.setPipeline(pScan); pass.setBindGroup(0, bind(pScan, [uni([N, K, C, 0, CAP, 0, 0, 0]), lgBuf, tV, cMax, cnt, lI, lV])); pass.dispatchWorkgroups(wgs)
+    pass.setPipeline(pMerge); pass.setBindGroup(0, bind(pMerge, [uni([0, K, chunks, 2]), lI, lV, cMax, cnt, tI, tV])); pass.dispatchWorkgroups(1)
+    pass.setPipeline(pScan); pass.setBindGroup(0, bind(pScan, [uni([N, K, C, 1, CAP, 0, 0, 0]), lgBuf, tV, cMax, cnt, lI, lV])); pass.dispatchWorkgroups(wgs)
+    pass.setPipeline(pMerge); pass.setBindGroup(0, bind(pMerge, [uni([CAP, K, N, 1]), lI, lV, lgBuf, cnt, cI, cV])); pass.dispatchWorkgroups(1)
+    for (let r = 0; r < K; r++) { pass.setPipeline(pRounds); pass.setBindGroup(0, bind(pRounds, [uni([N, r, 0, 0]), lgBuf, rI, rV])); pass.dispatchWorkgroups(1) }
+    pass.end()
+    device.queue.submit([enc.finish()])
+    const got = [...(await read(cI, K)), ...(await read(cV, K))]
+    const rounds = [...(await read(rI, K)), ...(await read(rV, K))]
+    // CPU: finite logits sorted (value desc, id asc); short lists padded with (0, -3.4e38)
+    const order = Array.from(lg.keys()).filter((i) => lg[i] > -3.4e38).sort((a, b) => lg[b] - lg[a] || a - b).slice(0, K)
+    const cpuI = new Uint32Array(K), cpuV = new Float32Array(K).fill(-3.4e38)
+    order.forEach((id, r) => { cpuI[r] = id; cpuV[r] = lg[id] })
+    const cpu = [...cpuI, ...new Uint32Array(cpuV.buffer)]
+    const same = (a, b) => a.length === b.length && a.every((v, i) => v === b[i])
+    // argmax_masked repeats its round-0 pick once the finite logits run out; only the CPU order
+    // defines that case
+    const listed = (await read(cnt, 1))[0]
+    out.push({ name, vsCpu: same(got, cpu), vsRounds: kind === 'sparse' ? null : same(got, rounds), listed, over: listed > CAP })
+    for (const b of [lgBuf, cMax, tI, tV, cnt, lI, lV, cI, cV, rI, rV]) b.destroy()
+  }
+  const val = await device.popErrorScope()
+  device.destroy()
+  return { out, err: val && val.message }
+}
+console.log('\ntop-K (topk_scan + topk_merge) vs argmax_masked rounds and a CPU sort')
+{
+  const page = await browser.newPage()
+  page.on('console', (m) => { if (m.type() === 'error') console.log('  [page error]', m.text()) })
+  await page.goto(`http://127.0.0.1:${port}/`)
+  await page.waitForFunction(() => !!navigator.gpu, { timeout: 10000 })
+  const cases = []
+  let seed = 7
+  for (const kind of ['random', 'ties', 'bans', 'sparse'])
+    for (const [N, K, C] of [[248320, 20, 64], [151669, 20, 64], [151669, 32, 64], [248320, 64, 64], [5000, 1, 64], [5000, 7, 333], [300, 20, 64], [70, 40, 16]])
+      if (kind !== 'sparse' || K > 3) cases.push({ name: `${kind} N=${N} K=${K} C=${C}`, N, K, C, kind, seed: seed++ })
+  cases.push({ name: 'random N=248320 K=20, list capacity 8', N: 248320, K: 20, C: 64, kind: 'random', seed: seed++, cap: 8 }) // forced overflow
+  const src = (n) => readFileSync(join(REPO, 'shaders', `${n}.wgsl`), 'utf8')
+  const r = await page.evaluate(runTopK, { scanSrc: src('topk_scan'), mergeSrc: src('topk_merge'), roundsSrc: src('argmax_masked'), cases })
+  if (r.err) { console.log(`  [FAIL] validation: ${r.err}`); fails++ }
+  for (const c of r.out) {
+    const ok = c.vsCpu && c.vsRounds !== false
+    if (!ok) fails++
+    console.log(`  [${ok ? 'PASS' : 'FAIL'}] ${c.name.padEnd(40)} == CPU sort: ${c.vsCpu}${c.vsRounds === null ? '' : `, == argmax_masked rounds: ${c.vsRounds}`} (${c.listed} candidates${c.over ? ': overflow, full-vocabulary path' : ''})`)
+  }
+  await page.close()
+}
 await browser.close()
 server.close()
 console.log(fails === 0 ? '\nALL KERNELS PASS' : `\n${fails} KERNEL(S) FAILED`)

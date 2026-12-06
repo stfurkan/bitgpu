@@ -1,7 +1,7 @@
 // log-sum-exp over the (penalty-filtered) logits, the softmax normalizer that turns a raw logit
 // into a true logprob on the CPU: logprob(id) = logit[id] - lse. Runs AFTER sampler_penalty and
-// BEFORE the argmax_masked rounds (those mask their winners in place, which would corrupt the
-// sum). Two-phase single-workgroup reduction: strided max, then strided sum of exp(x - max);
+// BEFORE the top-K selection. Two-phase single-workgroup reduction: strided max, then strided
+// sum of exp(x - max);
 // entries at the -inf sentinel (banned ids) contribute nothing. Only one f32 is read back.
 override WG: u32 = 256u;
 struct Params { N: u32, _0: u32, _1: u32, _2: u32 };
