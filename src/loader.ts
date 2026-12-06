@@ -7,7 +7,7 @@
 //   planWeights         every weight buffer's size, before the device exists (limits negotiation)
 //   createWeightLoader  create the weight buffers and stream the data file into them
 import type { EngineOptions, Manifest, ManifestArch, ManifestRef as Ref, ManifestTensor } from './types'
-import { splitPtq10, splitScaleFirst, widenBf16, type Push } from './unpack'
+import { splitPtq10, splitScaleFirst, ternaryPlanes, widenBf16, type Push } from './unpack'
 
 export interface GpuWeight {
   buf?: GPUBuffer
@@ -376,7 +376,11 @@ export function createWeightLoader(device: GPUDevice, manifest: Manifest, readRe
   // feed the weight sink.
   const wirePacked = (t: ManifestTensor, codePush: Push, codeFinish: () => void, scalePush: Push, scaleFinish: () => void): void => {
     const region = t.region!
-    const push = t.container === 'ptq1_0' ? splitPtq10(codePush, scalePush) : splitScaleFirst(t.container === 'pq2_0' ? 32 : 16, codePush, scalePush)
+    // ternary: the 2-bit codes are regrouped into +1 / -1 bit planes (ternaryPlanes), whole
+    // 128-weight blocks at a time, so a row must be a whole number of blocks
+    if (fmt.ternary && t.K! % 128 !== 0) throw new Error(`bitgpu: ternary tensor with an input width of ${t.K} (not a multiple of 128) is not supported`)
+    const codes = fmt.ternary ? ternaryPlanes(codePush) : codePush
+    const push = t.container === 'ptq1_0' ? splitPtq10(codes, scalePush) : splitScaleFirst(t.container === 'pq2_0' ? 32 : 16, codes, scalePush)
     routes.push({ off: region.off, len: region.len, push, finish: () => { codeFinish(); scaleFinish() } })
   }
   const W: Record<string, GpuWeight> = {}

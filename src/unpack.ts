@@ -159,3 +159,64 @@ export function widenBf16(push: Push): Push {
     if (o) push(out)
   }
 }
+
+// A byte of four 2-bit ternary codes -> which of its weights are +1 (code 2) and which -1
+// (code 0), as two 4-bit masks; BAD marks a byte holding code 3, which no ternary file uses.
+const POS4 = /* @__PURE__ */ (() => {
+  const t = new Uint8Array(256)
+  for (let b = 0; b < 256; b++) for (let j = 0; j < 4; j++) if (((b >> (2 * j)) & 3) === 2) t[b] |= 1 << j
+  return t
+})()
+const NEG4 = /* @__PURE__ */ (() => {
+  const t = new Uint8Array(256)
+  for (let b = 0; b < 256; b++) for (let j = 0; j < 4; j++) if (((b >> (2 * j)) & 3) === 0) t[b] |= 1 << j
+  return t
+})()
+const BAD4 = /* @__PURE__ */ (() => {
+  const t = new Uint8Array(256)
+  for (let b = 0; b < 256; b++) for (let j = 0; j < 4; j++) if (((b >> (2 * j)) & 3) === 3) t[b] = 1
+  return t
+})()
+
+/** 2-bit ternary codes (four per byte, lowest bits first, weight = code - 1) regrouped into the
+ *  bit planes every ternary kernel binds. Per 128 weights (32 code bytes in, 32 bytes out):
+ *  four little-endian u32 with bit j of word u set where weight 32u + j is +1, then four with
+ *  the -1 weights. A float kernel reads a weight as (+1 bit) - (-1 bit); the integer decode
+ *  kernels AND whole words against activation bit planes. Same size as the codes. */
+export function ternaryPlanes(push: Push): Push {
+  const stage = new Uint8Array(32) // a 128-weight block cut by a chunk boundary
+  let have = 0
+  let bad = 0
+  const block = (src: Uint8Array, so: number, out: Uint8Array, oo: number): void => {
+    for (let m = 0; m < 16; m++) {
+      const a = src[so + 2 * m]
+      const b = src[so + 2 * m + 1]
+      out[oo + m] = POS4[a] | (POS4[b] << 4)
+      out[oo + 16 + m] = NEG4[a] | (NEG4[b] << 4)
+      bad |= BAD4[a] | BAD4[b]
+    }
+  }
+  return (b: Uint8Array): void => {
+    const n = b.length
+    const out = new Uint8Array((((have + n) / 32) | 0) * 32)
+    let i = 0
+    let o = 0
+    if (have) {
+      const take = Math.min(32 - have, n)
+      stage.set(b.subarray(0, take), have)
+      have += take
+      i = take
+      if (have < 32) return
+      block(stage, 0, out, 0)
+      o = 32
+      have = 0
+    }
+    for (; i + 32 <= n; i += 32, o += 32) block(b, i, out, o)
+    if (i < n) {
+      stage.set(b.subarray(i))
+      have = n - i
+    }
+    if (bad) throw new Error('bitgpu: a ternary tensor holds the 2-bit code 3 (a weight of +2 scales); this engine runs ternary weights only (-1, 0, +1)')
+    if (o) push(out)
+  }
+}

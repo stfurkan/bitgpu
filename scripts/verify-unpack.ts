@@ -12,7 +12,7 @@
 //   3. BF16 -> f32 widening
 //
 // Run: npx tsx scripts/verify-unpack.ts
-import { splitPtq10, splitScaleFirst, widenBf16, type Push } from '../src/unpack'
+import { splitPtq10, splitScaleFirst, ternaryPlanes, widenBf16, type Push } from '../src/unpack'
 
 let failures = 0
 const check = (name: string, ok: boolean, detail = ''): void => {
@@ -172,6 +172,35 @@ console.log('BF16 -> f32...')
   const got = new Float32Array(cat(out).buffer)
   const exp = vals.map((v) => { dv.setFloat32(0, v); dv.setUint16(2, 0); return dv.getFloat32(0) })
   check('values equal the f32 with the low 16 bits cleared', exp.every((v, i) => Object.is(v, got[i])), `${[...got].join(', ')}`)
+}
+
+console.log('ternary codes -> +1 / -1 bit planes...')
+{
+  const blocks = 211
+  const w = Int8Array.from({ length: blocks * 128 }, () => ((rnd() * 3) | 0) - 1) // weights -1, 0, +1
+  const codes = new Uint8Array(blocks * 32)
+  for (let j = 0; j < w.length; j++) codes[j >> 2] |= (w[j] + 1) << ((j & 3) * 2)
+  // expected: per 128 weights 8 little-endian u32: bit j of word u for weight 32u + j, +1 words then -1 words
+  const want = new Uint8Array(blocks * 32)
+  for (let j = 0; j < w.length; j++) {
+    if (w[j] === 0) continue
+    const bit = (j >> 7) * 256 + (w[j] < 0 ? 128 : 0) + (j & 127)
+    want[bit >> 3] |= 1 << (bit & 7)
+  }
+  const bad = cuts(codes.length, 32).filter(([, sizes]) => {
+    const out: Uint8Array[] = []
+    const push = ternaryPlanes((b) => out.push(b.slice()))
+    let off = 0
+    for (const sz of sizes) {
+      push(codes.subarray(off, Math.min(off + sz, codes.length)))
+      off += sz
+    }
+    return !eq(cat(out), want)
+  })
+  check(`${blocks} blocks regroup identically under every chunking`, bad.length === 0, bad.map(([n]) => n).join(', '))
+  let threw = false
+  try { ternaryPlanes(() => {})(new Uint8Array(32).fill(0x55).fill(0xd5, 7, 8)) } catch { threw = true }
+  check('the 2-bit code 3 is refused', threw)
 }
 
 console.log(failures === 0 ? 'ALL UNPACK CHECKS PASSED' : `${failures} UNPACK CHECK(S) FAILED`)

@@ -2,10 +2,11 @@
 // or 8) rows of one output column, rows [M0, M). Per row the arithmetic is exactly
 // matmul_t2_resid's, so the results are bit-identical to it. The ternary counterpart of
 // matmul_resid_mr.
-// Ternary weights (the Ternary-Bonsai-2 family): `codes` holds 2 bits per weight, lowest bits
-// first (weight j of a row in bits (j % 16) * 2 of word j / 16), and a weight is
-// (code - 1) * scale, with one f16 scale per GROUP weights. GROUP is 128 for PQ2_0 and PTQ1_0
-// (expanded to 2-bit codes at load) and 64 for Q2_0.
+// Ternary weights (the Ternary-Bonsai-2 family): `codes` holds two bit planes per 128 weights
+// of a row, 8 words: words 0..3 have bit j of word u set where weight 32u + j is +1, words
+// 4..7 the same for -1 (built at load, see ternaryPlanes in src/unpack.ts). A weight is
+// ((+1 bit) - (-1 bit)) * scale, with one f16 scale per GROUP weights: 128 for PQ2_0 and
+// PTQ1_0, 64 for Q2_0.
 override GROUP: u32 = 128u;
 override ROWS: u32 = 8u; // 4 or 8
 struct Params { M: u32, N: u32, K: u32, nb: u32, M0: u32, _1: u32 }; // rows [M0, M)
@@ -20,10 +21,12 @@ struct Params { M: u32, N: u32, K: u32, nb: u32, M0: u32, _1: u32 }; // rows [M0
 // Scales are the model's own f16 values (GGUF stores them as f16), two per u32. This is the
 // core-WGSL reader; with shader-f16 the engine rewrites the binding to a native f16 array.
 fn scale_at(i: u32) -> f32 { let v = unpack2x16float(scales[i >> 1u]); return select(v.x, v.y, (i & 1u) == 1u); }
-// Four consecutive weights of the row starting at word `wRow` (k a multiple of 4), as code - 1.
+// Four consecutive weights of the row starting at word `wRow` (k a multiple of 4), each -1, 0 or +1.
 fn w4(wRow: u32, k: u32) -> vec4<f32> {
-  let c = codes[wRow + (k >> 4u)] >> ((k & 15u) * 2u);
-  return vec4<f32>(vec4<u32>(c, c >> 2u, c >> 4u, c >> 6u) & vec4<u32>(3u)) - 1.0;
+  let i = wRow + (k >> 7u) * 8u + ((k >> 5u) & 3u);
+  let ps = codes[i] >> (k & 31u);
+  let ng = codes[i + 4u] >> (k & 31u);
+  return vec4<f32>(vec4<i32>(vec4<u32>(ps, ps >> 1u, ps >> 2u, ps >> 3u) & vec4<u32>(1u)) - vec4<i32>(vec4<u32>(ng, ng >> 1u, ng >> 2u, ng >> 3u) & vec4<u32>(1u)));
 }
 
 @compute @workgroup_size(64)

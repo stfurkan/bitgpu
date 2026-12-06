@@ -1,9 +1,10 @@
 // Tiled register-blocked ternary GEMM with the residual add (o_proj, out_proj, down_proj), for
 // prefill. The ternary counterpart of matmul_resid_tiled; see matmul_t2_split_tiled.wgsl.
-// Ternary weights (the Ternary-Bonsai-2 family): `codes` holds 2 bits per weight, lowest bits
-// first (weight j of a row in bits (j % 16) * 2 of word j / 16), and a weight is
-// (code - 1) * scale, with one f16 scale per GROUP weights. GROUP is 128 for PQ2_0 and PTQ1_0
-// (expanded to 2-bit codes at load) and 64 for Q2_0.
+// Ternary weights (the Ternary-Bonsai-2 family): `codes` holds two bit planes per 128 weights
+// of a row, 8 words: words 0..3 have bit j of word u set where weight 32u + j is +1, words
+// 4..7 the same for -1 (built at load, see ternaryPlanes in src/unpack.ts). A weight is
+// ((+1 bit) - (-1 bit)) * scale, with one f16 scale per GROUP weights: 128 for PQ2_0 and
+// PTQ1_0, 64 for Q2_0.
 override GROUP: u32 = 128u;
 const BM: u32 = 64u;
 const BN: u32 = 32u;
@@ -49,8 +50,10 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
       let n = e / BKV; let kv = e % BKV; let gn = tileN + n; let k = (k0v + kv) * 4u;
       var wv = vec4<f32>(0.0);
       if (gn < p.N) {
-        let c = codes[gn * (p.K / 16u) + (k >> 4u)] >> ((k & 15u) * 2u);
-        wv = (vec4<f32>(vec4<u32>(c, c >> 2u, c >> 4u, c >> 6u) & vec4<u32>(3u)) - 1.0) * scale_at(gn * p.nb + (k / GROUP));
+        let i = gn * (p.K / 16u) + (k >> 7u) * 8u + ((k >> 5u) & 3u);
+        let ps = codes[i] >> (k & 31u);
+        let ng = codes[i + 4u] >> (k & 31u);
+        wv = vec4<f32>(vec4<i32>(vec4<u32>(ps, ps >> 1u, ps >> 2u, ps >> 3u) & vec4<u32>(1u)) - vec4<i32>(vec4<u32>(ng, ng >> 1u, ng >> 2u, ng >> 3u) & vec4<u32>(1u))) * scale_at(gn * p.nb + (k / GROUP));
       }
       ws[e] = wv;
     }

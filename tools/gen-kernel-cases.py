@@ -208,14 +208,23 @@ dump("attention", "attention_online.wgsl",
 
 
 # ───────────────────────── Ternary-Bonsai-2 kernels ─────────────────────────
-# Ternary weights: 2-bit codes, weight j of a row in bits (j % 16) * 2 of word j / 16, value
-# (code - 1) * scale with one f16 scale per `group` weights (ggml dequantize_row_q2_0 / pq2_0).
+# Ternary weights as the kernels bind them: per 128 weights of a row 8 words, bit j of word u set
+# where weight 32u + j is +1, then 4 words the same for -1; value (+1/0/-1) * scale with one f16
+# scale per `group` weights (ggml dequantize_row_q2_0 / pq2_0, regrouped by src/unpack.ts).
+def tern_planes(t):
+    """t [N, K] in {-1, 0, 1} -> u32 words [N, K/128, 8]"""
+    N, K = t.shape
+    sh = np.arange(32, dtype=np.uint64)
+    pos = ((t == 1).reshape(N, K // 128, 4, 32).astype(np.uint64) << sh).sum(-1)
+    neg = ((t == -1).reshape(N, K // 128, 4, 32).astype(np.uint64) << sh).sum(-1)
+    return np.concatenate([pos, neg], axis=-1).astype(np.uint32)
+
+
 def tern(N, K, group):
-    codes = np.random.randint(0, 3, (N, K)).astype(np.uint32)
-    codes[0, 5] = 3   # code 3 is +2 by the reference rule (ternary data never uses it; the kernel must not special-case it)
+    t = np.random.randint(-1, 2, (N, K))
     scales = (0.02 + 0.05 * np.random.rand(N, K // group)).astype(np.float16)
-    Wt = (codes.astype(np.float32) - 1.0) * np.repeat(scales.astype(np.float32), group, axis=1)
-    words = (codes.reshape(N, K // 16, 16).astype(np.uint64) << (2 * np.arange(16, dtype=np.uint64))).sum(-1).astype(np.uint32)
+    Wt = t.astype(np.float32) * np.repeat(scales.astype(np.float32), group, axis=1)
+    words = tern_planes(t)
     sc = scales.ravel()
     if sc.size % 2:
         sc = np.concatenate([sc, np.zeros(1, np.float16)])

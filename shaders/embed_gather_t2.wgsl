@@ -1,11 +1,12 @@
 // GPU embedding gather for a ternary table: reads a token id from a GPU buffer and writes that
 // token's row (H f32) into a GPU buffer, so the decode loop never round-trips the id to the
-// CPU. out[k] = (code - 1) * scale. A Hadamard-basis table yields the row in the rotated basis;
+// CPU. out[k] = weight * scale. A Hadamard-basis table yields the row in the rotated basis;
 // the engine rotates it back (hadamard.wgsl). The ternary counterpart of embed_gather.
-// Ternary weights (the Ternary-Bonsai-2 family): `codes` holds 2 bits per weight, lowest bits
-// first (weight j of a row in bits (j % 16) * 2 of word j / 16), and a weight is
-// (code - 1) * scale, with one f16 scale per GROUP weights. GROUP is 128 for PQ2_0 and PTQ1_0
-// (expanded to 2-bit codes at load) and 64 for Q2_0.
+// Ternary weights (the Ternary-Bonsai-2 family): `codes` holds two bit planes per 128 weights
+// of a row, 8 words: words 0..3 have bit j of word u set where weight 32u + j is +1, words
+// 4..7 the same for -1 (built at load, see ternaryPlanes in src/unpack.ts). A weight is
+// ((+1 bit) - (-1 bit)) * scale, with one f16 scale per GROUP weights: 128 for PQ2_0 and
+// PTQ1_0, 64 for Q2_0.
 override WG: u32 = 256u;
 override GROUP: u32 = 128u;
 struct Params { H: u32, srcIdx: u32, _0: u32, _1: u32 };
@@ -26,7 +27,8 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>) {
   let wRow = id * (p.H / 16u);
   let sRow = id * (p.H / GROUP);
   for (var k = lid.x; k < p.H; k = k + WG) {
-    let code = (embCodes[wRow + (k >> 4u)] >> ((k & 15u) * 2u)) & 3u;
-    out[k] = (f32(code) - 1.0) * scale_at(sRow + k / GROUP);
+    let i = wRow + (k >> 7u) * 8u + ((k >> 5u) & 3u);
+    let w = i32((embCodes[i] >> (k & 31u)) & 1u) - i32((embCodes[i + 4u] >> (k & 31u)) & 1u);
+    out[k] = f32(w) * scale_at(sRow + k / GROUP);
   }
 }
