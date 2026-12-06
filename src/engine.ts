@@ -366,13 +366,13 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
     if (!fmt.ternary) return runN(pass, 'embed_gather', [['u', Hd], ['u', idx], ['u', 0], ['u', 0]], [tokBuf, embWqG, tgt4G!, embScalesG, embZpG!], out, 1)
     const row = embInverse ? actBuf(Hd) : out
     runN(pass, 'embed_gather_t2', [['u', Hd], ['u', idx], ['u', 0], ['u', 0]], [tokBuf, embWqG, embScalesG], row, 1)
-    if (embInverse) ops.rotate(pass, row, 1, Hd, true, out)
+    if (embInverse) ops.rotate(pass, row, 1, Hd, { inverse: true, dst: out })
   }
   const gatherBatch = (pass: GPUComputePassEncoder, idBuf: GPUBuffer, n: number, out: GPUBuffer): void => {
     if (!fmt.ternary) return run(pass, 'embed_gather_batch', [['u', n], ['u', Hd], ['u', 0], ['u', 0]], [idBuf, embWqG, tgt4G!, embScalesG, embZpG!], out, n * Hd)
     const rows = embInverse ? actBuf(n * Hd) : out
     run(pass, 'embed_gather_t2_batch', [['u', n], ['u', Hd], ['u', 0], ['u', 0]], [idBuf, embWqG, embScalesG], rows, n * Hd)
-    if (embInverse) ops.rotate(pass, rows, n, Hd, true, out)
+    if (embInverse) ops.rotate(pass, rows, n, Hd, { inverse: true, dst: out })
   }
   // GPU embedding gather for a batch of prompt tokens: upload S u32 ids (bytes, not S*H floats)
   // and dequantize the rows on the GPU (embed_gather_batch.wgsl - same math as the decode

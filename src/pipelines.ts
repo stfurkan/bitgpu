@@ -117,9 +117,14 @@ export function planKernels(cfg: KernelCfg) {
       for (const n of ['matmul_t2_split_wg', 'matmul_t2_resid_wg']) specs.push([n, { ...G, WG: WG_NS }])
     }
     for (const n of ['hadamard', 'matmul_f32', 'gdn_regroup']) specs.push([n])
+    if (A.hadamard) specs.push(['hadamard_wg', { LN: hadamardThreads(A.hadamard.block_size), BSZ: A.hadamard.block_size }])
   }
   return { specs, ROWS_MR, ATT, ROPE_K, COPY_KV }
 }
+
+/** Threads per workgroup of hadamard_wg for a block size: each owns block / threads elements, at
+ *  most 16 (its register stage), and a workgroup is at most 256 threads. */
+export const hadamardThreads = (block: number): number => (block <= 2048 ? Math.min(128, block) : 256)
 
 /** Compile every planned pipeline in parallel. `scaleF16`: read weight scales as a native f16 array. */
 export async function compilePipelines(device: GPUDevice, specs: KernelSpec[], scaleF16: boolean): Promise<Record<string, GPUComputePipeline>> {

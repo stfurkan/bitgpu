@@ -1,7 +1,7 @@
 // Model ops on top of the dispatch runtime: the kernel choice for each matmul / norm / cache
 // write by row count and device path. Shared by both layer runners and the engine's lm_head.
 import type { GpuWeight } from './loader'
-import { isWebKit, type Runtime } from './runtime'
+import { isWebKit, type Field, type Runtime } from './runtime'
 import type { EngineOptions, ManifestArch } from './types'
 
 /** Per-layer K/V cache buffers, indexed by layer; the q8 block scales alongside (empty otherwise).
@@ -30,6 +30,15 @@ export interface OpsEnv {
   /** unused-output sinks (two: writable bindings may not alias) */
   dummy: GPUBuffer
   dummy2: GPUBuffer
+}
+
+/** Options of the Hadamard rotation helper (see `rotate` in createOps). */
+export interface RotOpts {
+  inverse?: boolean
+  dst?: GPUBuffer
+  norm?: string
+  plain?: GPUBuffer
+  regroup?: [number, number, number]
 }
 
 export function createOps(env: OpsEnv) {
@@ -98,38 +107,71 @@ export function createOps(env: OpsEnv) {
       runIO(pass, 'matmul_t2_resid', [['u', S], ['u', w.N!], ['u', w.K!], ['u', w.nb!], ['u', 0], ['u', 0]], ins, [out], S * w.N!)
     }
   }
-  // The Hadamard rotation of an activation [rows, width] (see shaders/hadamard.wgsl): forward is
-  // H(D .* x), what a rotated matrix is fed; inverse is D .* H(x), an embedding row brought back.
-  // One pass for blocks up to 64, two beyond (low index bits, then high). Returns the rotated
+  // The Hadamard rotation of an activation [rows, width]: forward is H(D .* x), what a rotated
+  // matrix is fed; inverse is D .* H(x), an embedding row brought back. Returns the rotated
   // buffer - `dst` if given, else fresh scratch.
+  //
+  // One dispatch of hadamard_wg (the transform in workgroup memory), which can also do the
+  // RMSNorm that produces x (`norm`: the gamma tensor's name; `plain`: where the normed,
+  // unrotated vector goes, when something reads it) and read x with the value heads regrouped
+  // (`regroup`: [head dim, key heads, repeats]). globalThis.__HADAMARD2 selects the older
+  // thread-per-element kernel instead (one pass for blocks up to 64, two beyond; the norm and
+  // the regroup as dispatches of their own): the reference, and the A/B baseline.
   const HB = A.hadamard?.block_size ?? 0
-  function rotate(pass: GPUComputePassEncoder, x: GPUBuffer, rows: number, width: number, inverse = false, dst?: GPUBuffer): GPUBuffer {
+  function rotate(pass: GPUComputePassEncoder, x: GPUBuffer, rows: number, width: number, o: RotOpts = {}): GPUBuffer {
     const signs = env.hadamardSigns[width]
     if (!signs) throw new Error(`bitgpu: internal - no Hadamard sign vector for width ${width}`)
     const n = rows * width
+    const inverse = o.inverse ?? false
+    const scale = 1 / Math.sqrt(HB)
+    if ((globalThis as { __HADAMARD2?: boolean }).__HADAMARD2 !== true) {
+      const out = o.dst ?? actBuf(n)
+      const flags = (inverse ? 2 : 1) | (o.norm ? 4 : 0) | (o.plain ? 8 : 0) | (o.regroup ? 16 : 0)
+      const [hd, nk, rep] = o.regroup ?? [1, 1, 1]
+      const fields: Field[] = [['u', rows], ['u', width], ['u', flags], ['f', A.rms_eps], ['f', scale], ['u', hd], ['u', nk], ['u', rep]]
+      // unused bindings still need a buffer: the sign vector for gamma (both read-only), a sink for y2
+      setup(pass, 'hadamard_wg', fields, [x, signs, o.norm ? W[o.norm].buf! : signs], [out, o.plain ?? env.dummy])
+      const [gx, gy] = rt.grid2d((rows * width) / HB)
+      pass.dispatchWorkgroups(isFull('hadamard_wg') ? gx : 1, isFull('hadamard_wg') ? gy : 1, 1)
+      return out
+    }
+    let src = x
+    if (o.norm) {
+      src = o.plain ?? actBuf(n)
+      rms(pass, x, o.norm, rows, width, src)
+    }
+    if (o.regroup) src = regroup(pass, src, rows, ...o.regroup)
     const R1 = Math.min(HB, 64)
     const R2 = HB / R1
-    const norm = 1 / Math.sqrt(HB)
     const pre = inverse ? 0 : 1 // input signs on the first pass
     const post = inverse ? 2 : 0 // output signs on the last
     if (R2 === 1) {
-      const out = dst ?? actBuf(n)
-      run(pass, 'hadamard', [['u', n], ['u', width], ['u', R1], ['u', 1], ['u', pre | post], ['f', norm], ['u', 0], ['u', 0]], [x, signs], out, n)
+      const out = o.dst ?? actBuf(n)
+      run(pass, 'hadamard', [['u', n], ['u', width], ['u', R1], ['u', 1], ['u', pre | post], ['f', scale], ['u', 0], ['u', 0]], [src, signs], out, n)
       return out
     }
     const mid = actBuf(n)
-    run(pass, 'hadamard', [['u', n], ['u', width], ['u', R1], ['u', 1], ['u', pre], ['f', 1], ['u', 0], ['u', 0]], [x, signs], mid, n)
-    const out = dst ?? actBuf(n)
-    run(pass, 'hadamard', [['u', n], ['u', width], ['u', R2], ['u', R1], ['u', post], ['f', norm], ['u', 0], ['u', 0]], [mid, signs], out, n)
+    run(pass, 'hadamard', [['u', n], ['u', width], ['u', R1], ['u', 1], ['u', pre], ['f', 1], ['u', 0], ['u', 0]], [src, signs], mid, n)
+    const out = o.dst ?? actBuf(n)
+    run(pass, 'hadamard', [['u', n], ['u', width], ['u', R2], ['u', R1], ['u', post], ['f', scale], ['u', 0], ['u', 0]], [mid, signs], out, n)
     return out
   }
   /** The input a projection reads: rotated when its stored weight is in the Hadamard basis. */
   const rotIn = (pass: GPUComputePassEncoder, w: GpuWeight, x: GPUBuffer, rows: number): GPUBuffer => (w.rot ? rotate(pass, x, rows, w.K!) : x)
+  /** RMSNorm of x [rows, width] as the input of projection `w`: rotated in the same dispatch for
+   *  a Hadamard-basis weight. `plain` receives the normed vector itself when something else
+   *  reads it (and always for a plain-basis weight, where it is also what is returned). */
+  function rmsIn(pass: GPUComputePassEncoder, w: GpuWeight, x: GPUBuffer, g: string, rows: number, width: number, plain?: GPUBuffer): GPUBuffer {
+    if (w.rot) return rotate(pass, x, rows, width, { norm: g, plain })
+    const out = plain ?? actBuf(rows * width)
+    rms(pass, x, g, rows, width, out)
+    return out
+  }
   /** A dense f32 projection y[S, N] = x @ W^T (the Ternary-Bonsai-2 DeltaNet a/b inputs). */
   const denseMM = (pass: GPUComputePassEncoder, w: GpuWeight, inBuf: GPUBuffer, S: number, out: GPUBuffer): void =>
     run(pass, 'matmul_f32', [['u', S], ['u', w.N!], ['u', w.K!], ['u', 0]], [inBuf, w.buf!], out, S * w.N!)
   /** Value heads tiled -> grouped (gdn_v_grouped), on an activation [rows, hd * nk * rep]. */
-  const regroup = (pass: GPUComputePassEncoder, x: GPUBuffer, rows: number, hd: number, nk: number, rep: number): GPUBuffer => {
+  function regroup(pass: GPUComputePassEncoder, x: GPUBuffer, rows: number, hd: number, nk: number, rep: number): GPUBuffer {
     const n = rows * hd * nk * rep
     const out = actBuf(n)
     run(pass, 'gdn_regroup', [['u', n], ['u', hd], ['u', nk], ['u', rep]], [x], out, n)
@@ -226,7 +268,7 @@ export function createOps(env: OpsEnv) {
     else if (useSG && M === rt.SMALLM) gemv('matmul_b1_sm', M) // small batch: the weights read once for all M rows
     else run(pass, 'matmul_b1', [['u', M], ['u', lm.N!], ['u', lm.K!], ['u', lm.nb!], ['u', 128], ['f', lm.lo!], ['f', lm.hi!], ['u', 0]], ins, out, M * lm.N!)
   }
-  return { rms, fusedMM, residMM, appendKV, attIns, lmHead, rotate, rotIn, denseMM, regroup }
+  return { rms, fusedMM, residMM, appendKV, attIns, lmHead, rotate, rotIn, rmsIn, denseMM, regroup }
 }
 export type Ops = ReturnType<typeof createOps>
 

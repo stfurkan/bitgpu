@@ -286,6 +286,43 @@ hadamard_cases("b1024", 2, 2048, 1024, False)     # 27B block
 hadamard_cases("b64inv", 2, 256, 64, True)        # single pass, inverse (pre off, post on)
 hadamard_cases("b32", 2, 96, 32, False)           # single pass, forward
 
+# the same rotation in one dispatch (workgroup-memory butterflies), with the folded-in steps
+def hadamard_wg_case(tag, rows, Wd, B, inverse=False, norm=False, plain=False, regroup=None):
+    x = np.random.randn(rows, Wd)
+    D = np.where(np.random.rand(Wd) < 0.5, -1.0, 1.0)
+    gamma = np.random.randn(Wd) if norm else D
+    v = x
+    if norm:
+        v = v / np.sqrt((v * v).mean(-1, keepdims=True) + 1e-6) * gamma
+    if regroup:   # grouped[h + hd*(r + rep*k)] = tiled[h + hd*(k + nk*r)]
+        hd, nk, rep = regroup
+        v = v.reshape(rows, rep, nk, hd).transpose(0, 2, 1, 3).reshape(rows, Wd)
+    normed = v
+    t = v if inverse else v * D
+    out = (t.reshape(rows, Wd // B, B) @ sylv(B).T / np.sqrt(B)).reshape(rows, Wd)
+    if inverse:
+        out = out * D
+    flags = (2 if inverse else 1) | (4 if norm else 0) | (8 if plain else 0) | (16 if regroup else 0)
+    hd, nk, rep = regroup or (1, 1, 1)
+    LN = min(128, B) if B <= 2048 else 256
+    y2 = normed if plain else np.zeros((rows, Wd))
+    dump(f"hadamard_wg_{tag}", "hadamard_wg.wgsl", [["u", rows], ["u", Wd], ["u", flags], ["f", 1e-6], ["f", float(1 / np.sqrt(B))], ["u", hd], ["u", nk], ["u", rep]],
+         [x, D, gamma], np.concatenate([out.ravel(), y2.ravel()]), rows * Wd, overrides={"LN": LN, "BSZ": B},
+         dispatch=[rows * Wd // B, 1], outs=[rows * Wd, rows * Wd])
+
+
+hadamard_wg_case("b512", 3, 1024, 512)
+hadamard_wg_case("b512inv", 2, 1024, 512, inverse=True)
+hadamard_wg_case("b512norm", 2, 2048, 512, norm=True, plain=True)          # layer input norm, plain copy kept
+hadamard_wg_case("b512norm_noplain", 2, 2560, 512, norm=True)              # 4B hidden: 5 blocks
+hadamard_wg_case("b512regroup", 2, 4096, 512, regroup=(128, 16, 2))        # 4B out_proj input
+hadamard_wg_case("b4096norm", 1, 4096, 4096, norm=True, plain=True)        # 9B: 256 threads x 16 elements
+hadamard_wg_case("b4096regroup", 1, 8192, 4096, regroup=(128, 16, 4))
+hadamard_wg_case("b1024", 2, 5120, 1024, norm=True)                        # 27B block
+hadamard_wg_case("b64inv", 2, 256, 64, inverse=True)
+hadamard_wg_case("b32", 2, 96, 32)
+hadamard_wg_case("b2048", 1, 4096, 2048)                                   # 128 threads x 16 elements
+
 # dense f32 matmul (the DeltaNet a/b projections: [value_heads, hidden])
 M, N, K = 6, 48, 320
 xd = np.random.randn(M, K).astype(np.float32)

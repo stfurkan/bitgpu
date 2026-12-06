@@ -11,6 +11,8 @@
 //                      workgroup (what the older "floor" numbers were)
 //            prefill   the same one-workgroup breakdown for a prefill
 //            seq       every dispatch of one decode step, by kernel and size
+//   PROFILE_GLOBALS='{"__HADAMARD2":true}' sets engine test hooks in the page (here: the older
+//   two-pass rotation kernel), for A/B runs of one build.
 //
 // It instruments WebGPU in the page (dispatchWorkgroups, beginComputePass, ...) and drives
 // engine.profileDecode, so it needs no engine support beyond the pipeline labels. Run it on the
@@ -40,7 +42,8 @@ try {
   page.on('pageerror', (e) => console.log('[pageerror]', e.message))
   page.on('console', (m) => console.log(m.text()))
   await page.goto(`${base}/examples/worker.html`, { waitUntil: 'load' })
-  await page.evaluate(async ({ tag, mode, PF, extra }) => {
+  await page.evaluate(async ({ tag, mode, PF, extra, globals }) => {
+    for (const [k, v] of Object.entries(globals)) globalThis[k] = v // engine test hooks, e.g. PROFILE_GLOBALS='{"__HADAMARD2":true}'
     const log = (...a) => console.log(...a)
     // ---- instrumentation ----
     const labelOf = new WeakMap()
@@ -179,5 +182,5 @@ try {
       log(`  sum of parts ${sum.toFixed(0)} ms vs full ${best.full.toFixed(0)} ms`)
     }
     engine.dispose()
-  }, { tag, mode, PF: Number(pfArg), extra: extraArg })
+  }, { tag, mode, PF: Number(pfArg), extra: extraArg, globals: JSON.parse(process.env.PROFILE_GLOBALS || '{}') })
 } finally { await browser.close(); server.close() }

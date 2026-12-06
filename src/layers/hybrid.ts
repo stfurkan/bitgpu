@@ -52,7 +52,7 @@ export function createHybridLayer(env: LayerEnv) {
   const { device, A, W, rt, kv8, actF16, ROPE_D, dummy, dummy2 } = env
   const { Kc, Vc, Ksc, Vsc } = env.kv
   const { actBuf, actBuf16, setup, run, runN, grid2d } = rt
-  const { rms, fusedMM, residMM, appendKV, rotIn, denseMM, regroup } = env.ops
+  const { rms, fusedMM, residMM, appendKV, rotIn, rmsIn, rotate, denseMM } = env.ops
   const hy = A.hybrid!
   const KV = A.kv_heads,
     Dh = A.head_dim,
@@ -96,14 +96,24 @@ export function createHybridLayer(env: LayerEnv) {
     // go f16 (the matmuls read f16, accumulate + output f32); the conv1d, DeltaNet recurrence and
     // attention stay f32, and the residual stream stays f32. Pays on packed-f16 GPUs (NVIDIA/AMD).
     const af = actF16 && S === 1 && !rt.FORCE_SLOW
-    const n1 = af ? actBuf16(S * Hd) : actBuf(S * Hd)
-    rms(pass, h, `layers.${li}.input_layernorm`, S, Hd, n1, af)
-    // Hadamard-basis weights (Ternary-Bonsai-2) read the rotated activation; the rotation depends
-    // only on the input width, so every projection of the normed hidden shares one rotated copy.
-    // rotIn is the identity for weights in the plain basis (the 1-bit 27B).
+    const linear = hy.layer_types[li] === 'linear'
+    const wIn = w(linear ? 'linear.in_qkv' : 'attn.q_proj')
+    // The normed hidden, and the form the layer's input projections read: the same buffer for
+    // plain-basis weights (the 1-bit 27B); for Hadamard-basis weights (Ternary-Bonsai-2) the
+    // rotated copy, produced by the same dispatch as the norm. The rotation depends only on the
+    // input width, so every projection of the normed hidden shares it. The plain vector is kept
+    // only where something reads it (the linear layers' decay / beta projections).
+    let n1: GPUBuffer, n1r: GPUBuffer
+    if (wIn.rot) {
+      n1 = linear ? actBuf(S * Hd) : dummy
+      n1r = rmsIn(pass, wIn, h, `layers.${li}.input_layernorm`, S, Hd, linear ? n1 : undefined)
+    } else {
+      n1 = af ? actBuf16(S * Hd) : actBuf(S * Hd)
+      rms(pass, h, `layers.${li}.input_layernorm`, S, Hd, n1, af)
+      n1r = n1
+    }
     let h2: GPUBuffer
-    if (hy.layer_types[li] === 'linear') {
-      const n1r = rotIn(pass, w('linear.in_qkv'), n1, S)
+    if (linear) {
       const mixed = actBuf(S * CONVDIM)
       fusedMM(pass, w('linear.in_qkv'), n1r, S, [mixed, dummy, dummy2], af) // hidden -> q|k|v
       const convd = actBuf(S * CONVDIM)
@@ -170,11 +180,10 @@ export function createHybridLayer(env: LayerEnv) {
       // out_proj reads the value heads grouped when the file says so (its folded columns could
       // not be reordered at conversion); then the rotation, like every other projection input
       const wo = w('linear.out_proj')
-      const oin = wo.rot && A.hadamard?.gdn_v_grouped && NV !== NK ? regroup(pass, normed, S, DKV, NK, NV / NK) : normed
+      const grouped = wo.rot && A.hadamard?.gdn_v_grouped && NV !== NK
       h2 = actBuf(S * Hd)
-      residMM(pass, wo, rotIn(pass, wo, oin, S), h, S, h2)
+      residMM(pass, wo, wo.rot ? rotate(pass, normed, S, VALDIM, grouped ? { regroup: [DKV, NK, NV / NK] } : {}) : normed, h, S, h2)
     } else {
-      const n1r = rotIn(pass, w('attn.q_proj'), n1, S)
       const qg = actBuf(S * H * Dh * 2)
       fusedMM(pass, w('attn.q_proj'), n1r, S, [qg, dummy, dummy2], af) // doubled: query | gate
       const query = actBuf(S * H * Dh),
@@ -204,11 +213,15 @@ export function createHybridLayer(env: LayerEnv) {
       h2 = actBuf(S * Hd)
       residMM(pass, w('attn.o_proj'), rotIn(pass, w('attn.o_proj'), gated, S), h, S, h2)
     }
-    const n2 = af ? actBuf16(S * Hd) : actBuf(S * Hd)
-    rms(pass, h2, `layers.${li}.post_attention_layernorm`, S, Hd, n2, af)
+    const wg = w('mlp.gate_proj')
+    let n2r: GPUBuffer
+    if (wg.rot) n2r = rmsIn(pass, wg, h2, `layers.${li}.post_attention_layernorm`, S, Hd)
+    else {
+      n2r = af ? actBuf16(S * Hd) : actBuf(S * Hd)
+      rms(pass, h2, `layers.${li}.post_attention_layernorm`, S, Hd, n2r, af)
+    }
     const g = actBuf(S * F),
       u = actBuf(S * F)
-    const n2r = rotIn(pass, w('mlp.gate_proj'), n2, S)
     fusedMM(pass, w('mlp.gate_proj'), n2r, S, [g, dummy, dummy2], af)
     fusedMM(pass, w('mlp.up_proj'), n2r, S, [u, dummy, dummy2], af)
     const sw = actBuf(S * F)
