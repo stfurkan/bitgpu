@@ -197,7 +197,7 @@ export interface EngineOptions {
   /** Activation precision of the decode matmuls (the weight-heavy GEMVs that dominate decode).
    *  Prefill always runs f32.
    *
-   *  `'int8'` (the Ternary-Bonsai-2 default; opt-in on the 1-bit dense Bonsai models): the input
+   *  `'int8'` (the default on the Ternary-Bonsai-2 and the 1-bit dense Bonsai models): the input
    *  of every decode projection is quantized to int8 per 32 values (by the Hadamard rotation a
    *  ternary model already runs; by its own small kernel, fused with the RMSNorms, on a 1-bit
    *  model), stored as bit planes, and the matmul becomes AND + popcount against the weights'
@@ -221,7 +221,8 @@ export interface EngineOptions {
    *
    *  `'f32'`: the float kernels, everywhere.
    *
-   *  Default: `'int8'` for Ternary-Bonsai-2 models, `'f32'` otherwise. */
+   *  Default: `'int8'` wherever it exists (Ternary-Bonsai-2 and the dense 1-bit models), `'f32'`
+   *  on the 1-bit hybrid 27B. Naming `'f16'` or `'f32'` turns integer decode off. */
   activation?: 'f32' | 'f16' | 'int8'
   /** Integer decode (`activation: 'int8'`) only. The kernel's thread layout is timed per kind of
    *  matrix on the first load on a device (a few hundred milliseconds, on the model's own weight
@@ -354,7 +355,9 @@ export interface GenerateOptions {
    *  the probation. INCOMPATIBLE with `noRepeatNgramSize`: a prompt-lookup draft is the
    *  continuation of a repeated n-gram, which is exactly what the ngram ban forbids, so
    *  acceptance is ~zero when both are on (measured 0/320). No draft model, no extra VRAM.
-   *  `true`/`'auto'` = `{ ngramSize: 3, maxDraft: 8 }`. Default `false`. */
+   *  `true`/`'auto'` = `{ ngramSize: 3, maxDraft: 8 }`. Default `false`. Float decode only:
+   *  ignored while integer decode (`activation: 'int8'`, the default on most models) is active,
+   *  since a draft is verified in a float batch. */
   promptLookup?: boolean | 'auto' | { ngramSize?: number; maxDraft?: number }
   /** Per-token TRUE logprobs (log-softmax over the full vocabulary, after penalties): set to N
    *  (1..32) to receive the emitted token's logprob plus the top-N alternatives each step in
@@ -418,9 +421,9 @@ export interface EngineCapabilities {
   /** Active KV-cache storage precision ('f16' only when requested AND the adapter has shader-f16;
    *  'q8' whenever requested - it needs no adapter feature). */
   kvCache: 'f32' | 'f16' | 'q8'
-  /** Active activation precision of the decode matmuls: 'int8' on a Ternary-Bonsai-2 model unless
-   *  'f32' was requested, and on a 1-bit dense model when requested - until the integer path
-   *  fails one of its checks (it can change to 'f32' during a run); 'f16' only when requested AND the adapter has shader-f16 AND the subgroup
+  /** Active activation precision of the decode matmuls: 'int8' on a Ternary-Bonsai-2 or 1-bit
+   *  dense model unless another mode was requested - until the integer path fails one of its
+   *  checks (it can change to 'f32' during a run); 'f16' only when requested AND the adapter has shader-f16 AND the subgroup
    *  path is in use; else 'f32'. */
   activation: 'f32' | 'f16' | 'int8'
   /** How the kernels read the f16 weight scales: `true` = as a native f16 array (adapter has

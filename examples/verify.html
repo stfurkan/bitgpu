@@ -24,6 +24,11 @@
 
   <script type="module">
     import { createEngine, WebGPUUnavailableError } from '../dist/index.js';
+    // ?act=f32 runs the whole page on the float decode kernels (every engine that does not name
+    // an activation itself); without it the engines take the default, integer decode. The gate
+    // driver runs both.
+    const ACT = new URLSearchParams(location.search).get('act');
+    const mkEngine = (o) => createEngine(ACT ? { activation: ACT, ...o } : o);
 
     const out = document.getElementById('out');
     const log = (s) => { out.textContent += s + '\n'; };
@@ -53,7 +58,7 @@
       try {
         // ?nosg=1 forces the no-subgroup fallback path (fallback perf/correctness on SG hardware).
         const nosg = new URLSearchParams(location.search).get('nosg') === '1';
-        engine = await createEngine({ modelUrl: MODEL_DIR, forceNoSubgroups: nosg, onProgress: (p) => log(`  [load] ${p.phase}`) });
+        engine = await mkEngine({ modelUrl: MODEL_DIR, forceNoSubgroups: nosg, onProgress: (p) => log(`  [load] ${p.phase}`) });
       } catch (e) {
         if (e instanceof WebGPUUnavailableError) { log('WebGPU not available: ' + e.message); return; }
         throw e;
@@ -517,7 +522,7 @@
       const hasF16 = (await navigator.gpu.requestAdapter()).features.has('shader-f16');
       if (!FAST && hasF16) {
         log('\nf16 KV cache checks (second engine, kvCache: f16)...');
-        const e16 = await createEngine({ modelUrl: MODEL_DIR, kvCache: 'f16', forceNoSubgroups: new URLSearchParams(location.search).get('nosg') === '1' });
+        const e16 = await mkEngine({ modelUrl: MODEL_DIR, kvCache: 'f16', forceNoSubgroups: new URLSearchParams(location.search).get('nosg') === '1' });
         const capOk = e16.capabilities.kvCache === 'f16';
         ok = ok && capOk;
         log(`  ${capOk ? '[PASS]' : '[FAIL]'} capabilities.kvCache = ${e16.capabilities.kvCache}`);
@@ -583,7 +588,7 @@
       const nosgA = new URLSearchParams(location.search).get('nosg') === '1';
       if (!FAST && hasF16 && !nosgA) {
         log('\nf16 activation-compute checks (second engine, activation: f16)...');
-        const eA = await createEngine({ modelUrl: MODEL_DIR, activation: 'f16' });
+        const eA = await mkEngine({ modelUrl: MODEL_DIR, activation: 'f16' });
         const capOkA = eA.capabilities.activation === 'f16';
         ok = ok && capOkA;
         log(`  ${capOkA ? '[PASS]' : '[FAIL]'} capabilities.activation = ${eA.capabilities.activation}`);
@@ -619,7 +624,7 @@
         eA.dispose();
       } else if (!FAST) log('\nf16 activation-compute checks SKIPPED (' + (nosgA ? 'nosg fallback' : 'no shader-f16') + ')');
 
-      // 8c) Integer decode (activation: 'int8', opt-in on the 1-bit dense models): int8 activations
+      // 8c) Integer decode (activation: 'int8', the default on the 1-bit dense models): activations
       // as bit planes, AND + popcount matmuls. Decode only - prefill and forward() stay float. It
       // needs no adapter feature, so it runs on the nosg fallback too. Checked: it engages, is
       // deterministic, agrees between the greedy and the sampled loop, stays close to the float
@@ -645,7 +650,7 @@
         let nI = 0; while (nI < 32 && i1[nI] === KNOWN_GOOD[nI]) nI++;
         const preI = nI >= 24; ok = ok && preI;
         log(`  ${preI ? '[PASS]' : '[FAIL]'} int8 vs known-good ids: ${nI}/32 prefix`);
-        log(`  int8 decode ${i2r.tokensPerSecond.toFixed(2)} tok/s (f32 was ${g.tokensPerSecond.toFixed(2)})`);
+        log(`  int8 decode ${i2r.tokensPerSecond.toFixed(2)} tok/s (the page's engine, ${engine.capabilities.activation}: ${g.tokensPerSecond.toFixed(2)})`);
         let fl, ql, snrMin = Infinity, snrName = '';
         for (let i = 0; i < 6; i++) fl = (await eI.debugStep(ids[i], i, { pop: false })).logits;
         for (let i = 0; i < 6; i++) {
@@ -660,14 +665,14 @@
         ok = ok && snrOk;
         log(`  ${snrOk ? '[PASS]' : '[FAIL]'} int8 vs float kernels: worst projection ${snrMin.toFixed(1)} dB (${snrName}; gate 38), logits cosine ${cosI.toFixed(6)}`);
         eI.dispose();
-        const eU = await createEngine({ ...I8, tune: false });
+        const eU = await mkEngine({ ...I8, tune: false });
         const untuned = same((await eU.generate(ids, { maxTokens: 32 })).tokens, i1);
         ok = ok && untuned;
         log(`  ${untuned ? '[PASS]' : '[FAIL]'} int8 default kernel shapes == tuned shapes (same tokens)`);
         eU.dispose();
         // with the other cache modes: q8 and f16 KV, and the rolling window (keys rotated at read)
         for (const [label, o] of [['q8 KV', { kvCache: 'q8' }], ['f16 KV', { kvCache: 'f16' }], ['sinks window', { overflow: 'sinks', maxSeqLen: 192 }]]) {
-          const eK = await createEngine({ ...I8, ...o, tune: false });
+          const eK = await mkEngine({ ...I8, ...o, tune: false });
           const gK = (await eK.generate(ids, { maxTokens: 32 })).tokens;
           let nK = 0; while (nK < 32 && gK[nK] === KNOWN_GOOD[nK]) nK++;
           const okK = eK.capabilities.activation === 'int8' && nK >= 24;
@@ -677,19 +682,20 @@
         }
         // fallbacks: a failed self-check at load gives a float engine; a failed per-token check
         // (the 4th here) keeps the tokens before it and continues as the float kernels would
-        const floatFrom = async (hist, n) => { engine.resetCache(); return (await engine.generate(hist, { maxTokens: n })).tokens; };
+        const eF32 = await createEngine({ modelUrl: MODEL_DIR, activation: 'f32', forceNoSubgroups: nosgA });
+        const floatFrom = async (hist, n) => { eF32.resetCache(); return (await eF32.generate(hist, { maxTokens: n })).tokens; };
         globalThis.__POP_FAULT_LOAD = true;
-        const eL = await createEngine({ ...I8, tune: false });
+        const eL = await mkEngine({ ...I8, tune: false });
         delete globalThis.__POP_FAULT_LOAD;
         const loadFb = eL.capabilities.activation === 'f32' && same((await eL.generate(ids, { maxTokens: 10 })).tokens, await floatFrom(ids, 10));
         eL.dispose();
         globalThis.__POP_FAULT = 4;
-        const eT = await createEngine({ ...I8, tune: false });
+        const eT = await mkEngine({ ...I8, tune: false });
         delete globalThis.__POP_FAULT;
         const gT = (await eT.generate(ids, { maxTokens: 10 })).tokens;
         const stepFb = eT.capabilities.activation === 'f32' && same(gT, [...i1.slice(0, 3), ...(await floatFrom([...ids, ...i1.slice(0, 3)], 7))]);
         eT.dispose();
-        engine.resetCache();
+        eF32.dispose();
         ok = ok && loadFb && stepFb;
         log(`  ${loadFb ? '[PASS]' : '[FAIL]'} int8 failed load-time self-check -> float engine, float tokens`);
         log(`  ${stepFb ? '[PASS]' : '[FAIL]'} int8 failed per-token check -> earlier tokens kept, float from that step on`);
@@ -701,7 +707,7 @@
       // feature, so this section runs everywhere, including the nosg fallback.
       if (!FAST) {
         log('\nq8 KV cache checks (second engine, kvCache: q8)...');
-        const e8 = await createEngine({ modelUrl: MODEL_DIR, kvCache: 'q8', forceNoSubgroups: new URLSearchParams(location.search).get('nosg') === '1' });
+        const e8 = await mkEngine({ modelUrl: MODEL_DIR, kvCache: 'q8', forceNoSubgroups: new URLSearchParams(location.search).get('nosg') === '1' });
         const capOk8 = e8.capabilities.kvCache === 'q8';
         ok = ok && capOk8;
         log(`  ${capOk8 ? '[PASS]' : '[FAIL]'} capabilities.kvCache = ${e8.capabilities.kvCache}`);
@@ -796,7 +802,7 @@
         const rtOk = sLive.tokens.length === sBack.tokens.length && sLive.tokens.every((t, i) => t === sBack.tokens[i]);
         ok = ok && rtOk;
         log(`  ${rtOk ? '[PASS]' : '[FAIL]'} restore into same engine: continuation bit-exact`);
-        const eF = await createEngine({ modelUrl: MODEL_DIR, forceNoSubgroups: new URLSearchParams(location.search).get('nosg') === '1' });
+        const eF = await mkEngine({ modelUrl: MODEL_DIR, forceNoSubgroups: new URLSearchParams(location.search).get('nosg') === '1' });
         await eF.restoreCache(sn);
         const sFresh = await eF.generate(sDelta, { maxTokens: 12, reuseCache: true });
         const feOk = sLive.tokens.length === sFresh.tokens.length && sLive.tokens.every((t, i) => t === sFresh.tokens[i]);
@@ -807,7 +813,7 @@
         // unpack for devices without that feature. Force the core reader and require the same
         // logits bit for bit, and the known-good greedy ids, as the engine under test.
         {
-          const eC = await createEngine({ modelUrl: MODEL_DIR, nativeF16Scales: false, forceNoSubgroups: new URLSearchParams(location.search).get('nosg') === '1' });
+          const eC = await mkEngine({ modelUrl: MODEL_DIR, nativeF16Scales: false, forceNoSubgroups: new URLSearchParams(location.search).get('nosg') === '1' });
           const rC = await eC.forward(ids);
           const la = new Uint32Array(r.logits.buffer, r.logits.byteOffset, r.logits.length), lb = new Uint32Array(rC.logits.buffer, rC.logits.byteOffset, rC.logits.length);
           let diff = la.length === lb.length ? 0 : -1;
@@ -868,7 +874,7 @@
               cancel() { return reader.cancel(); },
             });
           };
-          const eS = await createEngine({ modelUrl: MODEL_DIR, fetchStream: recut, forceNoSubgroups: new URLSearchParams(location.search).get('nosg') === '1' });
+          const eS = await mkEngine({ modelUrl: MODEL_DIR, fetchStream: recut, forceNoSubgroups: new URLSearchParams(location.search).get('nosg') === '1' });
           const rS = await eS.forward(ids);
           const la = new Uint32Array(r.logits.buffer, r.logits.byteOffset, r.logits.length), lb = new Uint32Array(rS.logits.buffer, rS.logits.byteOffset, rS.logits.length);
           let diff = la.length === lb.length ? 0 : -1;
@@ -920,7 +926,7 @@
         const cont = ids.slice(0, 4);
         const ref = await engine.generate(cont, { maxTokens: 10, reuseCache: true }); // reference continuation
         const nosgD = new URLSearchParams(location.search).get('nosg') === '1';
-        const eD = await createEngine({ modelUrl: MODEL_DIR, forceNoSubgroups: nosgD });
+        const eD = await mkEngine({ modelUrl: MODEL_DIR, forceNoSubgroups: nosgD });
         await eD.prefill(prewarm); // fresh prewarm of the SAME prefix
         await eD.restoreCache(dSnap); // splice the delta on top
         const dCont = await eD.generate(cont, { maxTokens: 10, reuseCache: true });
@@ -930,7 +936,7 @@
         const smaller = dSnap.data.byteLength < fSnap.data.byteLength;
         ok = ok && smaller;
         log(`  ${smaller ? '[PASS]' : '[FAIL]'} delta ${(dSnap.data.byteLength / 1048576).toFixed(2)} MB < full ${(fSnap.data.byteLength / 1048576).toFixed(2)} MB (dropped ${((1 - dSnap.data.byteLength / fSnap.data.byteLength) * 100).toFixed(0)}% = the shared prewarm)`);
-        const eBad = await createEngine({ modelUrl: MODEL_DIR, forceNoSubgroups: nosgD });
+        const eBad = await mkEngine({ modelUrl: MODEL_DIR, forceNoSubgroups: nosgD });
         let guarded = false;
         try { await eBad.restoreCache(dSnap); } catch { guarded = true; }
         ok = ok && guarded;
@@ -947,7 +953,7 @@
       if (!FAST) {
         log('\nrolling-window (attention sinks) checks (window 192, 4 sinks)...');
         const nosgQ = new URLSearchParams(location.search).get('nosg') === '1';
-        const eR = await createEngine({ modelUrl: MODEL_DIR, overflow: 'sinks', maxSeqLen: 192, forceNoSubgroups: nosgQ });
+        const eR = await mkEngine({ modelUrl: MODEL_DIR, overflow: 'sinks', maxSeqLen: 192, forceNoSubgroups: nosgQ });
         const capOkS = eR.capabilities.overflow === 'sinks';
         ok = ok && capOkS;
         log(`  ${capOkS ? '[PASS]' : '[FAIL]'} capabilities.overflow = ${eR.capabilities.overflow}`);
@@ -1007,7 +1013,7 @@
         eR.dispose();
         // q8 + sinks: the flagship combination (llama.cpp cannot shift a quantized K cache at
         // all; here the packed bytes never move losslessly-incorrectly - they only compact)
-        const eQ = await createEngine({ modelUrl: MODEL_DIR, overflow: 'sinks', kvCache: 'q8', maxSeqLen: 192, forceNoSubgroups: nosgQ });
+        const eQ = await mkEngine({ modelUrl: MODEL_DIR, overflow: 'sinks', kvCache: 'q8', maxSeqLen: 192, forceNoSubgroups: nosgQ });
         const rq1 = await eQ.generate(ids, { maxTokens: 400 });
         eQ.resetCache();
         const rq2 = await eQ.generate(ids, { maxTokens: 400 });
@@ -1023,7 +1029,7 @@
         // window + two varied turns pushes distinct ids past the window; the validation scope must
         // stay clean and the turn must complete.
         {
-          const eA = await createEngine({ modelUrl: MODEL_DIR, overflow: 'sinks', maxSeqLen: 68, forceNoSubgroups: nosgQ }); // 68 = sinks minimum (4 sinks + 64)
+          const eA = await mkEngine({ modelUrl: MODEL_DIR, overflow: 'sinks', maxSeqLen: 68, forceNoSubgroups: nosgQ }); // 68 = sinks minimum (4 sinks + 64)
           const vary = (n, o) => Array.from({ length: n }, (_, i) => 100 + o + i * 7);
           eA.device.pushErrorScope('validation');
           await eA.generate(vary(40, 0), { maxTokens: 30, repetitionPenalty: 1.15 });
@@ -1036,7 +1042,7 @@
         }
         // f16 + sinks (when the adapter has shader-f16): same roll + determinism probe
         if ((await navigator.gpu.requestAdapter()).features.has('shader-f16')) {
-          const eH = await createEngine({ modelUrl: MODEL_DIR, overflow: 'sinks', kvCache: 'f16', maxSeqLen: 192, forceNoSubgroups: nosgQ });
+          const eH = await mkEngine({ modelUrl: MODEL_DIR, overflow: 'sinks', kvCache: 'f16', maxSeqLen: 192, forceNoSubgroups: nosgQ });
           const h1 = await eH.generate(ids, { maxTokens: 300 });
           eH.resetCache();
           const h2 = await eH.generate(ids, { maxTokens: 300 });
@@ -1061,7 +1067,7 @@
         ok = ok && mEq;
         log(`  ${mEq ? '[PASS]' : '[FAIL]'} fromGguf(header) deep-equals the converter manifest (${Object.keys(parsed.manifest.tensors).length} tensors)`);
         const nosgG = new URLSearchParams(location.search).get('nosg') === '1';
-        const eG = await createEngine({ ...parsed, forceNoSubgroups: nosgG });
+        const eG = await mkEngine({ ...parsed, forceNoSubgroups: nosgG });
         const gG = await eG.generate(ids, { maxTokens: 32 });
         const gEq = gG.tokens.length === KNOWN_GOOD.length && gG.tokens.every((t, i) => t === KNOWN_GOOD[i]);
         ok = ok && gEq;
@@ -1083,7 +1089,7 @@
       const ids = fp.ids;
       log(`profiling ${MODEL_DIR} (${nosg ? 'no-subgroup fallback' : 'subgroup'} path)...`);
       let engine;
-      try { engine = await createEngine({ modelUrl: MODEL_DIR, forceNoSubgroups: nosg }); }
+      try { engine = await mkEngine({ modelUrl: MODEL_DIR, forceNoSubgroups: nosg }); }
       catch (e) { if (e instanceof WebGPUUnavailableError) { log('WebGPU not available: ' + e.message); return; } throw e; }
       const cap = engine.capabilities;
       log(`path: ${cap.useSubgroups ? 'subgroups (SG=' + cap.subgroupSize + ')' : 'no-subgroup fallback'}  adapter: ${cap.adapter.vendor || '?'}/${cap.adapter.architecture || '?'}`);
@@ -1124,8 +1130,8 @@
       const fp = await (await fetch(`${FIX}/params.json`)).json();
       const ids = fp.ids;
       log(`A/B f32 vs activation:'f16' (interleaved, cancels thermal drift) - ${MODEL_DIR}...`);
-      const e32 = await createEngine({ modelUrl: MODEL_DIR });
-      const eA = await createEngine({ modelUrl: MODEL_DIR, activation: 'f16' });
+      const e32 = await mkEngine({ modelUrl: MODEL_DIR });
+      const eA = await mkEngine({ modelUrl: MODEL_DIR, activation: 'f16' });
       if (eA.capabilities.activation !== 'f16') { log('activation f16 NOT active (no shader-f16 / nosg)'); e32.dispose(); eA.dispose(); return; }
       const ts = eA.capabilities.timestampQuery;
       log(`timestamp-query: ${ts ? 'yes (true GPU time)' : 'no (wall-clock)'}  path: SG=${eA.capabilities.subgroupSize}`);
@@ -1155,7 +1161,7 @@
       out.textContent = '';
       const fp = await (await fetch(`${FIX}/params.json`)).json();
       const base = fp.ids;
-      const engine = await createEngine({ modelUrl: MODEL_DIR });
+      const engine = await mkEngine({ modelUrl: MODEL_DIR });
       const cap = engine.capabilities;
       log(`prefill benchmark - ${MODEL_DIR} (${cap.useSubgroups ? 'SG=' + cap.subgroupSize : 'fallback'})\n`);
       const mk = (n) => { const a = []; while (a.length < n) a.push(...base); return a.slice(0, n); };

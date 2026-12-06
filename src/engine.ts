@@ -312,18 +312,18 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   })
 
   opts.onProgress?.({ phase: 'pipelines' })
-  // Integer decode (ternary weights in a Hadamard basis; activation: 'int8', their default): int8
+  // Integer decode (activation: 'int8', the default wherever it exists): int8
   // activations as bit planes, AND + popcount matmuls. Every rotated width is a multiple of 128
   // (the loader checks it for each ternary tensor). globalThis.__POP is the test hook: false
   // turns it off, an object overrides { mb, def, shapes }.
   const popHook = (globalThis as { __POP?: boolean | Partial<PopCfg> }).__POP
   const popO = typeof popHook === 'object' ? popHook : {}
   // The 1-bit dense models have the same kernels (their weights are one sign bit, their
-  // activations quantized by quant_planes) as an option: activation: 'int8'. Their widths must
+  // activations quantized by quant_planes). Their widths must
   // be multiples of 128 (a head that is not a plain -1 / +1 table stays on its float kernel).
   const popT2 = fmt.ternary && !!A.hadamard && A.hadamard.block_size % 32 === 0 && (opts.activation ?? 'int8') === 'int8'
   const popB1 =
-    !fmt.ternary && !A.hybrid && opts.activation === 'int8' && fmt.group === 128 &&
+    !fmt.ternary && !A.hybrid && (opts.activation ?? 'int8') === 'int8' && fmt.group === 128 &&
     [A.hidden, A.intermediate, A.heads * A.head_dim].every((n) => n % 128 === 0)
   const pop: PopCfg | null =
     (popT2 || popB1) && popHook !== false
@@ -1988,8 +1988,12 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
       // forces that path and disables promptLookup, as documented on the option. logprobs need
       // the same per-step candidate readback, so they route identically.
       const hasFilter = !!genOpts.candidateFilter || (genOpts.logprobs ?? 0) > 0
+      // Prompt lookup verifies its drafts in one batched forward, which is float: under integer
+      // decode its tokens would come from two different arithmetics (and a float batch is slower
+      // than the integer steps it replaces), so lookup stays off while integer decode is live.
+      const pld = popLive() ? false : genOpts.promptLookup
       let r: RawGenResult
-      if (!hasFilter && !A.hybrid && (genOpts.dryMultiplier ?? 0) === 0 && (genOpts.topNSigma ?? 0) === 0 && genOpts.promptLookup === 'auto' && maxTokens > PLD_PROBATION) {
+      if (!hasFilter && !A.hybrid && (genOpts.dryMultiplier ?? 0) === 0 && (genOpts.topNSigma ?? 0) === 0 && pld === 'auto' && maxTokens > PLD_PROBATION) {
         // Probation: speculate for the first PLD_PROBATION tokens, then keep PLD only if the
         // measured tokens-per-verify-step clears the plain-decode break-even for this mode;
         // otherwise the rest of the turn runs the plain path. Output is IDENTICAL either way:
@@ -2035,7 +2039,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
             },
           }
         }
-      } else if (!hasFilter && !A.hybrid && (genOpts.dryMultiplier ?? 0) === 0 && (genOpts.topNSigma ?? 0) === 0 && genOpts.promptLookup) {
+      } else if (!hasFilter && !A.hybrid && (genOpts.dryMultiplier ?? 0) === 0 && (genOpts.topNSigma ?? 0) === 0 && pld) {
         r = await generatePldImpl(prefillTokens, posBase, maxTokens, genOpts, hist) // pushes generated tokens onto hist
       } else if (sampled || hasProcessors || hasFilter) {
         r = await generateSampledImpl(prefillTokens, posBase, maxTokens, genOpts, hist) // pushes generated tokens onto hist

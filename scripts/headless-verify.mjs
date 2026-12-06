@@ -91,9 +91,14 @@ if (process.argv[2]) {
       urls.push(`t2:${m[1]}`)
       continue
     }
+    // every dense model twice: the default (integer decode) and the float kernels (?act=f32)
     urls.push(`${BASE}?model=${encodeURIComponent(m[1])}`)
+    urls.push(`${BASE}?model=${encodeURIComponent(m[1])}&act=f32`)
     // release-gate the no-subgroup fallback path on the baseline model (all models with NOSG=all)
-    if (m[1] === BASELINE || nosgAll) urls.push(`${BASE}?model=${encodeURIComponent(m[1])}&nosg=1`)
+    if (m[1] === BASELINE || nosgAll) {
+      urls.push(`${BASE}?model=${encodeURIComponent(m[1])}&nosg=1`)
+      urls.push(`${BASE}?model=${encodeURIComponent(m[1])}&nosg=1&act=f32`)
+    }
   }
   if (only) {
     // An explicit list must run in full: a tag that is not staged is an error, not a skip.

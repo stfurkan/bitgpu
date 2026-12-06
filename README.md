@@ -5,7 +5,8 @@ A fast, dependency-free WebGPU runtime for **low-bit LLMs** in the browser.
 Today it runs **1-bit (binary-weight)** and **ternary** models.
 Reference targets are Bonsai **1.7B, 4B and 8B** (Qwen3 architecture, sign-packed binary linear
 weights + 2/4-bit embeddings, tied or untied lm_head) - every size is gated bit-exact against the
-reference forward on real hardware - plus **Bonsai-27B** (Qwen3.5 *hybrid* backbone: a 3:1 mix of
+reference forward on real hardware (the forward pass and prefill; decode defaults to integer
+arithmetic, measured against the float kernels, and `activation: 'f32'` keeps float decode) - plus **Bonsai-27B** (Qwen3.5 *hybrid* backbone: a 3:1 mix of
 gated-DeltaNet linear attention and gated full attention), validated to matching greedy tokens and
 logits tolerance against transformers (its linear-attention recurrence keeps no fp64 path, so the
 bar is greedy-exact rather than bit-exact). **Ternary-Bonsai-2 2B, 4B and 9B** (the same hybrid
@@ -148,7 +149,8 @@ const engine = await createEngine({ modelUrl, kvCache: 'q8', maxSeqLen: 4096 })
 
 `'q8'` stores 8-bit values with one f32 scale per 32-element block (llama.cpp q8_0-style, the
 tier the wider ecosystem treats as near-lossless). Within any mode decoding stays exact and
-deterministic (same seed -> same tokens, cache reuse == full prefill), but f16/q8 outputs are
+deterministic (same seed -> same tokens; with float decode also cache reuse == full prefill -
+see [integer decode](#integer-decode) for its note on reuse turns), but f16/q8 outputs are
 **not guaranteed bit-identical to f32** - they are measured instead: the GPU gate compares
 greedy continuations against f32 on every Bonsai size and both kernel paths, and q8 currently
 agrees 96/96 tokens on short prompts, 24/24 after a 400-token prompt and 48/48 after a
@@ -159,7 +161,14 @@ Reach for `'q8'` to run a 4x longer window in the same VRAM (or the same window 
 GPUs); keep the default `'f32'` when bit-exact reproducibility is the point.
 `engine.capabilities.kvCache` reports what is actually active.
 
-### Integer decode (`activation: 'int8'`: the Ternary-Bonsai-2 default, opt-in on the 1-bit models)
+<a id="integer-decode"></a>
+### Integer decode (`activation: 'int8'`, the default)
+
+Every model except the 1-bit hybrid Bonsai-27B decodes with integer arithmetic by default. Two
+things to know before the details: a `reuseCache` turn is no longer guaranteed token-identical
+to a cold prefill of the same conversation, and the first load on a device takes one to two
+seconds longer (later loads do not). `activation: 'f32'` gives float decode, which keeps
+reuse == cold prefill and loads without the extra step.
 
 Ternary-Bonsai-2 models decode with **integer arithmetic**. The input of every decode projection
 is rounded to int8 (one scale per 32 values) by the pass that produces it - the Hadamard rotation
@@ -228,15 +237,17 @@ What to know:
   (float decode keeps that guarantee; in practice the two agree, as the table says).
 - `activation: 'f32'` turns it off.
 
-#### On the 1-bit models (opt-in)
+#### On the 1-bit models
 
-The dense 1-bit Bonsai models (1.7B, 4B, 8B) run the same kernel when asked to -
-`createEngine({ ..., activation: 'int8' })`; their default stays the float kernels. A 1-bit
+The dense 1-bit Bonsai models (1.7B, 4B, 8B) run the same kernel, also by default since 0.22
+(up to 0.21 they decoded in float). A 1-bit
 weight is one sign bit, so the matmul is one AND + popcount per bit plane. These models have no
 rotation to quantize in: a small kernel (`quant_planes`) does it, fused with the two RMSNorms
 of a layer. Their activations fill a unit of 32 less evenly than rotated ones, so they are
 rounded to sign + 8 magnitude bits (-255..255) instead of 7; a plane costs no measurable time.
-The integer path also uses the context-independent decode attention of the hybrid models.
+The first load on a device is where the kernel is timed and self-checked: 2.3 s instead of
+0.6 s for the 1.7B in Safari, once per device and browser version (`tune: false` skips the
+timing).
 
 | M1, tok/s | float decode | integer decode |
 | --- | --- | --- |
@@ -281,10 +292,12 @@ the accumulator and residual stream stay f32). It needs `shader-f16` + the subgr
 falls back to f32 without them, so it is always safe to request. On GPUs with **packed-f16 throughput
 (NVIDIA / AMD)** it is a real decode win; on Apple it is ~neutral (the 1-bit GEMV is unpack- not
 dot-bound), which is why it is opt-in rather than the default. It is measured **greedy-exact** against
-f32 on every model - dense **and** the qwen3.5 hybrid. If your users run NVIDIA/AMD, turn it on:
+f32 on every model - dense **and** the qwen3.5 hybrid. Asking for it replaces integer decode
+(the default on the dense models, and about twice as fast as either float mode on Apple
+silicon), so today it is for the hybrid Bonsai-27B, which has no integer kernels:
 
 ```ts
-const engine = await createEngine({ modelUrl, activation: 'f16', kvCache: 'q8', maxSeqLen: 4096 })
+const engine = await createEngine({ modelUrl /* Bonsai-27B */, activation: 'f16', kvCache: 'q8', maxSeqLen: 4096 })
 ```
 
 `engine.capabilities.activation` reports whether it engaged.
@@ -320,6 +333,9 @@ mode saves version-2 snapshots (restore requires sink mode with the same `sinkTo
 The engine speculates out of the box where it pays: `promptLookup` drafts from n-gram matches
 in the prompt and verifies them in one batched pass, with auto-probation that measures the
 break-even and bails when speculation does not help (output is bit-identical either way).
+It belongs to float decode: a draft is verified in a float batch, so while integer decode is
+active (the default on most models) `promptLookup` is ignored and every token comes from the
+integer kernels - which are faster than a float speculation batch at its measured ceiling.
 
 There is deliberately no draft-model / two-model mode, and the reason is measured, not
 guessed: speculative decoding pays only when verifying k tokens in one batched pass costs

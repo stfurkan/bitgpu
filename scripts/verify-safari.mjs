@@ -89,7 +89,7 @@ const [base, manifestUrl, auxUrl, dataUrl, N] = arguments;
     if (!navigator.gpu) throw new Error('navigator.gpu is missing: this Safari has no WebGPU');
     const { createEngine } = await import(base + '/dist/index.js');
     const t0 = performance.now();
-    const engine = await createEngine({ manifestUrl, auxUrl, dataUrl, kvCache: 'q8', activation: 'f16', maxSeqLen: 2048, onDeviceLost: (i) => { out.lost = i; } });
+    const engine = await createEngine({ manifestUrl, auxUrl, dataUrl, kvCache: 'q8', maxSeqLen: 2048, onDeviceLost: (i) => { out.lost = i; } });
     out.loadMs = Math.round(performance.now() - t0);
     out.subgroups = engine.capabilities.useSubgroups;
     step('loaded');
