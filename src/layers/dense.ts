@@ -9,7 +9,11 @@ export function createDenseLayer(env: LayerEnv): LayerFn {
   const { Kc, Ksc } = env.kv
   const { actBuf, actBuf16, setup, run, runN, runWG, isFull, cap } = rt
   const { rms, fusedMM, residMM, appendKV, attIns, popRow, popMM, quantize, floatOf, attn1 } = env.ops
-  const ATTN1 = env.pop !== null && !roll && !ATT.includes('kv16') // attn1 kernels are compiled (see planKernels)
+  // A decode step's attention: every cached position its own thread (attn1 in ops.ts). The
+  // ATT kernels walk the positions in series, right for prefill rows but on one decode row
+  // their time grows with the context: at 430 positions, 30 ms of a 48 ms float step on the
+  // 1.7B (M1). globalThis.__ATTN1 = false keeps the serial kernel (the A/B baseline).
+  const ATTN1 = (): boolean => (globalThis as { __ATTN1?: boolean }).__ATTN1 !== false
   const KV = A.kv_heads,
     Dh = A.head_dim,
     Hd = A.hidden,
@@ -62,10 +66,7 @@ export function createDenseLayer(env: LayerEnv): LayerFn {
     }
     cap(li, 'qr', qr)
     const att = actBuf(H * Dh)
-    // every cached position its own thread where the cache allows it (see attn1 in ops.ts): the
-    // float path's kernel walks the positions in series, which at a few hundred tokens of
-    // context would cost more than this step's matmuls
-    if (ATTN1 && (globalThis as { __ATTN1?: boolean }).__ATTN1 !== false) attn1(pass, qr, li, Ltot, att)
+    if (ATTN1()) attn1(pass, qr, li, Ltot, att)
     else runN(pass, ATT, [['u', 1], ['u', H], ['u', KV], ['u', Dh], ['u', posBase], ['u', Ltot]], attIns(qr, li), att, H)
     cap(li, 'att', att)
     const o = W[`layers.${li}.attn.o_proj`],
@@ -141,7 +142,8 @@ export function createDenseLayer(env: LayerEnv): LayerFn {
       }
       cap(li, 'qr', qr)
       const att = actBuf(H * Dh)
-      runN(pass, ATT, [['u', 1], ['u', H], ['u', KV], ['u', Dh], ['u', posBase], ['u', Ltot]], attIns(qr, li), att, H)
+      if (ATTN1()) attn1(pass, qr, li, Ltot, att)
+      else runN(pass, ATT, [['u', 1], ['u', H], ['u', KV], ['u', Dh], ['u', posBase], ['u', Ltot]], attIns(qr, li), att, H)
       cap(li, 'att', att)
       const o = W[`layers.${li}.attn.o_proj`],
         h2 = actBuf(Hd)
@@ -184,7 +186,9 @@ export function createDenseLayer(env: LayerEnv): LayerFn {
     cap(li, 'qr', qr)
     const att = actBuf(S * H * Dh)
     const attF: Field[] = [['u', S], ['u', H], ['u', KV], ['u', Dh], ['u', posBase], ['u', Ltot]]
-    runN(pass, ATT, attF, attIns(qr, li), att, S * H)
+    // one decode row without subgroups takes the same kernels (not the differential check's pass)
+    if (S === 1 && !rt.FORCE_SLOW && ATTN1()) attn1(pass, qr, li, Ltot, att)
+    else runN(pass, ATT, attF, attIns(qr, li), att, S * H)
     cap(li, 'att', att)
     const o = W[`layers.${li}.attn.o_proj`],
       h2 = actBuf(S * Hd)

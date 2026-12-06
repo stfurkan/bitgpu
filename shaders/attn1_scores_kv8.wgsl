@@ -8,12 +8,19 @@
 // depends on the context length (attn1_mix.wgsl finishes: softmax and the weighted sum of V).
 // Keys are cached already RoPE'd. This is the q8 KV variant of attn1_scores.wgsl: the cache is
 // 4 x snorm8 per u32 with one f32 scale per 32-element block (written by copy_kv8).
+// ROLL = 1 (overflow: 'sinks' on the dense models): the cache holds UNROPED keys and row j is
+// rotated at read by its cache position, k * cos + rot * sin with rot = (-second half, first
+// half) - the arithmetic of attention_sg_roll.wgsl. cosT / sinT are the RoPE tables
+// [positions, D/2]; with ROLL = 0 they are bound to any buffer and not read.
+override ROLL: u32 = 0u;
 struct Params { H: u32, KV: u32, D: u32, L: u32, scale: f32, _0: u32, _1: u32, _2: u32 };
 @group(0) @binding(0) var<uniform> p: Params;
 @group(0) @binding(1) var<storage, read> q: array<vec4<f32>>;    // [H, D/4]
 @group(0) @binding(2) var<storage, read> kcQ: array<u32>;         // cache [cap*KV, D/4] packed snorm8
 @group(0) @binding(3) var<storage, read> kcS: array<f32>;         // cache [cap*KV, D/32] block scales
-@group(0) @binding(4) var<storage, read_write> scores: array<f32>; // [H, L]
+@group(0) @binding(4) var<storage, read> cosT: array<vec4<f32>>;  // [positions, D/8] (ROLL)
+@group(0) @binding(5) var<storage, read> sinT: array<vec4<f32>>;  // [positions, D/8] (ROLL)
+@group(0) @binding(6) var<storage, read_write> scores: array<f32>; // [H, L]
 
 @compute @workgroup_size(64)
 fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
@@ -27,6 +34,17 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
   let kb = row * D4;
   let ks = row * (p.D / 32u);
   var acc = 0.0;
-  for (var i = 0u; i < D4; i = i + 1u) { acc = acc + dot(q[qb + i], unpack4x8snorm(kcQ[kb + i])) * kcS[ks + (i >> 3u)]; }
+  if (ROLL == 0u) {
+    for (var i = 0u; i < D4; i = i + 1u) { acc = acc + dot(q[qb + i], unpack4x8snorm(kcQ[kb + i])) * kcS[ks + (i >> 3u)]; }
+  } else {
+    let H4 = D4 / 2u;
+    for (var i = 0u; i < H4; i = i + 1u) {
+      let a = unpack4x8snorm(kcQ[kb + i]) * kcS[ks + (i >> 3u)];
+      let b = unpack4x8snorm(kcQ[kb + i + H4]) * kcS[ks + ((i + H4) >> 3u)];
+      let c = cosT[j * H4 + i];
+      let s = sinT[j * H4 + i];
+      acc = acc + dot(q[qb + i], a * c + (-b) * s) + dot(q[qb + i + H4], b * c + a * s);
+    }
+  }
   scores[t] = acc * p.scale;
 }

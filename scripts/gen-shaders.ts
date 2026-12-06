@@ -44,6 +44,8 @@ const FAMILIES: Family[] = [
       attention_wg_kv16_roll: 'attention_wg_roll',
       rmsnorm_rope_sg_kv16: 'rmsnorm_rope_sg',
       copy_kv16: 'copy',
+      attn1_scores_kv16: 'attn1_scores',
+      attn1_mix_kv16: 'attn1_mix',
     },
   },
   {

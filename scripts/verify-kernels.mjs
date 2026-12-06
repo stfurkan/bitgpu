@@ -197,6 +197,8 @@ const VARIANT_CASES = {
   attention_sg_kv16_roll: { sg: true, ...attn(true) },
   attention_wg_kv16: attn(false),
   attention_wg_kv16_roll: attn(true),
+  attn1_scores_kv16: { params: [['u', H_], ['u', KVH], ['u', D_], ['u', LTOT], ['f', 1 / Math.sqrt(D_)], ['u', 0], ['u', 0], ['u', 0]], ins: [['f32', H_ * D_], ['t', LTOT * KVH * D_], ['f32', LTOT * (D_ / 2)], ['f32', LTOT * (D_ / 2)]], outs: [['f32', H_ * LTOT, 'exact']], dispatch: [Math.ceil((H_ * LTOT) / 64), 1] },
+  attn1_mix_kv16: { params: [['u', H_], ['u', KVH], ['u', D_], ['u', LTOT], ['u', 0], ['u', 0], ['u', 0], ['u', 0]], ins: [['f32', H_ * LTOT], ['t', LTOT * KVH * D_]], outs: [['f32', H_ * D_, 'exact']], dispatch: [(H_ * D_) / 4, 1] },
   rmsnorm_sg_af16: { sg: true, params: [['u', 3], ['u', K_], ['f', 1e-6], ['u', 0]], ins: [['f32', 3 * K_], ['f32', K_]], outs: [['t', 3 * K_, 'round']], dispatch: [3, 1] },
   matmul_split_sg_af16: { sg: true, params: [['u', K_], ['u', NB], ['u', 40], ['u', 24], ['u', 24], ['u', 88]], ins: [['t', K_], ['u32', 88 * (K_ / 32)], ['f16u32', 88 * NB]], outs: [['f32', 40, 'close'], ['f32', 24, 'close'], ['f32', 24, 'close']], dispatch: [88, 1] },
   matmul_resid_mr_sg_af16: { sg: true, rows: 4, params: [['u', 90], ['u', K_], ['u', NB], ['u', 23], ['u', 0], ['u', 0]], ins: [['t', K_], ['u32', 90 * (K_ / 32)], ['f16u32', 90 * NB], ['f32', 90]], outs: [['f32', 90, 'close']], dispatch: [23, 1] },
@@ -439,7 +441,7 @@ const runAttn1 = async ({ src, cases }) => {
     const pS = mk(src['attn1_scores' + sfx]), pM = mk(src['attn1_mix' + sfx]), pR = mk(src['attention_online_cache' + sfx], { WGD: D })
     const enc = device.createCommandEncoder()
     const pass = enc.beginComputePass()
-    pass.setPipeline(pS); pass.setBindGroup(0, bind(pS, [uni(params(H, KV, D, L, scale)), qB, ...kB, sc])); pass.dispatchWorkgroups(Math.ceil((H * L) / 64))
+    pass.setPipeline(pS); pass.setBindGroup(0, bind(pS, [uni(params(H, KV, D, L, scale)), qB, ...kB, qB, qB, sc])); pass.dispatchWorkgroups(Math.ceil((H * L) / 64))
     pass.setPipeline(pM); pass.setBindGroup(0, bind(pM, [uni(params(H, KV, D, L)), sc, ...vB, a])); pass.dispatchWorkgroups((H * D) / 4)
     // the reference: S = 1 query at position L - 1 (Params: S, H, KV, D, scale, posBase)
     const rp = new ArrayBuffer(32); const dv = new DataView(rp); [1, H, KV, D].forEach((v, i) => dv.setUint32(i * 4, v, true)); dv.setFloat32(16, scale, true); dv.setUint32(20, L - 1, true)
@@ -450,6 +452,26 @@ const runAttn1 = async ({ src, cases }) => {
     let mad = 0, ref = 0
     for (let i = 0; i < ga.length; i++) { mad = Math.max(mad, Math.abs(ga[i] - gb[i])); ref = Math.max(ref, Math.abs(gb[i])) }
     out.push({ name, mad, ref })
+    if (!q8) {
+      // ROLL = 1 (keys rotated at read by their cache row) against ROLL = 0 on keys rotated here
+      const half = D / 2, f = Math.fround
+      const k = new Float32Array(L * KV * D).map(() => rnd() * 2), kr = new Float32Array(k.length)
+      const cosT = new Float32Array(L * half), sinT = new Float32Array(L * half)
+      for (let i = 0; i < cosT.length; i++) { const t = rnd() * 6; cosT[i] = Math.cos(t); sinT[i] = Math.sin(t) }
+      for (let j = 0; j < L; j++) for (let g = 0; g < KV; g++) for (let d = 0; d < D; d++) {
+        const o = (j * KV + g) * D, rot = d < half ? -k[o + d + half] : k[o + d - half], rb = j * half + (d % half)
+        kr[o + d] = f(f(k[o + d] * cosT[rb]) + f(rot * sinT[rb]))
+      }
+      const s0 = sto(H * L), s1 = sto(H * L), pS1 = mk(src.attn1_scores, { ROLL: 1 })
+      const e2 = device.createCommandEncoder(), p2 = e2.beginComputePass(), u2 = uni(params(H, KV, D, L, scale))
+      p2.setPipeline(pS); p2.setBindGroup(0, bind(pS, [u2, qB, up(kr), qB, qB, s0])); p2.dispatchWorkgroups(Math.ceil((H * L) / 64))
+      p2.setPipeline(pS1); p2.setBindGroup(0, bind(pS1, [u2, qB, up(k), up(cosT), up(sinT), s1])); p2.dispatchWorkgroups(Math.ceil((H * L) / 64))
+      p2.end(); device.queue.submit([e2.finish()])
+      const r0 = await read(s0, H * L), r1 = await read(s1, H * L)
+      let m2 = 0, ref2 = 0
+      for (let i = 0; i < r0.length; i++) { m2 = Math.max(m2, Math.abs(r0[i] - r1[i])); ref2 = Math.max(ref2, Math.abs(r0[i])) }
+      out.push({ name: name.replace('f32', 'roll scores'), mad: m2, ref: ref2 })
+    }
   }
   const val = await device.popErrorScope()
   device.destroy()

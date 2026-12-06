@@ -6,12 +6,23 @@
 // makes a decode step's cost grow with the context: 0.9 ms per layer at 430 positions on an M1,
 // a third of the whole step. Here every position is its own thread, so the step no longer
 // depends on the context length (attn1_mix.wgsl finishes: softmax and the weighted sum of V).
-// Keys are cached already RoPE'd. kv_k / kv_row read the f32 cache; the _kv8 file reads the q8 one.
+// Keys are cached already RoPE'd. This file reads the f32 cache (and, as the generated _kv16
+// variant, the f16 one); the _kv8 file reads the q8 one. Used by the hybrid full-attention
+// layers and by the dense models' decode step.
+//
+// ROLL = 1 (overflow: 'sinks' on the dense models): the cache holds UNROPED keys and row j is
+// rotated at read by its cache position, k * cos + rot * sin with rot = (-second half, first
+// half) - the arithmetic of attention_sg_roll.wgsl. cosT / sinT are the RoPE tables
+// [positions, D/2]; with ROLL = 0 they are bound to any buffer and not read.
+override ROLL: u32 = 0u;
+alias kv_t = f32; // K/V cache storage type; the _kv16 variant (scripts/gen-shaders.ts) stores f16
 struct Params { H: u32, KV: u32, D: u32, L: u32, scale: f32, _0: u32, _1: u32, _2: u32 };
 @group(0) @binding(0) var<uniform> p: Params;
 @group(0) @binding(1) var<storage, read> q: array<vec4<f32>>;    // [H, D/4]
-@group(0) @binding(2) var<storage, read> kc: array<vec4<f32>>;   // cache [cap*KV, D/4]
-@group(0) @binding(3) var<storage, read_write> scores: array<f32>; // [H, L]
+@group(0) @binding(2) var<storage, read> kc: array<vec4<kv_t>>;  // cache [cap*KV, D/4]
+@group(0) @binding(3) var<storage, read> cosT: array<vec4<f32>>; // [positions, D/8] (ROLL)
+@group(0) @binding(4) var<storage, read> sinT: array<vec4<f32>>; // [positions, D/8] (ROLL)
+@group(0) @binding(5) var<storage, read_write> scores: array<f32>; // [H, L]
 
 @compute @workgroup_size(64)
 fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
@@ -23,6 +34,17 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
   let qb = h * D4;
   let kb = (j * p.KV + h / (p.H / p.KV)) * D4;
   var acc = 0.0;
-  for (var i = 0u; i < D4; i = i + 1u) { acc = acc + dot(q[qb + i], kc[kb + i]); }
+  if (ROLL == 0u) {
+    for (var i = 0u; i < D4; i = i + 1u) { acc = acc + dot(q[qb + i], vec4<f32>(kc[kb + i])); }
+  } else {
+    let H4 = D4 / 2u;
+    for (var i = 0u; i < H4; i = i + 1u) {
+      let a = vec4<f32>(kc[kb + i]);
+      let b = vec4<f32>(kc[kb + i + H4]);
+      let c = cosT[j * H4 + i];
+      let s = sinT[j * H4 + i];
+      acc = acc + dot(q[qb + i], a * c + (-b) * s) + dot(q[qb + i + H4], b * c + a * s);
+    }
+  }
   scores[t] = acc * p.scale;
 }

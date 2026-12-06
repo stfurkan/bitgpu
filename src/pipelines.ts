@@ -129,7 +129,11 @@ export function planKernels(cfg: KernelCfg) {
     specs.push(['deltanet_norm_gate', { WG: 64 }])
     specs.push(['attention_online', { WGD: A.head_dim }])
     specs.push([kv8 ? 'attention_online_cache_kv8' : 'attention_online_cache', { WGD: A.head_dim }])
-    for (const n of ['attn1_scores', 'attn1_mix']) specs.push([kv8 ? `${n}_kv8` : n]) // the decode step's form
+  }
+  // the decode step's attention, whose time does not grow with the context (every model)
+  {
+    const sfx = kv8 ? '_kv8' : kv16 ? '_kv16' : ''
+    specs.push([`attn1_scores${sfx}`, { ROLL: roll && !A.hybrid ? 1 : 0 }], [`attn1_mix${sfx}`])
   }
   // short-segment prefill GEMMs: the multi-row scalar kernels at 4 and 8 rows per thread
   for (const n of ['matmul_split_mr', 'matmul_resid_mr']) for (const rows of [4, 8]) specs.push([n, { ROWS: rows }, `${n}${rows}`])
@@ -160,7 +164,6 @@ export function planKernels(cfg: KernelCfg) {
     for (const [key, sh] of Object.entries(pop.shapes)) add(key === 'head' ? 0 : Number(key.split(':')[0]), sh)
     for (const sh of pop.tune ?? []) for (const mode of [0, 1, 2]) add(mode, sh)
     specs.push(...want.values())
-    if (pop.wbits === 1 && !roll && !kv16) for (const n of ['attn1_scores', 'attn1_mix']) specs.push([kv8 ? `${n}_kv8` : n]) // context-independent decode attention
     if (pop.wbits === 1) specs.push(['quant_planes', { MB: pop.mb, TPU: (globalThis as { __QUANT_TPU?: number }).__QUANT_TPU ?? 4 }])
   }
   return { specs, ROWS_MR, ATT, ROPE_K, COPY_KV }

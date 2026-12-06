@@ -347,7 +347,8 @@ export function createOps(env: OpsEnv) {
   }
   // Decode-step attention whose time does not grow with the context: every (head, cached
   // position) its own thread for the scores (attn1_scores), then softmax and the weighted sum
-  // of V (attn1_mix). For the f32 and q8 caches with keys stored RoPE'd. The scores buffer
+  // of V (attn1_mix). For every cache mode: f32, f16, q8, and the rolling window, whose
+  // unroped keys the scores kernel rotates at read. The scores buffer
   // [heads, positions] is shared by every layer (their dispatches run in order) and regrown by
   // doubling as the context grows: the decode pool rebuilds a bind group when a bound buffer
   // changes, and a destroyed buffer lives on until the submitted work that uses it is done.
@@ -361,12 +362,14 @@ export function createOps(env: OpsEnv) {
       attScores = env.device.createBuffer({ size: Math.max(H * 1024 * 4, 1 << (32 - Math.clz32(need - 1))), usage: GPUBufferUsage.STORAGE })
     }
     const sc = attScores
-    setup(pass, kv8 ? 'attn1_scores_kv8' : 'attn1_scores', [['u', H], ['u', KV], ['u', Dh], ['u', L], ['f', 1 / Math.sqrt(Dh)], ['u', 0], ['u', 0], ['u', 0]], kv8 ? [qr, Kc[li], Ksc[li]] : [qr, Kc[li]], [sc])
+    const sfx = kv8 ? '_kv8' : COPY_KV === 'copy_kv16' ? '_kv16' : ''
+    const tabs = roll ? [env.rollCosT!, env.rollSinT!] : [qr, qr] // read only when rolling
+    setup(pass, `attn1_scores${sfx}`, [['u', H], ['u', KV], ['u', Dh], ['u', L], ['f', 1 / Math.sqrt(Dh)], ['u', 0], ['u', 0], ['u', 0]], kv8 ? [qr, Kc[li], Ksc[li], ...tabs] : [qr, Kc[li], ...tabs], [sc])
     const [sx, sy] = rt.grid2d(Math.ceil((H * L) / 64))
-    pass.dispatchWorkgroups(isFull('attn1_scores') ? sx : 1, isFull('attn1_scores') ? sy : 1, 1)
-    setup(pass, kv8 ? 'attn1_mix_kv8' : 'attn1_mix', [['u', H], ['u', KV], ['u', Dh], ['u', L], ['u', 0], ['u', 0], ['u', 0], ['u', 0]], kv8 ? [sc, Vc[li], Vsc[li]] : [sc, Vc[li]], [att])
+    pass.dispatchWorkgroups(isFull(`attn1_scores${sfx}`) ? sx : 1, isFull(`attn1_scores${sfx}`) ? sy : 1, 1)
+    setup(pass, `attn1_mix${sfx}`, [['u', H], ['u', KV], ['u', Dh], ['u', L], ['u', 0], ['u', 0], ['u', 0], ['u', 0]], kv8 ? [sc, Vc[li], Vsc[li]] : [sc, Vc[li]], [att])
     const [mx, my] = rt.grid2d((H * Dh) / 4)
-    pass.dispatchWorkgroups(isFull('attn1_mix') ? mx : 1, isFull('attn1_mix') ? my : 1, 1)
+    pass.dispatchWorkgroups(isFull(`attn1_mix${sfx}`) ? mx : 1, isFull(`attn1_mix${sfx}`) ? my : 1, 1)
   }
   function lmHead(pass: GPUComputePassEncoder, fn: GPUBuffer, M: number, out: GPUBuffer, float = false): void {
     const lm = W.lm_head

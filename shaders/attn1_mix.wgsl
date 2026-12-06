@@ -4,10 +4,11 @@
 // positions t, t + 64, ...), find the largest score, then sum exp(score - max) and
 // exp(score - max) * v, each through a workgroup reduction. The softmax is redone by every
 // workgroup of a head (64 of them at head_dim 256): cheap, and it keeps this to one dispatch.
+alias kv_t = f32; // K/V cache storage type; the _kv16 variant (scripts/gen-shaders.ts) stores f16
 struct Params { H: u32, KV: u32, D: u32, L: u32, _0: u32, _1: u32, _2: u32, _3: u32 };
 @group(0) @binding(0) var<uniform> p: Params;
 @group(0) @binding(1) var<storage, read> scores: array<f32>;      // [H, L]
-@group(0) @binding(2) var<storage, read> vc: array<vec4<f32>>;    // cache [cap*KV, D/4]
+@group(0) @binding(2) var<storage, read> vc: array<vec4<kv_t>>;   // cache [cap*KV, D/4]
 @group(0) @binding(3) var<storage, read_write> outp: array<vec4<f32>>; // [H, D/4]
 var<workgroup> rmax: array<f32, 64>;
 var<workgroup> racc: array<vec4<f32>, 64>;
@@ -37,7 +38,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
   for (var j = t; j < p.L; j = j + 64u) {
     let e = exp(scores[sb + j] - top);
     l = l + e;
-    acc = acc + e * vc[(j * p.KV + hkv) * D4 + c];
+    acc = acc + e * vec4<f32>(vc[(j * p.KV + hkv) * D4 + c]);
   }
   racc[t] = acc;
   rsum[t] = l;
