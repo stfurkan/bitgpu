@@ -37,12 +37,15 @@ ESM-only, zero runtime dependencies.
 Against the mainstream WebGPU path for the same model - transformers.js with `dtype: 'q1'` - on the
 **identical** 1-bit Bonsai-1.7B weights, same GPU, same prompt, both in one page:
 
-| | transformers.js 4.2.0 (`dtype: 'q1'`) | bitgpu |
+| | transformers.js 4.3.2 (`dtype: 'q1'`) | bitgpu 0.22 |
 | --- | --- | --- |
-| decode | 17.7 tok/s | **23.8 tok/s** (up to ~1.8x at short context) |
-| prefill (156-token prompt) | 5.6 s | **0.9 s** (~6x) |
+| decode (64 tokens after the prompt) | 18.8 tok/s | **106 tok/s** (5.7x) |
+| prefill (156-token prompt) | 4.9 s | **0.84 s** (5.8x) |
 
-Point-in-time, one machine (Apple M-series, Chrome 150 / WebGPU, 2026-07) - so treat it as a
+bitgpu's decode here is its default, integer decode (see [below](#integer-decode)); its float
+decode (`activation: 'f32'`) measures 54 tok/s on the same run, 2.8x.
+
+Point-in-time, one machine (Apple M1, Chrome 158 / WebGPU, 2026-12) - so treat it as a
 ballpark, not a leaderboard. Reproduce it, or run your own model / GPU, with `npm run bench`
 ([examples/benchmark.html](examples/benchmark.html) loads both engines side by side and prints the
 numbers). Weights are bit-identical across the two containers (the GGUF sign-bit stream equals the

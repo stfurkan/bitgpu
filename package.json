@@ -16,6 +16,7 @@
     "llm",
     "low-bit",
     "1-bit",
+    "ternary",
     "quantization",
     "binary",
     "inference",
