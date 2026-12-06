@@ -273,7 +273,7 @@ try {
           return ref
         }
         const out = {}
-        const engine = await createEngine({ modelUrl: url })
+        const engine = await createEngine({ modelUrl: url, activation: 'f32' })
         out.sg = engine.capabilities.useSubgroups
         const r = await engine.forward(ids)
         Object.assign(out, { embed: [...r.embed], layer0: [...r.layer0], finalnorm: [...r.finalnorm], logits: [...r.logits] })
@@ -293,7 +293,7 @@ try {
         const sp = ids.slice(0, 3), delta = [ids[1] % 256]
         const g1 = (await engine.generate(sp, { maxTokens: 6 })).tokens
         const snap = await engine.saveCache()
-        const eR = await createEngine({ modelUrl: url })
+        const eR = await createEngine({ modelUrl: url, activation: 'f32' })
         await eR.restoreCache(snap)
         out.snapRestored = (await eR.generate(delta, { maxTokens: 5, reuseCache: true })).tokens
         eR.dispose()
@@ -301,12 +301,12 @@ try {
         out.snapFull = (await engine.generate([...sp, ...g1, ...delta], { maxTokens: 5 })).tokens
         engine.dispose()
         // no-subgroup path (the _wg decode kernels)
-        const eN = await createEngine({ modelUrl: url, forceNoSubgroups: true })
+        const eN = await createEngine({ modelUrl: url, activation: 'f32', forceNoSubgroups: true })
         out.nosgLogits = [...(await eN.forward(ids)).logits]
         out.nosgGen = (await eN.generate(ids.slice(0, K), { maxTokens: N })).tokens
         eN.dispose()
         // q8 KV cache on the full-attention layers
-        const e8 = await createEngine({ modelUrl: url, kvCache: 'q8' })
+        const e8 = await createEngine({ modelUrl: url, activation: 'f32', kvCache: 'q8' })
         out.q8mode = e8.capabilities.kvCache
         out.q8Gen = (await e8.generate(ids.slice(0, K), { maxTokens: N })).tokens
         out.q8Ref = await greedyRef(e8, ids.slice(0, K), N)
@@ -316,6 +316,69 @@ try {
         out.actMode = eA.capabilities.activation
         out.actGen = (await eA.generate(ids.slice(0, K), { maxTokens: N })).tokens
         eA.dispose()
+        // integer decode (activation 'int8', what a ternary model runs unless told otherwise):
+        // engaged, deterministic, the same through the sampled path and without subgroups, and
+        // close to the float kernels - every matmul's signal-to-noise on the same input, and the
+        // logits after six teacher-forced steps
+        const eI = await createEngine({ modelUrl: url })
+        out.intMode = eI.capabilities.activation
+        out.intGen = (await eI.generate(ids.slice(0, K), { maxTokens: N })).tokens
+        eI.resetCache()
+        out.intGen2 = (await eI.generate(ids.slice(0, K), { maxTokens: N })).tokens
+        eI.resetCache()
+        out.intSamp = (await eI.generate(ids.slice(0, K), { maxTokens: N, temperature: 0.01, topK: 1, seed: 1 })).tokens
+        let f, q
+        out.intSnr = Infinity
+        for (let i = 0; i < 6; i++) f = (await eI.debugStep(ids[i], i, { pop: false })).logits
+        for (let i = 0; i < 6; i++) {
+          const r = await eI.debugStep(ids[i], i, { snr: true })
+          q = r.logits
+          for (const [, db] of r.snr) out.intSnr = Math.min(out.intSnr, db)
+        }
+        let dot = 0, nf = 0, nq = 0
+        for (let i = 0; i < f.length; i++) { dot += f[i] * q[i]; nf += f[i] * f[i]; nq += q[i] * q[i] }
+        out.intCos = dot / Math.sqrt(nf * nq)
+        out.intShapes = eI.popShapes
+        eI.resetCache()
+        out.intGen10 = (await eI.generate(ids.slice(0, K), { maxTokens: 10 })).tokens
+        eI.dispose()
+        const eIN = await createEngine({ modelUrl: url, forceNoSubgroups: true })
+        out.intNosg = (await eIN.generate(ids.slice(0, K), { maxTokens: N })).tokens
+        eIN.dispose()
+        // the two fallbacks to the float kernels. A failed self-check at load: the engine is a
+        // float engine. A step whose logit is out of range (forced here: the n-th check fails):
+        // the tokens before it stand, and from that step on the run is what the float kernels
+        // give for the same history - through the greedy loop (pipelined and one batch at a
+        // time, so a fault lands at every place in a batch) and through the sampled path.
+        {
+          const eF = await createEngine({ modelUrl: url, activation: 'f32' })
+          const P = ids.slice(0, K), M = 10
+          const floatFrom = async (hist, n) => { eF.resetCache(); return (await eF.generate(hist, { maxTokens: n })).tokens }
+          globalThis.__POP_FAULT_LOAD = true
+          const eL = await createEngine({ modelUrl: url })
+          delete globalThis.__POP_FAULT_LOAD
+          out.faultLoad = [eL.capabilities.activation, (await eL.generate(P, { maxTokens: M })).tokens]
+          out.faultLoadWant = ['f32', await floatFrom(P, M)]
+          eL.dispose()
+          out.faults = []
+          for (const [label, go, pipe1] of [['greedy', {}, false], ['greedy, one batch at a time', {}, true], ['sampled path', { temperature: 0.01, topK: 1, seed: 1 }, false]]) {
+            for (const n of [1, 2, 3, 5, 6, 8]) {
+              globalThis.__POP_FAULT = n
+              const e = await createEngine({ modelUrl: url })
+              delete globalThis.__POP_FAULT
+              if (pipe1) globalThis.__DECODE_PIPE = 1
+              const before = e.capabilities.activation
+              const g = (await e.generate(P, { maxTokens: M, ...go })).tokens
+              delete globalThis.__DECODE_PIPE
+              // check n guards token n-1: tokens 0 .. n-2 are integer decode's, the rest float's
+              const want = [...out.intGen10.slice(0, n - 1), ...(await floatFrom([...P, ...out.intGen10.slice(0, n - 1)], M - (n - 1)))]
+              const ok = before === 'int8' && e.capabilities.activation === 'f32' && JSON.stringify(g) === JSON.stringify(want)
+              if (!ok) out.faults.push(`${label} @${n}: ${before}->${e.capabilities.activation} ${JSON.stringify(g)} want ${JSON.stringify(want)}`)
+              e.dispose()
+            }
+          }
+          eF.dispose()
+        }
         return { ok: true, ...out }
       } catch (e) { return { ok: false, error: String(e && e.stack || e) } }
     }, { base: `http://127.0.0.1:${port}`, name, ids: tp.ids })
@@ -341,6 +404,19 @@ try {
     same('q8 KV engaged', t.q8mode, 'q8')
     same('q8 decode == q8 prefill', t.q8Gen, t.q8Ref)
     same("activation 'f16' falls back to f32 for ternary", [t.actMode, t.actGen], ['f32', t.gen])
+    same("integer decode engaged (activation 'int8' is the ternary default)", t.intMode, 'int8')
+    same('integer decode is deterministic', t.intGen2, t.intGen)
+    same('integer decode: sampled path == greedy', t.intSamp, t.intGen)
+    same('integer decode: no-subgroup device == subgroup device', t.intNosg, t.intGen)
+    same('integer decode: a failed self-check at load leaves a float engine', t.faultLoad, t.faultLoadWant)
+    { const ok = t.faults.length === 0; console.log(`  [${ok ? 'PASS' : 'FAIL'}] integer decode: an out-of-range step at checks 1,2,3,5,6,8 (greedy, one batch at a time, sampled path) falls back to float from that step${ok ? '' : '\n      ' + t.faults.join('\n      ')}`); if (!ok) fail++ }
+    // 35 dB here: these tiny random models (hidden 256, Hadamard blocks down to 64) quantize a little
+    // worse than real ones, which are held to 38 dB by scripts/quality-int8.mjs (the 2B measures 42.7)
+    const snrOk = t.intSnr >= 35, cosOk = t.intCos >= 0.999
+    console.log(`  [${snrOk ? 'PASS' : 'FAIL'}] integer vs float kernel on the same input, every matmul: worst ${t.intSnr.toFixed(1)} dB (>= 35)`)
+    console.log(`  [${cosOk ? 'PASS' : 'FAIL'}] integer vs float logits after 6 steps: cosine ${t.intCos.toFixed(6)} (>= 0.999)   shapes ${JSON.stringify(t.intShapes)}`)
+    if (!snrOk) fail++
+    if (!cosOk) fail++
   }
   // ── where a turn ends: stop tokens, maxTokens, aborts ──
   // The recurrent state must hold exactly the history minus its last token whenever a turn
@@ -349,21 +425,37 @@ try {
   // the per-step sampled path undoes one step; a turn that stops on its first token rebuilds.
   // Every case below ends a turn some way and then requires a reuse turn to equal a cold prefill
   // of the same conversation.
-  for (const name of ['synth-qwen35', 'synth-qwen35-pq2', 'synth-qwen35-ptq1', 'synth-qwen35-q2']) {
+  //
+  // The ternary models run every case twice. With float decode ('f32') the reference is a cold
+  // prefill of the same conversation, token for token. With integer decode ('int8') a decoded
+  // token's state differs from a prefilled one by the int8 rounding, so the reference is the
+  // plain way to reach the same point on the same kernels: the prompt decoded one batch at a
+  // time up to the same number of tokens, then the same reuse turn.
+  for (const [name, mode] of [['synth-qwen35', 'f32'], ...['synth-qwen35-pq2', 'synth-qwen35-ptq1', 'synth-qwen35-q2'].flatMap((n) => [[n, 'f32'], [n, 'int8']])]) {
     if (!existsSync(join(REPO, 'examples', `model-${name}`, 'manifest.json'))) { console.log(`  [FAIL] ${name}: not staged`); fail++; continue }
-    console.log(`\n===== turn endings: ${name} =====`)
+    console.log(`\n===== turn endings: ${name}${name === 'synth-qwen35' ? '' : `, ${mode} decode`} =====`)
     const ids = JSON.parse(readFileSync(join(REPO, 'test-fixtures', `forward-${name}`, 'params.json'), 'utf8')).ids
-    const t = await page.evaluate(async ({ base, name, ids }) => {
+    const t = await page.evaluate(async ({ base, name, ids, mode }) => {
       try {
         const { createEngine } = await import(`${base}/dist/index.js`)
         const url = `${base}/examples/model-${name}`
         const eq = (a, b) => JSON.stringify(a) === JSON.stringify(b)
         const checks = []
-        const e = await createEngine({ modelUrl: url })
+        const int8 = mode === 'int8'
+        const e = await createEngine({ modelUrl: url, activation: mode })
+        if (int8 && e.capabilities.activation !== 'int8') throw new Error('integer decode did not engage')
         const prompt = ids.slice(0, 9), delta = ids.slice(2, 5)
         const N = 14
         const free = (await e.generate(prompt, { maxTokens: N })).tokens
-        const cold = async (hist) => { e.resetCache(); return (await e.generate([...hist, ...delta], { maxTokens: 6 })).tokens }
+        // the follow-up turn after `hist` = prompt + the tokens generated so far, by the reference route
+        const cold = async (hist) => {
+          e.resetCache()
+          if (!int8) return (await e.generate([...hist, ...delta], { maxTokens: 6 })).tokens
+          globalThis.__DECODE_PIPE = 1
+          await e.generate(prompt, { maxTokens: hist.length - prompt.length })
+          delete globalThis.__DECODE_PIPE
+          return (await e.generate(delta, { maxTokens: 6, reuseCache: true })).tokens
+        }
         const cont = async () => (await e.generate(delta, { maxTokens: 6, reuseCache: true })).tokens
         // unpipelined == pipelined
         globalThis.__DECODE_PIPE = 1
@@ -406,7 +498,14 @@ try {
           const g2 = (await e.generate(delta, { maxTokens: 3, reuseCache: true, stopTokens: [next[0]] })).tokens
           const c = (await e.generate(delta, { maxTokens: 6, reuseCache: true })).tokens
           e.resetCache()
-          const want = (await e.generate([...prompt, ...g1, ...delta, ...delta], { maxTokens: 6 })).tokens
+          let want
+          if (!int8) want = (await e.generate([...prompt, ...g1, ...delta, ...delta], { maxTokens: 6 })).tokens
+          else {
+            // the same three turns with the middle one prefill-only
+            await e.generate(prompt, { maxTokens: 5 })
+            await e.generate(delta, { maxTokens: 0, reuseCache: true })
+            want = (await e.generate(delta, { maxTokens: 6, reuseCache: true })).tokens
+          }
           checks.push(['a reuse turn that stops on its first token, then reuse == cold', g2.length === 0 && eq(c, want), JSON.stringify([c, want])])
         }
         // aborts raised from onToken after k tokens: whatever was returned is what the state holds
@@ -427,7 +526,7 @@ try {
           e.resetCache()
           const g = (await e.generate(prompt, { maxTokens: N, stopTokens: [free[pos]] })).tokens
           const snap = await e.saveCache()
-          const eR = await createEngine({ modelUrl: url })
+          const eR = await createEngine({ modelUrl: url, activation: mode })
           await eR.restoreCache(snap)
           const c = (await eR.generate(delta, { maxTokens: 6, reuseCache: true })).tokens
           eR.dispose()
@@ -436,7 +535,7 @@ try {
         e.dispose()
         return { ok: true, checks }
       } catch (e) { return { ok: false, error: String(e && e.stack || e) } }
-    }, { base: `http://127.0.0.1:${port}`, name, ids })
+    }, { base: `http://127.0.0.1:${port}`, name, ids, mode })
     if (!t.ok) { console.log(`  [FAIL] ${name} threw: ${t.error}`); fail++; continue }
     for (const [label, ok, detail] of t.checks) {
       console.log(`  [${ok ? 'PASS' : 'FAIL'}] ${label}${ok ? '' : '  ' + detail}`)

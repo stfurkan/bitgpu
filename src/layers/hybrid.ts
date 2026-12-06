@@ -276,7 +276,15 @@ export function createHybridLayer(env: LayerEnv) {
       rms(pass, h2, `layers.${li}.post_attention_layernorm`, S, Hd, n2r, af)
     }
     const sw = actBuf(S * F)
-    if (fusedW && S === 1 && !rt.FORCE_SLOW) {
+    if (fusedW && env.ops.popW(wg, S)) {
+      env.ops.popMM(pass, wg, n2r, 2, [F, 0, 0], null, [sw, dummy, dummy2]) // integer decode: gate, up and SwiGLU
+      if (rt.SNR) {
+        const ref = actBuf(F)
+        const gx = Math.min(F, 65535)
+        rt.runWG(pass, env.useSG ? 'matmul_t2_swiglu_sg' : 'matmul_t2_swiglu_wg', [['u', wg.K!], ['u', wg.nb!], ['u', F], ['u', gx], ['u', 0], ['u', 0]], [env.ops.floatOf.get(n2r)!, wg.sign!, wg.scales!], [ref], gx, Math.ceil(F / gx))
+        rt.SNR.push([`swiglu ${wg.K}->${F}`, sw, ref, F])
+      }
+    } else if (fusedW && S === 1 && !rt.FORCE_SLOW) {
       // decode: gate, up and SwiGLU in one dispatch (one workgroup per intermediate index)
       const gx = Math.min(F, 65535)
       rt.runWG(pass, env.useSG ? 'matmul_t2_swiglu_sg' : 'matmul_t2_swiglu_wg', [['u', wg.K!], ['u', wg.nb!], ['u', F], ['u', gx], ['u', 0], ['u', 0]], [n2r, wg.sign!, wg.scales!], [sw], gx, Math.ceil(F / gx))

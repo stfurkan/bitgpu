@@ -18,7 +18,7 @@ import { createDenseLayer } from './layers/dense'
 import { createHybridLayer, hybridScratchPerTok as hybridScratchBytesPerTok, RECUR_FLUSH } from './layers/hybrid'
 import { checkManifest, createAuxReader, createWeightLoader, finalNormName, isHeadShared, openDataStream, planWeights, signTables, synthRope, weightFormat } from './loader'
 import { createOps, type KvCache, type LayerEnv } from './ops'
-import { compilePipelines, planKernels } from './pipelines'
+import { compilePipelines, planKernels, type PopCfg } from './pipelines'
 import { draftNgram, pldWorthIt, PLD_PROBATION } from './pld'
 import { createRuntime, isWebKit } from './runtime'
 import { MT19937, affectedIds, applyDry, ngramBans, sampleFromCandidates } from './sampler'
@@ -71,6 +71,12 @@ interface EngineInternal extends Engine {
   debugDecode(prefillIds: number[]): Promise<{ fast: Record<string, Float32Array>; slow: Record<string, Float32Array> }>
   /** Debug: GPU base + penalized logits + top-K for a prefill, to diff the sampler kernels vs CPU math. */
   debugSampler(ids: number[], genOpts: GenerateOptions): Promise<{ base: Float32Array; penalized: Float32Array; candIds: Uint32Array; candVals: Float32Array }>
+  /** Debug: integer decode on or off for everything that follows (the float kernels are always compiled). */
+  debugPop(on: boolean): void
+  /** Debug: the integer decode kernel's shape per kind of matrix (see PopCfg), null on the float path. */
+  popShapes: Record<string, [number, number]> | null
+  /** Debug: one teacher-forced decode step and its logits (the integer-decode quality check). */
+  debugStep(tok: number, pos: number, o?: { pop?: boolean; snr?: boolean; sim?: boolean }): Promise<{ logits: Float32Array; snr: Array<[string, number]> }>
 }
 
 const DEFAULT_MAX_SEQ = 2048
@@ -84,6 +90,7 @@ const PREFILL_SEG = 256 // prefill segment length; see runPrefill for why prefil
 // longer without trouble and gets real throughput from large ones, so it keeps the full segment.
 const WEBKIT_SEG_BUDGET_MS = 1000 // target GPU time per prefill segment (3x under the observed limit)
 const SEG_PROBE = 4 // first segment under a time budget: small, so even a slow device's probe stays far under the limit
+const POP_SELFCHECK_COS = 0.995 // integer vs float logits at load: 20 dB; measured values are far above, broken kernels far below
 const TOPK_CHUNK = 128 // logits per thread in the top-K scans (topk_scan): short loops, a GPU thread is slow in series
 // Target GPU time for ONE submission, 0 = no limit. Prefill segments, chained decode steps and
 // prompt-lookup verify rows are all sized against it. __SEG_BUDGET_MS forces it on any browser
@@ -299,7 +306,17 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   })
 
   opts.onProgress?.({ phase: 'pipelines' })
-  const kernels = planKernels({ A, useSG, sgMax, WG_NS, kv16, kv8, actF16, roll, ternary: fmt.ternary, group: fmt.group })
+  // Integer decode (ternary weights in a Hadamard basis; activation: 'int8', their default): int8
+  // activations as bit planes, AND + popcount matmuls. Every rotated width is a multiple of 128
+  // (the loader checks it for each ternary tensor). globalThis.__POP is the test hook: false
+  // turns it off, an object overrides { mb, def, shapes }.
+  const popHook = (globalThis as { __POP?: boolean | Partial<PopCfg> }).__POP
+  const popO = typeof popHook === 'object' ? popHook : {}
+  const pop: PopCfg | null =
+    fmt.ternary && A.hadamard && A.hadamard.block_size % 32 === 0 && (opts.activation ?? 'int8') === 'int8' && popHook !== false
+      ? { mb: popO.mb ?? 7, def: popO.def ?? [1, 4], shapes: popO.shapes ?? {} }
+      : null
+  const kernels = planKernels({ A, useSG, sgMax, WG_NS, kv16, kv8, actF16, roll, ternary: fmt.ternary, group: fmt.group, pop })
   const { ROWS_MR, ATT, ROPE_K, COPY_KV } = kernels
   // Cold-start overlap, part 2: compilation is not awaited here. It runs while the weights
   // stream into their buffers below, and both are awaited together.
@@ -378,6 +395,17 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
     const row = embInverse ? actBuf(Hd) : out
     runN(pass, 'embed_gather_t2', [['u', Hd], ['u', idx], ['u', 0], ['u', 0]], [tokBuf, embWqG, embScalesG], row, 1)
     if (embInverse) ops.rotate(pass, row, 1, Hd, { inverse: true, dst: out })
+  }
+  // GPU argmax of one row of logits into outTok[outIdx] (the token stays on the GPU), with the
+  // winning logit into outMax[outIdx] when given: two dispatches, chunk maxima then the pick
+  // (argmax_chunks.wgsl, argmax_pick.wgsl).
+  const AMAX_C = 64
+  const amaxChunks = Math.ceil(A.vocab / AMAX_C)
+  const amaxBuf = device.createBuffer({ size: amaxChunks * 4, usage: S_ })
+  const argmaxTo = (pass: GPUComputePassEncoder, lg: GPUBuffer, outTok: GPUBuffer, outIdx: number, outMax: GPUBuffer = dummy): void => {
+    runN(pass, 'argmax_chunks', [['u', A.vocab], ['u', AMAX_C], ['u', 0], ['u', 0]], [lg], amaxBuf, Math.ceil(amaxChunks / 64))
+    setup(pass, 'argmax_pick', [['u', A.vocab], ['u', amaxChunks], ['u', AMAX_C], ['u', outIdx]], [lg, amaxBuf], [outTok, outMax])
+    pass.dispatchWorkgroups(1)
   }
   const gatherBatch = (pass: GPUComputePassEncoder, idBuf: GPUBuffer, n: number, out: GPUBuffer): void => {
     if (!fmt.ternary) return run(pass, 'embed_gather_batch', [['u', n], ['u', Hd], ['u', 0], ['u', 0]], [idBuf, embWqG, tgt4G!, embScalesG, embZpG!], out, n * Hd)
@@ -476,9 +504,9 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   }
   // The model ops and the layer runner for this architecture (src/ops.ts, src/layers/).
   const kv: KvCache = { Kc, Vc, Ksc, Vsc }
-  const ops = createOps({ A, W, rt, kv, useSG, kv8, roll, COPY_KV, ROWS_MR, prefillTiling: opts.prefillTiling, rollCosT, rollSinT, hadamardSigns, dummy, dummy2 })
+  const ops = createOps({ A, W, rt, kv, useSG, kv8, roll, COPY_KV, ROWS_MR, prefillTiling: opts.prefillTiling, rollCosT, rollSinT, hadamardSigns, pop, dummy, dummy2 })
   const { rms, lmHead } = ops
-  const layerEnv: LayerEnv = { device, A, W, rt, ops, kv, useSG, kv8, roll, actF16, ATT, ROPE_K, ROWS_MR, ROPE_D, rollOnes, rollZeros, dummy, dummy2 }
+  const layerEnv: LayerEnv = { device, A, W, rt, ops, kv, useSG, kv8, roll, actF16, ATT, ROPE_K, ROWS_MR, ROPE_D, rollOnes, rollZeros, pop, dummy, dummy2 }
   const hybrid = A.hybrid ? createHybridLayer(layerEnv) : null
   const layer = hybrid ? hybrid.layer : createDenseLayer(layerEnv)
   // The gated-DeltaNet layers carry O(1) recurrent + conv state instead of KV (see
@@ -623,7 +651,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
     // slot pool. Protected from recycling: the caller's input `h` (forward() reads the embed batch
     // back after submit) and layer 0's output (forward()'s layer0 checkpoint) - and every layer's
     // returned hidden until the NEXT layer has consumed it.
-    const useArena = !rt.pool && !rt.DBG0 // DBG0 captures layer-0 buffers for post-submit readback - reuse would overwrite them
+    const useArena = !rt.pool && !rt.DBG0 && !rt.SNR // DBG0 and SNR capture buffers for post-submit readback - reuse would overwrite them
     let layer0: GPUBuffer | null = null
     let cur = h
     if (useArena) rt.arena = rt.arena ?? new Map()
@@ -653,7 +681,16 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
     return { fn, layer0 }
   }
 
+  // forward() is the reference path: float kernels for any row count (rt.FLOAT).
   async function forward(ids: number[]): Promise<ForwardResult> {
+    rt.FLOAT = true
+    try {
+      return await forwardFloat(ids)
+    } finally {
+      rt.FLOAT = false
+    }
+  }
+  async function forwardFloat(ids: number[]): Promise<ForwardResult> {
     const S = ids.length
     if (S === 0) throw new Error('forward: no tokens to process')
     if (S > maxSeqLen) throw new Error(`forward: sequence length ${S} exceeds maxSeqLen ${maxSeqLen}`)
@@ -744,7 +781,16 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   // blocks the GPU for whole seconds. Returns the LAST segment's final-norm buffer + the final
   // token's row within it, or null when aborted (fullHistory is cleared: K/V is only partially
   // written, so nothing may reuse the sequence).
+  // Prefill always runs the float kernels (rt.FLOAT), whatever its segment sizes.
   async function runPrefill(ids: number[], posBase: number, signal?: AbortSignal): Promise<{ fn: GPUBuffer; lastRow: number } | null> {
+    rt.FLOAT = true
+    try {
+      return await runPrefillSegments(ids, posBase, signal)
+    } finally {
+      rt.FLOAT = false
+    }
+  }
+  async function runPrefillSegments(ids: number[], posBase: number, signal?: AbortSignal): Promise<{ fn: GPUBuffer; lastRow: number } | null> {
     let fn: GPUBuffer | null = null
     let lastRow = 0
     const sizer = segSizer(PREFILL_SEG_HY)
@@ -782,6 +828,24 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
     return { fn: fn!, lastRow }
   }
 
+  // Integer decode's run-time guard. Every decode step hands back its winning logit with the
+  // token; a value no language model produces (not finite, or absurdly large) means the integer
+  // kernels went wrong on this device or input, and the engine drops to the float kernels for
+  // good: the caller redoes the step, which is always possible (see the decode loops).
+  const popLive = (): boolean => pop !== null && rt.POP
+  // test hook: globalThis.__POP_FAULT = n makes the n-th check of an engine fail (read at creation)
+  let popFault = (globalThis as { __POP_FAULT?: number }).__POP_FAULT ?? 0
+  const logitOk = (m: number): boolean => {
+    if (popFault > 0 && popLive() && --popFault === 0) return false
+    return Number.isFinite(m) && m > -1e30 && Math.abs(m) < 1e4
+  }
+  const popOff = (why: string): void => {
+    if (!popLive()) return
+    rt.POP = false
+    poolInvalidate() // the pooled bind groups were built for the integer kernels' dispatch sequence
+    console.warn(`bitgpu: integer decode gave ${why}; this engine continues on the float kernels`)
+  }
+
   // GPU-resident decode: argmax + embedding gather run on the GPU so the token id never leaves it;
   // chain syncN steps per CPU sync (deferred readback). Bit-exact: only the readback timing changes.
   async function generateImpl(ids: number[], posBase: number, nTokens: number, full: Set<string> | null = null, syncN: number = SYNC_N, ctl?: { stopTokens?: number[]; onToken?: (id: number) => void; signal?: AbortSignal }): Promise<RawGenResult> {
@@ -789,6 +853,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
     rt.FULL = full
     const vocab = W.lm_head.N!
     const tokBuf = device.createBuffer({ size: Math.max(1, nTokens) * 4, usage: S_ | CS }) // GPU-resident token ids
+    const maxBuf = device.createBuffer({ size: Math.max(1, nTokens) * 4, usage: S_ | CS }) // each token's logit (the step's sanity check)
     const embG = device.createBuffer({ size: Hd * 4, usage: S_ | CS | CD }) // GPU embedding of the current token (lives across the whole call)
     const lg = device.createBuffer({ size: vocab * 4, usage: S_ | CS })
     const rbFree: GPUBuffer[] = [] // token readback buffers: idle, and every one created (for cleanup)
@@ -799,18 +864,25 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
       // prefill (CPU embed of the known prompt, segmented) -> last hidden -> lm_head -> GPU argmax
       const pfx = await runPrefill(ids, posBase, ctl?.signal)
       if (!pfx) return { prefillMs: performance.now() - t0, decodeMs: 0, tokPerSec: 0, tokens: [], firstArgmax: -1, recMs: 0, gpuMs: 0, rbMs: 0 }
-      const encP = device.createCommandEncoder()
       const lastP = actBuf(Hd)
-      encP.copyBufferToBuffer(pfx.fn, pfx.lastRow * Hd * 4, lastP, 0, Hd * 4)
-      let pp = encP.beginComputePass()
-      lmHead(pp, lastP, 1, lg)
-      pp.end()
-      pp = encP.beginComputePass()
-      runN(pp, 'argmax', [['u', vocab], ['u', 0], ['u', 0], ['u', 0]], [lg], tokBuf, 1)
-      pp.end()
-      device.queue.submit([encP.finish()])
-      await device.queue.onSubmittedWorkDone()
-      const firstTok = (await readbackU32(tokBuf, 1))[0]
+      const headFirst = async (copy: boolean): Promise<number> => {
+        const encP = device.createCommandEncoder()
+        if (copy) encP.copyBufferToBuffer(pfx.fn, pfx.lastRow * Hd * 4, lastP, 0, Hd * 4)
+        let pp = encP.beginComputePass()
+        lmHead(pp, lastP, 1, lg)
+        pp.end()
+        pp = encP.beginComputePass()
+        argmaxTo(pp, lg, tokBuf, 0, maxBuf)
+        pp.end()
+        device.queue.submit([encP.finish()])
+        await device.queue.onSubmittedWorkDone()
+        return (await readbackU32(tokBuf, 1))[0]
+      }
+      let firstTok = await headFirst(true)
+      if (popLive() && !logitOk((await readback(maxBuf, 1))[0])) {
+        popOff('an out-of-range logit')
+        firstTok = await headFirst(false) // the head again, float (the prefill itself is float)
+      }
       flushTransients() // the last segment's scratch is dead now
       const prefillMs = performance.now() - t0
 
@@ -854,7 +926,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
       // each batch in flight pins one more state set: stay unpipelined when that is a lot of memory (the 27B)
       if (hybrid && PIPE > 1 && linearLayers.length * (rsSz + csSz) > 128 * 1048576) PIPE = 1
       if (hybrid) hybrid.ensureSets(PIPE + 2)
-      interface Flight { total0: number; n: number; slot0: number; ck: number; toks: Promise<{ out: Uint32Array; dt: number }> }
+      interface Flight { total0: number; n: number; slot0: number; ck: number; toks: Promise<{ out: Uint32Array; max: Float32Array; dt: number }> }
       const flights: Flight[] = []
       let sched = total // decode positions scheduled (submitted)
       let schedSlot = slot
@@ -871,7 +943,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
         enc.copyBufferToBuffer(r.fn, 0, last, 0, Hd * 4)
         pass = enc.beginComputePass(tsLast ? { timestampWrites: { querySet: tsQ(), endOfPassWriteIndex: 1 } } : undefined)
         lmHead(pass, last, 1, lg)
-        runN(pass, 'argmax', [['u', vocab], ['u', idxOut], ['u', 0], ['u', 0]], [lg], tokBuf, 1)
+        argmaxTo(pass, lg, tokBuf, idxOut, maxBuf)
         pass.end()
       }
       const submitBatch = (): void => {
@@ -896,17 +968,21 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
           enc.copyBufferToBuffer(tsResolveBuf(), 0, tsReadBuf(), 0, 16)
         }
         // the batch's tokens ride back in the same submission (mapAsync waits for it)
-        const rb = rbFree.pop() ?? device.createBuffer({ size: syncN * 4, usage: GPUBufferUsage.MAP_READ | CD })
+        // (tokens, then their logits)
+        const rb = rbFree.pop() ?? device.createBuffer({ size: syncN * 8, usage: GPUBufferUsage.MAP_READ | CD })
         if (!rbAll.includes(rb)) rbAll.push(rb)
         enc.copyBufferToBuffer(tokBuf, sched * 4, rb, 0, batch * 4)
+        enc.copyBufferToBuffer(maxBuf, sched * 4, rb, syncN * 4, batch * 4)
         device.queue.submit([enc.finish()])
         recMs += performance.now() - t
         const t2 = performance.now()
-        const toks = rb.mapAsync(GPUMapMode.READ, 0, batch * 4).then(() => {
-          const out = new Uint32Array(rb.getMappedRange(0, batch * 4).slice(0))
+        const toks = rb.mapAsync(GPUMapMode.READ).then(() => {
+          const m = rb.getMappedRange()
+          const out = new Uint32Array(m.slice(0, batch * 4))
+          const max = new Float32Array(m.slice(syncN * 4, syncN * 4 + batch * 4))
           rb.unmap()
           rbFree.push(rb)
-          return { out, dt: performance.now() - t2 }
+          return { out, max, dt: performance.now() - t2 }
         })
         flights.push({ total0: sched, n: batch, slot0: schedSlot, ck, toks })
         sched += batch
@@ -942,7 +1018,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
         }
         const f = flights.shift()!
         let t = performance.now()
-        const { out, dt } = await f.toks
+        const { out, max, dt } = await f.toks
         gpuMs += PIPE > 1 ? performance.now() - t : dt // pipelined: the wait for THIS batch, which overlaps the next one's run
         if (budgetMs > 0) chain = Math.max(1, Math.min(syncN, Math.floor(budgetMs / Math.max(1e-3, dt / f.n))))
         if (tsOn) {
@@ -953,13 +1029,24 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
         }
         t = performance.now()
         let j = 0
+        let bad = false
         for (; j < f.n; j++) {
+          if (popLive() && !logitOk(max[j])) { bad = true; break } // nothing from this step on is kept
           const tk = out[j]
           if (stopSet?.has(tk)) { stopped = true; break } // a stop token is never emitted
           gen.push(tk)
           ctl?.onToken?.(tk)
         }
         rbMs += performance.now() - t
+        if (bad) {
+          // integer decode went out of range at step j: float kernels from here on. The steps
+          // before j are replayed (float) from the batch's starting state, then decoding resumes.
+          popOff('an out-of-range logit')
+          await truncate(f, j, flights.splice(0))
+          sched = total
+          schedSlot = slot
+          continue
+        }
         if (stopped) {
           // step j fed the last emitted token to produce the stop token: the state must end before it
           await truncate(f, j, flights.splice(0))
@@ -980,6 +1067,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
       flushTransients()
       rt.transients = null
       tokBuf.destroy()
+      maxBuf.destroy()
       embG.destroy()
       lg.destroy()
       for (const b of rbAll) b.destroy()
@@ -1237,17 +1325,24 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
       // prefill (segmented) -> last hidden -> lm_head -> sampler chain, CPU samples the first token
       const pfx = await runPrefill(ids, posBase, signal)
       if (!pfx) return { prefillMs: performance.now() - t0, decodeMs: 0, tokPerSec: 0, tokens: [], firstArgmax: -1, recMs: 0, gpuMs: 0, rbMs: 0, rng }
-      const encP = device.createCommandEncoder()
       const lastP = actBuf(Hd)
-      encP.copyBufferToBuffer(pfx.fn, pfx.lastRow * Hd * 4, lastP, 0, Hd * 4)
       const pf = writeAffBan(history)
-      let pass = encP.beginComputePass()
-      lmHead(pass, lastP, 1, lg)
-      samplerChain(pass, pf.affLen, pf.banLen)
-      pass.end()
-      copyCands(encP)
-      device.queue.submit([encP.finish()])
-      const first = await readCands() // mapAsync waits for the submitted work; no separate sync needed
+      const headFirst = (copy: boolean): ReturnType<typeof readCands> => {
+        const encP = device.createCommandEncoder()
+        if (copy) encP.copyBufferToBuffer(pfx.fn, pfx.lastRow * Hd * 4, lastP, 0, Hd * 4)
+        const pass = encP.beginComputePass()
+        lmHead(pass, lastP, 1, lg)
+        samplerChain(pass, pf.affLen, pf.banLen)
+        pass.end()
+        copyCands(encP)
+        device.queue.submit([encP.finish()])
+        return readCands() // mapAsync waits for the submitted work; no separate sync needed
+      }
+      let first = await headFirst(true)
+      if (popLive() && !logitOk(first.cv[0])) {
+        popOff('an out-of-range logit')
+        first = await headFirst(false) // the head again, float (the prefill itself is float)
+      }
       const firstTok = await chooseToken(first.ci, first.cv)
       flushTransients() // the last segment's scratch is dead now (the map wait proved the GPU is done with it)
       const prefillMs = performance.now() - t0
@@ -1296,6 +1391,13 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
         // gpuMs; the post-map array slicing is microseconds (rbMs stays for API stability).
         const { ci, cv, lse } = await readCands()
         gpuMs += performance.now() - t
+        if (popLive() && !logitOk(cv[0])) {
+          // integer decode went out of range: redo this step on the float kernels. The recurrent
+          // state goes back to what the step read; its K/V row is simply rewritten.
+          popOff('an out-of-range logit')
+          if (hybrid) hybrid.st.par = hybrid.st.prev
+          continue
+        }
         t = performance.now()
         const tk = await chooseToken(ci, cv)
         rbMs += performance.now() - t
@@ -1418,7 +1520,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
       let pass = encP.beginComputePass()
       lmHead(pass, lastP, 1, lg)
       if (pf) samplerChain(pass, pf.affLen, pf.banLen)
-      else runN(pass, 'argmax', [['u', vocab], ['u', 0], ['u', 0], ['u', 0]], [lg], idsOut, 1)
+      else argmaxTo(pass, lg, idsOut, 0)
       pass.end()
       if (pf) {
         encP.copyBufferToBuffer(candIds, 0, rbAll, 0, K * 4)
@@ -1493,7 +1595,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
           for (let j = 0; j < S; j++) {
             enc.copyBufferToBuffer(lgAll, j * vocab * 4, lg, 0, vocab * 4)
             const p = enc.beginComputePass()
-            runN(p, 'argmax', [['u', vocab], ['u', j], ['u', 0], ['u', 0]], [lg], idsOut, 1)
+            argmaxTo(p, lg, idsOut, j)
             p.end()
           }
           device.queue.submit([enc.finish()])
@@ -1639,6 +1741,60 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
     }
   }
 
+  // Debug hook for the integer-decode quality check: one teacher-forced decode step. Feeds `tok`
+  // at position `pos` (0 restarts from an empty cache; positions must then follow in order)
+  // through the decode kernels and returns the logits. `pop: false` runs the float kernels on an
+  // engine that has the integer ones. `sim: true` (1-bit models, a study mode) rounds every
+  // decode matmul input to int8 per 32 values in float instead. `snr: true` also runs, beside
+  // every integer matmul, the float kernel on the same unquantized input, and returns each
+  // pair's signal-to-noise ratio in dB.
+  async function debugStep(tok: number, pos: number, o: { pop?: boolean; snr?: boolean; sim?: boolean } = {}): Promise<{ logits: Float32Array; snr: Array<[string, number]> }> {
+    if (pos === 0) {
+      fullHistory = []
+      cacheLen = 0
+    }
+    await ensureKvCapacity(pos + 1)
+    rt.transients = []
+    rt.FLOAT = o.pop === false
+    rt.Q8SIM = o.sim ?? false
+    if (o.snr) rt.SNR = []
+    try {
+      const enc = device.createCommandEncoder()
+      const r = stack(enc, embedBatch(enc, [tok]), 1, pos)
+      const lg = device.createBuffer({ size: W.lm_head.N! * 4, usage: S_ | CS })
+      rt.transients?.push(lg)
+      const pass = enc.beginComputePass()
+      let fnq = r.fn
+      if (rt.Q8SIM) {
+        // the study mode's rounding of the head's input (a 1-bit head reads the final norm directly)
+        fnq = actBuf(Hd)
+        run(pass, 'quant32', [['u', Hd], ['u', 0], ['u', 0], ['u', 0]], [r.fn], fnq, Math.ceil(Hd / 32))
+      }
+      lmHead(pass, fnq, 1, lg)
+      pass.end()
+      device.queue.submit([enc.finish()])
+      const snr: Array<[string, number]> = []
+      for (const [name, a, b, n] of rt.SNR ?? []) {
+        const x = await readback(a, n),
+          y = await readback(b, n)
+        let sig = 0,
+          err = 0
+        for (let i = 0; i < n; i++) {
+          sig += y[i] * y[i]
+          err += (x[i] - y[i]) * (x[i] - y[i])
+        }
+        snr.push([name, 10 * Math.log10(sig / Math.max(err, 1e-30))])
+      }
+      return { logits: await readback(lg, W.lm_head.N!), snr }
+    } finally {
+      rt.FLOAT = false
+      rt.Q8SIM = false
+      rt.SNR = null
+      flushTransients()
+      rt.transients = null
+    }
+  }
+
   // Debug hook for the browser harness: run a prefill for `ids` (history = ids), then return the GPU
   // lm_head logits (base, pre-penalty), the GPU penalized logits, and the GPU top-K. The page penalizes
   // `base` on the CPU and diffs vs `penalized` (exact, same input), and compares its top-K vs candIds,
@@ -1695,7 +1851,9 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
     useSubgroups: useSG,
     subgroupSize: sgMax,
     kvCache: kv16 ? 'f16' : kv8 ? 'q8' : 'f32',
-    activation: actF16 ? 'f16' : 'f32',
+    get activation(): 'f32' | 'f16' | 'int8' {
+      return actF16 ? 'f16' : popLive() ? 'int8' : 'f32'
+    },
     nativeF16Scales: scaleF16,
     overflow: roll ? 'sinks' : 'error',
     maxSeqLen,
@@ -2125,6 +2283,38 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
     }),
     debugDecode: serialize(debugDecode),
     debugSampler: serialize(debugSampler),
+    debugStep: serialize(debugStep),
+    get popShapes(): Record<string, [number, number]> | null {
+      return pop ? pop.shapes : null
+    },
+    debugPop: (on: boolean): void => {
+      rt.POP = on
+      poolInvalidate()
+    },
+  }
+  // Integer decode's load-time self-check: two decode steps from an empty cache on the float
+  // kernels and on the integer ones must give the same logits up to the int8 rounding (a cosine
+  // of 0.9995 or more on every model measured; a broken popcount path on some driver gives
+  // noise). Failing it, the engine runs the float kernels.
+  if (pop) {
+    const toks = [A.eos % A.vocab, 100 % A.vocab]
+    let f: Float32Array = new Float32Array(0),
+      q: Float32Array = f
+    for (let i = 0; i < toks.length; i++) f = (await debugStep(toks[i], i, { pop: false })).logits
+    for (let i = 0; i < toks.length; i++) q = (await debugStep(toks[i], i)).logits
+    let dot = 0,
+      nf = 0,
+      nq = 0
+    for (let i = 0; i < f.length; i++) {
+      dot += f[i] * q[i]
+      nf += f[i] * f[i]
+      nq += q[i] * q[i]
+    }
+    const cos = dot / Math.sqrt(nf * nq)
+    if (!(cos >= POP_SELFCHECK_COS) || (globalThis as { __POP_FAULT_LOAD?: boolean }).__POP_FAULT_LOAD === true) popOff(`logits that do not match the float kernels at load (cosine ${cos.toFixed(4)})`)
+    fullHistory = []
+    cacheLen = 0
+    if ((globalThis as { __POP_LOG?: boolean }).__POP_LOG) console.log(`bitgpu: integer decode self-check cosine ${cos.toFixed(6)}`)
   }
   return api
 }

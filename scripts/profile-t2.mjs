@@ -59,7 +59,7 @@ try {
       st.disp++
       const role = roleOf(st.cur, x * y * z)
       if (st.seq) st.seq.push([st.cur, x * y * z, role])
-      if (st.skip && st.skip(role, st.cur)) return
+      if (st.skip && st.skip(role, st.cur, x * y * z)) return
       if (st.keep && !st.keep(role)) return origDisp.call(this, 1)
       return origDisp.call(this, x, y, z)
     }
@@ -160,6 +160,11 @@ try {
         '  conv1d_causal': (r, l) => l === 'conv1d_causal', '  deltanet_recur': (r, l) => /^deltanet_recur/.test(l), '  ab_gbeta': (r, l) => l === 'deltanet_ab_gbeta', '  deltanet_gbeta': (r, l) => l === 'deltanet_gbeta', '  deltanet_norm_gate': (r, l) => l === 'deltanet_norm_gate', '  matmul_f32 (a, b)': (r, l) => l === 'matmul_f32',
         '  slice_cols': (r, l) => l === 'slice_cols', '  attention kernel': (r, l) => /^attention/.test(l), '  rope/split/gate': (r, l) => /^(rope|split_head|gate_sigmoid)/.test(l),
         'everything but matmuls + head': (r) => r !== 'layer matmul' && r !== 'lm_head' && r !== 'embed' && r !== 'argmax' }
+      // integer decode (matmul_t2_pop): one line per matrix size, by its workgroup count
+      if (globalThis.__POP) {
+        st.seq = []; await engine.profileDecode(ids, 2, null); const sizes = [...new Set(st.seq.filter(([l]) => l === 'matmul_t2_pop').map(([, n]) => n))].sort((a, b) => a - b); st.seq = null
+        for (const n of sizes) cases[`  integer matmul, ${n} workgroups`] = (r, l, k) => l === 'matmul_t2_pop' && k === n
+      }
       const best = {}
       const run = async (name, skip) => { st.skip = skip; const r = await engine.profileDecode(ids, N, null); st.skip = null; best[name] = Math.min(best[name] ?? 1e9, src(r)); best[name + ':wall'] = Math.min(best[name + ':wall'] ?? 1e9, 1000 / r.tokPerSec) }
       for (let i = 0; i < REP; i++) { await run('full', null); for (const [n, d] of Object.entries(cases)) await run(n, d); await run('nothing issued', (r) => r !== 'argmax') }

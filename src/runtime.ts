@@ -183,12 +183,20 @@ export function createRuntime(device: GPUDevice, pipelines: Record<string, GPUCo
   // differential debug: FORCE_SLOW routes S=1 through the prefill (known-good) path; DBG0 collects
   // layer-0 checkpoint buffers so a fused step and a slow step can be compared kernel by kernel.
   let FORCE_SLOW = false
+  let POP = true // integer decode allowed (when the engine compiled it); false = the float fallback
+  let FLOAT = false // this pass runs the float kernels whatever POP says: prefill, forward(), the float side of a check
   // Small-batch routing: when set to S (2..9, subgroup path only), the matmuls of an S-row pass
   // use the _sm kernels, which read each weight word once for all S rows - the lever that makes
   // the speculative-decode verify pass profitable. 0 = off (scalar/tiled prefill kernels).
   // Set ONLY around the PLD verify-step encode; every shipped non-PLD path keeps its kernels.
   let SMALLM = 0
   let DBG0: Record<string, GPUBuffer> | null = null
+  // Integer-decode check: while set, every integer matmul also runs its float kernel on the same
+  // (unquantized) input and both outputs are recorded here: [name, integer result, float result, length].
+  let SNR: Array<[string, GPUBuffer, GPUBuffer, number]> | null = null
+  // Study switch (scripts/quality-int8.mjs on a 1-bit model): round every decode matmul input to
+  // int8 per 32 values, in float (quant32.wgsl), to measure what integer decode would cost there.
+  let Q8SIM = false
   const cap = (li: number, name: string, buf: GPUBuffer): void => {
     if (li === 0 && DBG0) DBG0[name] = buf
   }
@@ -276,10 +284,18 @@ export function createRuntime(device: GPUDevice, pipelines: Record<string, GPUCo
     set TS_PROFILE(v: boolean) { TS_PROFILE = v },
     get FORCE_SLOW(): boolean { return FORCE_SLOW },
     set FORCE_SLOW(v: boolean) { FORCE_SLOW = v },
+    get Q8SIM(): boolean { return Q8SIM },
+    set Q8SIM(v: boolean) { Q8SIM = v },
+    get POP(): boolean { return POP },
+    get FLOAT(): boolean { return FLOAT },
+    set FLOAT(v: boolean) { FLOAT = v },
+    set POP(v: boolean) { POP = v },
     get SMALLM(): number { return SMALLM },
     set SMALLM(v: number) { SMALLM = v },
     get DBG0(): Record<string, GPUBuffer> | null { return DBG0 },
     set DBG0(v: Record<string, GPUBuffer> | null) { DBG0 = v },
+    get SNR(): Array<[string, GPUBuffer, GPUBuffer, number]> | null { return SNR },
+    set SNR(v: Array<[string, GPUBuffer, GPUBuffer, number]> | null) { SNR = v },
   }
 }
 export type Runtime = ReturnType<typeof createRuntime>

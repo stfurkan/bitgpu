@@ -1,10 +1,12 @@
-// Masked argmax: like argmax.wgsl but skips any id already chosen in a prior round, and writes BOTH
+// Masked argmax: an argmax over the logits that skips any id already chosen in a prior round, and writes BOTH
 // the winning id and its logit value. Calling it K times (roundCount = 0..K-1, all in one compute
 // pass so each round sees the prior rounds' writes) yields the exact top-K (id, logit) pairs in
 // descending order = ONNX TopK over the (penalty-filtered) logits, which is what the transformers.js
 // sampler consumes. Then only K pairs are read back (not the full vocab), and the CPU does
 // temperature + softmax + multinomial. Single workgroup, no subgroup ops -> all devices. Tie-break =
-// lowest index (strict >), matching argmax.wgsl / ORT TopK in practice.
+// lowest index (strict >), matching ORT TopK in practice. The engine now selects with
+// topk_scan + topk_merge (top-K) and argmax_chunks + argmax_pick (greedy); this kernel is the
+// reference both are tested against, and the A/B baseline (globalThis.__TOPK_ROUNDS).
 override WG: u32 = 256u;
 struct Params { N: u32, roundCount: u32, _0: u32, _1: u32 };
 

@@ -90,6 +90,7 @@ const pageRun = async ({ base, tag, ids, nGen, extra, question }) => {
     watch(engine)
     out.loadMs = performance.now() - t0
     out.sg = engine.capabilities.useSubgroups
+    out.act = engine.capabilities.activation
     const r = await engine.forward(ids)
     const V = r.vocab
     out.embed = [...r.embed]; out.layer0 = [...r.layer0]; out.finalnorm = [...r.finalnorm]
@@ -124,6 +125,20 @@ const pageRun = async ({ base, tag, ids, nGen, extra, question }) => {
     await eR.restoreCache(snap)
     out.snapRestored = (await eR.generate(delta, { maxTokens: 6, reuseCache: true })).tokens
     eR.dispose()
+    // the float decode kernels (activation 'f32'): what the integer path falls back to
+    const eF = await createEngine({ modelUrl: url, activation: 'f32' })
+    watch(eF)
+    out.f32mode = eF.capabilities.activation
+    const gF = await eF.generate(ids, { maxTokens: nGen })
+    out.f32Gen = gF.tokens; out.f32Tps = gF.tokensPerSecond
+    eF.dispose()
+    // integer decode against the float kernels on the same inputs: every matmul's signal-to-noise
+    // over the prompt's first positions
+    const eS = await createEngine({ modelUrl: url })
+    watch(eS)
+    out.snr = Infinity
+    for (let i = 0; i < Math.min(8, ids.length); i++) for (const [, db] of (await eS.debugStep(ids[i], i, { snr: i % 2 === 1 })).snr) out.snr = Math.min(out.snr, db)
+    eS.dispose()
     // no-subgroup path
     const eN = await createEngine({ modelUrl: url, forceNoSubgroups: true })
     watch(eN)
@@ -197,7 +212,7 @@ try {
     console.log(`  [FAIL] the run threw: ${t.error}`)
     fail++
   } else {
-    console.log(`  load ${(t.loadMs / 1000).toFixed(1)} s, subgroups=${t.sg}, prefill ${t.prefillMs.toFixed(0)} ms (${params.ids.length} tokens), decode ${t.tps.toFixed(1)} tok/s (no-subgroup ${t.nosgTps.toFixed(1)})`)
+    console.log(`  load ${(t.loadMs / 1000).toFixed(1)} s, subgroups=${t.sg}, prefill ${t.prefillMs.toFixed(0)} ms (${params.ids.length} tokens), decode ${t.tps.toFixed(1)} tok/s integer (no-subgroup ${t.nosgTps.toFixed(1)}), ${t.f32Tps.toFixed(1)} float`)
     const cmp = (a, b) => { let mad = 0, dot = 0, na = 0, nb = 0; for (let i = 0; i < b.length; i++) { mad = Math.max(mad, Math.abs(a[i] - b[i])); dot += a[i] * b[i]; na += a[i] * a[i]; nb += b[i] * b[i] } return { mad, cos: dot / (Math.sqrt(na) * Math.sqrt(nb) + 1e-9) } }
     const stage = (label, got, want, tol) => { const c = cmp(got, want); check(`${label.padEnd(10)} vs numpy  max|Δ|=${c.mad.toExponential(2)} cos=${c.cos.toFixed(6)}`, got.length === want.length && c.mad < tol && c.cos > 0.9999) }
     stage('embed', t.embed, gold.embed, 1e-4)
@@ -209,7 +224,10 @@ try {
     for (let j = 1; j < A.vocab; j++) if (t.logitsLast2[o + j] > t.logitsLast2[o + am]) am = j
     check('argmax(last) == numpy', am === params.argmax_last, `${am}`)
     const lead = (a) => { let n = 0; while (n < KG.length && a[n] === KG[n]) n++; return n }
+    check("integer decode is what runs by default (activation 'int8')", t.act === 'int8', t.act)
     check(`greedy decode == llama.cpp (${KG.length} tokens)`, lead(t.gen) === KG.length, `${lead(t.gen)}/${KG.length}`)
+    check(`float decode (activation 'f32') == llama.cpp`, t.f32mode === 'f32' && lead(t.f32Gen) === KG.length, `${lead(t.f32Gen)}/${KG.length}`)
+    check('integer vs float kernel on the same input, every matmul >= 38 dB', t.snr >= 38, `worst ${t.snr.toFixed(1)} dB`)
     check('no-subgroup greedy decode == llama.cpp', lead(t.nosgGen) === KG.length, `${lead(t.nosgGen)}/${KG.length}`)
     check('decode == teacher-forced prefill', JSON.stringify(t.ref6) === JSON.stringify(t.gen.slice(0, 6)), JSON.stringify(t.ref6))
     check('sampled path == greedy', JSON.stringify(t.samp) === JSON.stringify(t.gen.slice(0, 12)))

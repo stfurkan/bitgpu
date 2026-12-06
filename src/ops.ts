@@ -1,6 +1,7 @@
 // Model ops on top of the dispatch runtime: the kernel choice for each matmul / norm / cache
 // write by row count and device path. Shared by both layer runners and the engine's lm_head.
 import type { GpuWeight } from './loader'
+import { popKernel, popShape, type PopCfg } from './pipelines'
 import { isWebKit, type Field, type Runtime } from './runtime'
 import type { EngineOptions, ManifestArch } from './types'
 
@@ -27,6 +28,8 @@ export interface OpsEnv {
   rollSinT: GPUBuffer | null
   /** Hadamard sign vectors by input width (Ternary-Bonsai-2), f32 +1/-1 */
   hadamardSigns: Record<number, GPUBuffer>
+  /** Integer decode for ternary weights (matmul_t2_pop); null = float decode. */
+  pop: PopCfg | null
   /** unused-output sinks (two: writable bindings may not alias) */
   dummy: GPUBuffer
   dummy2: GPUBuffer
@@ -78,12 +81,38 @@ export function createOps(env: OpsEnv) {
         ? runN(pass, 'rmsnorm_sg', [['u', R], ['u', Dn], ['f', A.rms_eps], ['u', 0]], [x, W[g].buf!], out, R)
         : runN(pass, 'rmsnorm_wg', [['u', R], ['u', Dn], ['f', A.rms_eps], ['u', 0]], [x, W[g].buf!], out, R)
   // ── Ternary weights (Ternary-Bonsai-2): the matmul_t2 kernel family ──
+  // Integer decode: a one-row pass whose input comes from the rotation is fed int8 bit planes
+  // (rotate writes them) and runs matmul_t2_pop: decode steps only. rt.POP turns it off for good
+  // (the float fallback) and rt.FLOAT for a pass - prefill and forward() are float whatever
+  // their row count, so a one-token prompt or a one-row prefill segment is not a special case;
+  // the differential check (FORCE_SLOW) and the older rotation kernel are float too.
+  const POP = env.pop
+  const popRow = (S: number): boolean => POP !== null && rt.POP && !rt.FLOAT && S === 1 && !rt.FORCE_SLOW && (globalThis as { __HADAMARD2?: boolean }).__HADAMARD2 !== true
+  const popW = (w: GpuWeight, S: number): boolean => popRow(S) && w.rot === true && w.K! % 128 === 0
+  // rt.SNR (the quality check): the float form of each quantized activation, so the float kernel
+  // can run beside the integer one on the same input
+  const floatOf = new WeakMap<GPUBuffer, GPUBuffer>()
+  /** matmul_t2_pop: mode 0 split, 1 residual, 2 SwiGLU (n[0] = features); `head`: the LM head's shape */
+  function popMM(pass: GPUComputePassEncoder, w: GpuWeight, xq: GPUBuffer, mode: number, n: [number, number, number], resid: GPUBuffer | null, outs: GPUBuffer[], head = false): void {
+    const shape = popShape(POP!, mode, w.K!, head)
+    const groups = Math.ceil((mode === 2 ? n[0] : n[0] + n[1] + n[2]) / shape[0])
+    const nwg = Math.ceil(groups / (64 / shape[1]))
+    const gx = Math.min(nwg, 65535)
+    runWG(pass, popKernel(mode, shape), [['u', w.K!], ['u', w.nb!], ['u', n[0]], ['u', n[1]], ['u', n[2]], ['u', gx], ['u', 0], ['u', 0]], [xq, w.sign!, w.scales!, resid ?? w.scales!], outs, gx, Math.ceil(nwg / gx))
+  }
   // Rows per thread of the multi-row prefill kernels for an S-row pass (0 = one row per thread).
   const t2Rows = (S: number): number => ((globalThis as { __PREFILL_MR?: boolean }).__PREFILL_MR === false ? 0 : S >= 8 ? 8 : S >= 4 ? 4 : 0)
-  function fusedT2(pass: GPUComputePassEncoder, w: GpuWeight, inBuf: GPUBuffer, S: number, outs: GPUBuffer[]): void {
+  function fusedT2(pass: GPUComputePassEncoder, w: GpuWeight, inBuf: GPUBuffer, S: number, outs: GPUBuffer[], float = false, head = false): void {
     const Ntot = w.N0! + w.N1! + w.N2!
     const ins = [inBuf, w.sign!, w.scales!]
-    if (S === 1) {
+    if (!float && popW(w, S)) {
+      popMM(pass, w, inBuf, 0, [w.N0!, w.N1!, w.N2!], null, outs, head)
+      if (rt.SNR) {
+        const ref = [actBuf(w.N0!), w.N1 ? actBuf(w.N1) : env.dummy, w.N2 ? actBuf(w.N2) : env.dummy2]
+        fusedT2(pass, w, floatOf.get(inBuf)!, S, ref, true)
+        ;[w.N0!, w.N1!, w.N2!].forEach((n, i) => n && rt.SNR!.push([`split ${w.K}->${n}`, outs[i], ref[i], n]))
+      }
+    } else if (S === 1) {
       const gx = Math.min(Ntot, 65535) // decode GEMV: one workgroup per output column
       runWG(pass, useSG ? 'matmul_t2_split_sg' : 'matmul_t2_split_wg', [['u', w.K!], ['u', w.nb!], ['u', w.N0!], ['u', w.N1!], ['u', w.N2!], ['u', gx]], ins, outs, gx, Math.ceil(Ntot / gx))
     } else if (tiledPrefill(S)) {
@@ -99,9 +128,18 @@ export function createOps(env: OpsEnv) {
       runIO(pass, 'matmul_t2_split', [['u', S], ['u', w.K!], ['u', w.nb!], ['u', w.N0!], ['u', w.N1!], ['u', w.N2!]], ins, outs, S * Ntot)
     }
   }
-  function residT2(pass: GPUComputePassEncoder, w: GpuWeight, inBuf: GPUBuffer, resid: GPUBuffer, S: number, out: GPUBuffer): void {
+  function residT2(pass: GPUComputePassEncoder, w: GpuWeight, inBuf: GPUBuffer, resid: GPUBuffer, S: number, out: GPUBuffer, float = false): void {
     const ins = [inBuf, w.sign!, w.scales!, resid]
-    if (S === 1 && useSG) {
+    if (!float && popW(w, S)) {
+      popMM(pass, w, inBuf, 1, [w.N!, 0, 0], resid, [out, env.dummy, env.dummy2])
+      if (rt.SNR) {
+        // the projection alone on both sides (split kernels), so the ratio is not flattered by the residual
+        const a = actBuf(w.N!), b = actBuf(w.N!)
+        popMM(pass, w, inBuf, 0, [w.N!, 0, 0], null, [a, env.dummy, env.dummy2])
+        fusedT2(pass, { ...w, N0: w.N!, N1: 0, N2: 0 }, floatOf.get(inBuf)!, S, [b, env.dummy, env.dummy2], true)
+        rt.SNR.push([`resid ${w.K}->${w.N}`, a, b, w.N!])
+      }
+    } else if (S === 1 && useSG) {
       const nwg = Math.ceil(w.N! / ROWS_MR) // multi-row GEMV: ROWS_MR output cols per workgroup
       const gx = Math.min(nwg, 65535)
       runWG(pass, 'matmul_t2_resid_mr_sg', [['u', w.N!], ['u', w.K!], ['u', w.nb!], ['u', gx], ['u', 0], ['u', 0]], ins, [out], gx, Math.ceil(nwg / gx))
@@ -137,14 +175,23 @@ export function createOps(env: OpsEnv) {
     const inverse = o.inverse ?? false
     const scale = 1 / Math.sqrt(HB)
     if ((globalThis as { __HADAMARD2?: boolean }).__HADAMARD2 !== true) {
-      const out = o.dst ?? actBuf(n)
-      const flags = (inverse ? 2 : 1) | (o.norm ? 4 : 0) | (o.plain ? 8 : 0) | (o.regroup ? 16 : 0) | (o.gate ? 32 : 0)
+      // integer decode: the forward rotation of one row writes int8 bit planes for matmul_t2_pop
+      const q = popRow(rows) && !inverse && width % 128 === 0
+      const out = q ? actBuf((width / 128) * (POP!.mb + 2) * 4) : (o.dst ?? actBuf(n))
+      const flags = (inverse ? 2 : 1) | (o.norm ? 4 : 0) | (o.plain ? 8 : 0) | (o.regroup ? 16 : 0) | (o.gate ? 32 : 0) | (q ? 64 : 0)
       const [hd, nk, rep] = o.regroup ?? [o.gate ? o.gate[1] : 1, 1, 1]
       const fields: Field[] = [['u', rows], ['u', width], ['u', flags], ['f', A.rms_eps], ['f', scale], ['u', hd], ['u', nk], ['u', rep]]
-      // unused bindings still need a buffer: the sign vector for gamma (both read-only), a sink for y2
-      setup(pass, 'hadamard_wg', fields, [x, signs, o.norm ? W[o.norm].buf! : o.gate ? o.gate[0] : signs], [out, o.plain ?? env.dummy])
+      // unused bindings still need a buffer: the sign vector for gamma (both read-only), sinks
+      // for the outputs not written (y2, and y or yq)
+      setup(pass, 'hadamard_wg', fields, [x, signs, o.norm ? W[o.norm].buf! : o.gate ? o.gate[0] : signs], q ? [env.dummy, o.plain ?? env.dummy2, out] : [out, o.plain ?? env.dummy, env.dummy2])
       const [gx, gy] = rt.grid2d((rows * width) / HB)
       pass.dispatchWorkgroups(isFull('hadamard_wg') ? gx : 1, isFull('hadamard_wg') ? gy : 1, 1)
+      if (q && rt.SNR) {
+        const xf = actBuf(n) // the same rotation as f32, for the float kernels of the check
+        setup(pass, 'hadamard_wg', [['u', rows], ['u', width], ['u', flags & ~64], ['f', A.rms_eps], ['f', scale], ['u', hd], ['u', nk], ['u', rep]], [x, signs, o.norm ? W[o.norm].buf! : o.gate ? o.gate[0] : signs], [xf, o.plain ?? env.dummy, env.dummy2])
+        pass.dispatchWorkgroups(gx, gy, 1)
+        floatOf.set(out, xf)
+      }
       return out
     }
     let src = x
@@ -274,7 +321,7 @@ export function createOps(env: OpsEnv) {
     if (lm.ternary) {
       // A ternary head is a plain projection [vocab, hidden]; a Hadamard-basis head (a folded
       // output.weight, or the tied embedding table) reads the rotated final hidden state.
-      return fusedT2(pass, { ...lm, N0: lm.N!, N1: 0, N2: 0 }, rotIn(pass, lm, fn, M), M, [out, env.dummy, env.dummy2])
+      return fusedT2(pass, { ...lm, N0: lm.N!, N1: 0, N2: 0 }, rotIn(pass, lm, fn, M), M, [out, env.dummy, env.dummy2], false, true)
     }
     const ins = [fn, lm.sign!, lm.scales!]
     // the three GEMV kernels take [N, K, nb, gridX, lo, hi, M]; `rows` vocab rows per workgroup
@@ -288,7 +335,7 @@ export function createOps(env: OpsEnv) {
     else if (useSG && M === rt.SMALLM) gemv('matmul_b1_sm', M) // small batch: the weights read once for all M rows
     else run(pass, 'matmul_b1', [['u', M], ['u', lm.N!], ['u', lm.K!], ['u', lm.nb!], ['u', 128], ['f', lm.lo!], ['f', lm.hi!], ['u', 0]], ins, out, M * lm.N!)
   }
-  return { rms, fusedMM, residMM, appendKV, attIns, lmHead, rotate, rotIn, rmsIn, denseMM, regroup }
+  return { rms, fusedMM, residMM, appendKV, attIns, lmHead, rotate, rotIn, rmsIn, denseMM, regroup, popW, popMM, floatOf }
 }
 export type Ops = ReturnType<typeof createOps>
 
@@ -313,6 +360,8 @@ export interface LayerEnv {
   ROPE_D: number
   rollOnes: GPUBuffer | null
   rollZeros: GPUBuffer | null
+  /** Integer decode for ternary weights (matmul_t2_pop); null = float decode. */
+  pop: PopCfg | null
   /** unused-output sinks (two: writable bindings may not alias) */
   dummy: GPUBuffer
   dummy2: GPUBuffer

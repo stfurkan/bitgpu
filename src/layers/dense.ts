@@ -26,12 +26,32 @@ export function createDenseLayer(env: LayerEnv): LayerFn {
 
     if (useSG && S === 1 && !rt.FORCE_SLOW) {
       // fused decode path: fold copies and elementwise ops into the matmul/norm kernels.
+      // Study mode (rt.Q8SIM): each matmul input rounded to int8 per 32 values first, and with
+      // rt.SNR the same matmul also run on the unrounded input, both results recorded.
+      const sim = (x: GPUBuffer, n: number): GPUBuffer => {
+        if (!rt.Q8SIM || af) return x
+        const y = actBuf(n)
+        run(pass, 'quant32', [['u', n], ['u', 0], ['u', 0], ['u', 0]], [x], y, Math.ceil(n / 32))
+        return y
+      }
+      const pair = (name: string, n: number, xq: GPUBuffer, x: GPUBuffer, mm: (x: GPUBuffer, out: GPUBuffer) => void): void => {
+        if (!rt.Q8SIM || !rt.SNR || af) return
+        const a = actBuf(n),
+          b = actBuf(n)
+        mm(xq, a)
+        mm(x, b)
+        rt.SNR.push([name, a, b, n])
+      }
+      // a projection alone (no residual), through the split kernel
+      const proj = (w: (typeof W)[string]) => (x: GPUBuffer, out: GPUBuffer): void => fusedMM(pass, { ...w, N0: w.N!, N1: 0, N2: 0 }, x, 1, [out, dummy, env.dummy2])
+      const n1q = sim(n1, Hd)
       const q = actBuf(H * Dh),
         k = actBuf(KV * Dh),
         v = actBuf(KV * Dh)
       const Ntot = qkv.N0! + qkv.N1! + qkv.N2!,
         gx = Math.min(Ntot, 65535)
-      runWG(pass, af ? 'matmul_split_sg_af16' : 'matmul_split_sg', [['u', qkv.K!], ['u', qkv.nb!], ['u', qkv.N0!], ['u', qkv.N1!], ['u', qkv.N2!], ['u', gx]], [n1, qkv.sign!, qkv.scales!], [q, k, v], gx, Math.ceil(Ntot / gx))
+      runWG(pass, af ? 'matmul_split_sg_af16' : 'matmul_split_sg', [['u', qkv.K!], ['u', qkv.nb!], ['u', qkv.N0!], ['u', qkv.N1!], ['u', qkv.N2!], ['u', gx]], [n1q, qkv.sign!, qkv.scales!], [q, k, v], gx, Math.ceil(Ntot / gx))
+      pair(`split ${qkv.K}->${qkv.N0}`, qkv.N0!, n1q, n1, (x, out) => runWG(pass, 'matmul_split_sg', [['u', qkv.K!], ['u', qkv.nb!], ['u', qkv.N0!], ['u', qkv.N1!], ['u', qkv.N2!], ['u', gx]], [x, qkv.sign!, qkv.scales!], [out, actBuf(KV * Dh), actBuf(KV * Dh)], gx, Math.ceil(Ntot / gx)))
       appendKV(pass, v, 1, li, KV, posBase * KV)
       const qr = actBuf(H * Dh)
       runN(pass, 'rmsnorm_rope_sg', [['u', H], ['u', Dh], ['f', A.rms_eps], ['u', 0], ['u', Dh], ['u', 0]], [q, W[`layers.${li}.attn.q_norm`].buf!, cos, sin], qr, H)
@@ -52,18 +72,24 @@ export function createDenseLayer(env: LayerEnv): LayerFn {
       cap(li, 'att', att)
       const o = W[`layers.${li}.attn.o_proj`],
         h2 = actBuf(Hd)
-      residMM(pass, o, att, h, 1, h2) // o_proj: attention output is f32, so this stays f32
+      const attq = sim(att, H * Dh)
+      residMM(pass, o, attq, h, 1, h2) // o_proj: attention output is f32, so this stays f32
+      pair(`o_proj ${o.K}->${o.N}`, Hd, attq, att, proj(o))
       const n2 = af ? actBuf16(Hd) : actBuf(Hd)
       rms(pass, h2, `layers.${li}.post_attention_layernorm`, 1, Hd, n2, af)
+      const n2q = sim(n2, Hd)
       const gu = W[`layers.${li}.mlp.gateup`],
         sw = af ? actBuf16(F) : actBuf(F),
         nwgF = Math.ceil(F / ROWS_MR),
         gxF = Math.min(nwgF, 65535)
-      runWG(pass, af ? 'matmul_swiglu_mr_sg_af16' : 'matmul_swiglu_mr_sg', [['u', gu.K!], ['u', gu.nb!], ['u', F], ['u', gxF], ['u', 0], ['u', 0]], [n2, gu.sign!, gu.scales!], [sw], gxF, Math.ceil(nwgF / gxF))
+      runWG(pass, af ? 'matmul_swiglu_mr_sg_af16' : 'matmul_swiglu_mr_sg', [['u', gu.K!], ['u', gu.nb!], ['u', F], ['u', gxF], ['u', 0], ['u', 0]], [n2q, gu.sign!, gu.scales!], [sw], gxF, Math.ceil(nwgF / gxF))
+      pair(`swiglu ${gu.K}->${F}`, F, n2q, n2, (x, out) => runWG(pass, 'matmul_swiglu_mr_sg', [['u', gu.K!], ['u', gu.nb!], ['u', F], ['u', gxF], ['u', 0], ['u', 0]], [x, gu.sign!, gu.scales!], [out], gxF, Math.ceil(nwgF / gxF)))
       cap(li, 'sw', sw)
       const d = W[`layers.${li}.mlp.down_proj`],
         hn = actBuf(Hd)
-      residMM(pass, d, sw, h2, 1, hn, af) // down_proj: sw is the f16 SwiGLU intermediate
+      const swq = sim(sw, F)
+      residMM(pass, d, swq, h2, 1, hn, af) // down_proj: sw is the f16 SwiGLU intermediate
+      pair(`down_proj ${d.K}->${d.N}`, Hd, swq, sw, proj(d))
       return hn
     }
 

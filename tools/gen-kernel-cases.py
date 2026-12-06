@@ -22,7 +22,7 @@ np.random.seed(0)
 WG = 64
 
 
-def dump(name, shader, params, inputs, expected, out_len, overrides=None, dispatch=None, out_len2=None, outs=None, sg=False):
+def dump(name, shader, params, inputs, expected, out_len, overrides=None, dispatch=None, out_len2=None, outs=None, sg=False, exact=False, quant=None, same_as=None):
     """inputs: float arrays, or uint32 arrays (packed weights / token ids), bound in order.
     outs: lengths of ALL outputs when there are several to compare; expected is then their
     concatenation. sg: a subgroup kernel (the driver sets SG to the adapter's subgroup size)."""
@@ -40,6 +40,12 @@ def dump(name, shader, params, inputs, expected, out_len, overrides=None, dispat
         case["outs"] = [int(o) for o in outs]
     if sg:
         case["sg"] = True
+    if exact:        # every output value must equal the expected one exactly
+        case["exact"] = True
+    if same_as:      # the output must equal that case's output bit for bit
+        case["sameAs"] = same_as
+    if quant:        # the last output is int8 bit planes: {"mb", "width"}; expected = the float values they stand for
+        case["quant"] = quant
     if out_len2:
         case["outLen2"] = int(out_len2)
     json.dump(case, open(os.path.join(OUT, f"{name}.json"), "w"))
@@ -354,7 +360,7 @@ hadamard_cases("b64inv", 2, 256, 64, True)        # single pass, inverse (pre of
 hadamard_cases("b32", 2, 96, 32, False)           # single pass, forward
 
 # the same rotation in one dispatch (workgroup-memory butterflies), with the folded-in steps
-def hadamard_wg_case(tag, rows, Wd, B, inverse=False, norm=False, plain=False, regroup=None, gate=0):
+def hadamard_wg_case(tag, rows, Wd, B, inverse=False, norm=False, plain=False, regroup=None, gate=0, quant=0, ln=0):
     x = np.random.randn(rows, Wd)
     D = np.where(np.random.rand(Wd) < 0.5, -1.0, 1.0)
     gamma = np.random.randn(Wd) if norm else D
@@ -373,13 +379,19 @@ def hadamard_wg_case(tag, rows, Wd, B, inverse=False, norm=False, plain=False, r
     out = (t.reshape(rows, Wd // B, B) @ sylv(B).T / np.sqrt(B)).reshape(rows, Wd)
     if inverse:
         out = out * D
-    flags = (2 if inverse else 1) | (4 if norm else 0) | (8 if plain else 0) | (16 if regroup else 0) | (32 if gate else 0)
+    flags = (2 if inverse else 1) | (4 if norm else 0) | (8 if plain else 0) | (16 if regroup else 0) | (32 if gate else 0) | (64 if quant else 0)
     hd, nk, rep = regroup or (gate or 1, 1, 1)
-    LN = min(128, B) if B <= 2048 else 256
+    LN = ln or min(256, B)
     y2 = normed if plain else np.zeros((rows, Wd))
-    dump(f"hadamard_wg_{tag}", "hadamard_wg.wgsl", [["u", rows], ["u", Wd], ["u", flags], ["f", 1e-6], ["f", float(1 / np.sqrt(B))], ["u", hd], ["u", nk], ["u", rep]],
-         [x, D, gamma], np.concatenate([out.ravel(), y2.ravel()]), rows * Wd, overrides={"LN": LN, "BSZ": B},
-         dispatch=[rows * Wd // B, 1], outs=[rows * Wd, rows * Wd])
+    params = [["u", rows], ["u", Wd], ["u", flags], ["f", 1e-6], ["f", float(1 / np.sqrt(B))], ["u", hd], ["u", nk], ["u", rep]]
+    if quant:   # int8 bit planes instead of y (flag 64): the driver checks them against the float result
+        nq = rows * (Wd // 128) * (quant + 2) * 4
+        dump(f"hadamard_wg_{tag}", "hadamard_wg.wgsl", params, [x, D, gamma], np.concatenate([np.zeros(4), y2.ravel(), out.ravel()]), rows * Wd,
+             overrides={"LN": LN, "BSZ": B, "MB": quant}, dispatch=[rows * Wd // B, 1], outs=[4, rows * Wd, nq], quant={"mb": quant, "width": Wd})
+        return
+    dump(f"hadamard_wg_{tag}", "hadamard_wg.wgsl", params,
+         [x, D, gamma], np.concatenate([out.ravel(), y2.ravel(), np.zeros(4)]), rows * Wd, overrides={"LN": LN, "BSZ": B},
+         dispatch=[rows * Wd // B, 1], outs=[rows * Wd, rows * Wd, 4])
 
 
 hadamard_wg_case("b512", 3, 1024, 512)
@@ -394,7 +406,85 @@ hadamard_wg_case("b64inv", 2, 256, 64, inverse=True)
 hadamard_wg_case("b32", 2, 96, 32)
 hadamard_wg_case("b512gate", 2, 2048, 512, gate=256)                         # o_proj input: att * sigmoid(gate)
 hadamard_wg_case("b4096gate", 1, 4096, 4096, gate=256)
-hadamard_wg_case("b2048", 1, 4096, 2048)                                   # 128 threads x 16 elements
+hadamard_wg_case("b2048", 1, 4096, 2048, ln=128)                           # 128 threads x 16 elements
+hadamard_wg_case("b512ln128", 2, 1024, 512, norm=True, ln=128)               # 4 elements per thread
+# int8 bit-plane output (integer decode): 7 and 6 magnitude planes, every fused input form
+hadamard_wg_case("q512norm", 1, 2048, 512, norm=True, plain=True, quant=7)
+hadamard_wg_case("q512norm2rows", 2, 2560, 512, norm=True, quant=7)
+hadamard_wg_case("q512regroup", 1, 4096, 512, regroup=(128, 16, 2), quant=7)
+hadamard_wg_case("q512gate", 1, 2048, 512, gate=256, quant=7)
+hadamard_wg_case("q4096", 1, 12288, 4096, quant=7)
+hadamard_wg_case("q64", 1, 256, 64, quant=7)
+hadamard_wg_case("q512mb6", 1, 6144, 512, quant=6)
+
+# Integer decode GEMV (matmul_t2_pop): int8 activation bit planes x ternary weight planes.
+# "int" cases have every scale 1, so the expected values are exact integers and the kernel must
+# reproduce them bit for bit (the popcount arithmetic against integer emulation); the others
+# use real scales and check the float tail.
+def act_planes(qv, a, MB):
+    """qv [K] ints in [-(2^MB-1), 2^MB-1], a [K/32] f32 unit scales -> u32 [K/128, MB + 2, 4]"""
+    K = qv.size
+    sh = np.arange(32, dtype=np.uint64)
+    units = qv.reshape(K // 32, 32)
+    planes = [((units < 0).astype(np.uint64) << sh).sum(-1)]
+    for m in range(MB):
+        planes.append((((np.abs(units) >> (MB - 1 - m)) & 1).astype(np.uint64) << sh).sum(-1))
+    planes.append(np.frombuffer(np.asarray(a, np.float32).tobytes(), np.uint32).astype(np.uint64))
+    return np.stack(planes, 0).astype(np.uint32).reshape(MB + 2, K // 128, 4).transpose(1, 0, 2)
+
+
+def pop_case(tag, mode, group, K, Ns, shapes, MB=7, ints=False):
+    """One set of inputs, one case per shape (rows per thread group, threads per group): every
+    shape must match the expected values, and all but the first also the first shape's output
+    bit for bit (`sameAs`: the kernel's results do not depend on its shape)."""
+    Ntot = 2 * Ns[0] if mode == 2 else sum(Ns)
+    t = np.random.randint(-1, 2, (Ntot, K))
+    QM = (1 << MB) - 1
+    qv = np.random.randint(-QM, QM + 1, K)
+    if ints:
+        wsc = np.ones((Ntot, K // group), np.float16)
+        a = np.ones(K // 32, np.float32)
+    else:
+        wsc = (0.02 + 0.05 * np.random.rand(Ntot, K // group)).astype(np.float16)
+        a = (0.001 + 0.01 * np.random.rand(K // 32)).astype(np.float32)
+    Wt = t.astype(np.float64) * np.repeat(wsc.astype(np.float64), group, axis=1)
+    xhat = qv.astype(np.float64) * np.repeat(a.astype(np.float64), 32)
+    y = Wt @ xhat
+    resid = np.random.randn(Ns[0]).astype(np.float32) if mode == 1 else np.zeros(4, np.float32)
+    if ints and mode == 1:
+        resid = np.random.randint(-50, 50, Ns[0]).astype(np.float32)
+    if mode == 1:
+        exp, outs = resid.astype(np.float64) + y, [Ns[0], 4, 4]
+        exp = np.concatenate([exp, np.zeros(8)])
+    elif mode == 2:
+        F = Ns[0]
+        g, u = y[:F], y[F:]
+        exp, outs = np.concatenate([g / (1 + np.exp(-g)) * u, np.zeros(8)]), [F, 4, 4]
+    else:
+        exp, outs = np.concatenate([y[:Ns[0]], y[Ns[0]:Ns[0] + Ns[1]] if Ns[1] else np.zeros(4), y[Ns[0] + Ns[1]:] if Ns[2] else np.zeros(4)]), [Ns[0], Ns[1] or 4, Ns[2] or 4]
+    sc = wsc.ravel()
+    if sc.size % 2:
+        sc = np.concatenate([sc, np.zeros(1, np.float16)])
+    items = Ns[0] if mode == 2 else Ntot
+    first = None
+    for rows, ks in shapes:
+        nwg = -(-(-(-items // rows)) // (64 // ks))
+        name = f"t2_pop_{tag}_r{rows}k{ks}"
+        dump(name, "matmul_t2_pop.wgsl", [["u", K], ["u", K // group], ["u", Ns[0]], ["u", Ns[1]], ["u", Ns[2]], ["u", nwg], ["u", 0], ["u", 0]],
+             [act_planes(qv, a, MB), tern_planes(t), np.frombuffer(sc.tobytes(), np.uint32).copy(), resid], exp, outs[0],
+             overrides={"GROUP": group, "MB": MB, "MODE": mode, "ROWS": rows, "KS": ks}, dispatch=[nwg, 1], outs=outs, exact=ints and mode != 2, same_as=first)
+        first = first or name
+
+
+for group in (128, 64):
+    SH = ((1, 1), (2, 1), (4, 1), (1, 2), (8, 2), (1, 4), (2, 4), (4, 4), (1, 8), (2, 16))
+    pop_case(f"g{group}_split_int", 0, group, 2048, (150, 37, 20), SH, ints=True)
+    pop_case(f"g{group}_resid_int", 1, group, 768, (203, 0, 0), SH, ints=True)
+    pop_case(f"g{group}_split", 0, group, 2048, (300, 100, 57), SH)
+    pop_case(f"g{group}_resid", 1, group, 6144, (129, 0, 0), SH)
+    pop_case(f"g{group}_swiglu", 2, group, 512, (301, 0, 0), ((1, 1), (2, 1), (1, 2), (4, 2), (2, 4), (4, 4), (1, 8), (4, 16)))
+    pop_case(f"g{group}_split_mb6_int", 0, group, 512, (130, 0, 0), ((4, 1),), MB=6, ints=True)
+    pop_case(f"g{group}_split_mb5", 0, group, 1024, (64, 64, 0), ((2, 2),), MB=5)
 
 # dense f32 matmul (the DeltaNet a/b projections: [value_heads, hidden])
 M, N, K = 6, 48, 320

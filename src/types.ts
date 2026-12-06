@@ -194,15 +194,32 @@ export interface EngineOptions {
    *  seed -> same tokens; cache reuse == full prefill). See `capabilities.kvCache` for what's
    *  active. Default `'f32'`. */
   kvCache?: 'f32' | 'f16' | 'q8'
-  /** Activation-compute precision for the decode matmuls (the 1-bit GEMVs that dominate decode).
-   *  `'f16'` reads activations as f16 and runs the per-block dot in f16 (2x ALU rate on
-   *  Apple/AMD/recent NVIDIA) with f32 accumulation; the residual stream and weights stay f32.
-   *  Like `kvCache: 'f16'` it needs the `shader-f16` adapter feature and the subgroup path, and
-   *  SILENTLY FALLS BACK to f32 without them, so it is safe to request unconditionally. Outputs
-   *  are not bit-identical to f32 (measured near-lossless by the GPU gate, q8-KV tier) but WITHIN
-   *  the mode decoding is exact and deterministic. Applies to decode only (prefill stays f32).
-   *  See `capabilities.activation` for what is active. Default `'f32'`. */
-  activation?: 'f32' | 'f16'
+  /** Activation precision of the decode matmuls (the weight-heavy GEMVs that dominate decode).
+   *  Prefill always runs f32.
+   *
+   *  `'int8'` (Ternary-Bonsai-2 models; their default): the input of every decode projection is
+   *  quantized to int8 per 32 values by the pass that produces it (the Hadamard rotation those
+   *  models already run), stored as bit planes, and the matmul becomes AND + popcount against
+   *  the ternary weights' own bit planes - about twice the decode speed of the float kernels
+   *  on Apple silicon, on every device (no adapter feature needed). The integer arithmetic is
+   *  exact; the int8 rounding is the only difference from f32, measured per model against the
+   *  float kernels (signal-to-noise per projection, KL divergence, top-1 agreement and
+   *  perplexity over 20k tokens, task checks: see the README). The engine verifies the path
+   *  against its float kernels once at load and checks every decoded token's logit, and falls
+   *  back to f32 for good if either check fails; `capabilities.activation` then reads `'f32'`.
+   *  Within the mode decoding is exact and deterministic (same seed -> same tokens; cache reuse
+   *  == full prefill). Ignored (f32) on 1-bit models.
+   *
+   *  `'f16'` (1-bit models): reads activations as f16 and runs the per-block dot in f16 (2x ALU
+   *  rate on Apple/AMD/recent NVIDIA) with f32 accumulation; the residual stream and weights
+   *  stay f32. It needs the `shader-f16` adapter feature and the subgroup path, and SILENTLY
+   *  FALLS BACK to f32 without them, so it is safe to request unconditionally. Not bit-identical
+   *  to f32 (measured near-lossless by the GPU gate, q8-KV tier). Ignored (f32) on ternary models.
+   *
+   *  `'f32'`: the float kernels, everywhere.
+   *
+   *  Default: `'int8'` for Ternary-Bonsai-2 models, `'f32'` otherwise. */
+  activation?: 'f32' | 'f16' | 'int8'
   /** What happens when a conversation outgrows `maxSeqLen`. `'error'` (default): generate
    *  throws, exactly as before. `'sinks'`: StreamingLLM-style rolling window - the first
    *  `sinkTokens` positions (attention sinks) plus the most recent window are kept and the
@@ -391,9 +408,11 @@ export interface EngineCapabilities {
   /** Active KV-cache storage precision ('f16' only when requested AND the adapter has shader-f16;
    *  'q8' whenever requested - it needs no adapter feature). */
   kvCache: 'f32' | 'f16' | 'q8'
-  /** Active activation-compute precision ('f16' only when requested AND the adapter has shader-f16
-   *  AND the subgroup path is in use; else 'f32'). */
-  activation: 'f32' | 'f16'
+  /** Active activation precision of the decode matmuls: 'int8' on a Ternary-Bonsai-2 model unless
+   *  'f32' was requested or the integer path failed one of its checks (it can change to 'f32'
+   *  during a run); 'f16' only when requested AND the adapter has shader-f16 AND the subgroup
+   *  path is in use; else 'f32'. */
+  activation: 'f32' | 'f16' | 'int8'
   /** How the kernels read the f16 weight scales: `true` = as a native f16 array (adapter has
    *  `shader-f16`), `false` = unpacked in core WGSL. Same values either way. */
   nativeF16Scales: boolean

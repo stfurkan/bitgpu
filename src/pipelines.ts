@@ -31,16 +31,39 @@ export interface KernelCfg {
   /** ternary weights (Ternary-Bonsai-2): compile the matmul_t2 family for `group` weights per scale */
   ternary: boolean
   group: number
+  /** integer decode for ternary weights (matmul_t2_pop), null = float decode */
+  pop: PopCfg | null
 }
+/** Integer decode setup: magnitude bit planes of the int8 activation, and the kernel shape
+ *  [outputs per thread group, threads per group] per use - keyed `<mode>:<input width>` (mode 0
+ *  split, 1 residual, 2 SwiGLU) or `head` - with `def` for any use not listed. */
+export interface PopCfg {
+  mb: number
+  def: [number, number]
+  shapes: Record<string, [number, number]>
+}
+/** The compiled name of matmul_t2_pop for a mode and shape. */
+export const popKernel = (mode: number, [rows, ks]: [number, number]): string => `matmul_t2_pop_m${mode}r${rows}k${ks}`
+/** A shape as the kernel accepts it for a mode: threads per group 1, 2, 4, 8 or 16, and weight
+ *  rows per thread (two per output in SwiGLU mode) at most 8 and at most 4 per thread of the
+ *  group (its workgroup memory). */
+export const popNorm = (mode: number, [rows, ks]: [number, number]): [number, number] => {
+  const k = Math.max(1, Math.min(16, 1 << Math.floor(Math.log2(Math.max(1, ks)))))
+  const per = mode === 2 ? 2 : 1
+  return [Math.max(1, Math.min(rows, Math.floor(8 / per), Math.floor((4 * k) / per))), k]
+}
+/** The shape a use runs with (see PopCfg). */
+export const popShape = (pop: PopCfg, mode: number, K: number, head: boolean): [number, number] => popNorm(mode, pop.shapes[head ? 'head' : `${mode}:${K}`] ?? pop.def)
+
 /** A pipeline to compile: kernel, pipeline constants, and the name it is looked up by when one
  *  kernel is compiled more than once with different constants. */
 export type KernelSpec = [name: string, constants?: Record<string, number>, as?: string]
 
 /** The pipelines to compile for this configuration, and the kernel names that depend on it. */
 export function planKernels(cfg: KernelCfg) {
-  const { A, useSG, sgMax, WG_NS, kv16, kv8, actF16, roll, ternary, group } = cfg
+  const { A, useSG, sgMax, WG_NS, kv16, kv8, actF16, roll, ternary, group, pop } = cfg
   const ROWS_MR = 4 // output rows per workgroup in the multi-row GEMV
-  const specs: KernelSpec[] = [...WGSLS.map((n): [string] => [n]), ['matmul_split_tiled'], ['matmul_resid_tiled'], ['argmax'], ['embed_gather'], ['embed_gather_batch'], ['sampler_penalty'], ['argmax_masked'], ['topk_scan'], ['topk_merge'], ['logsumexp'], ['sampler_sigma']]
+  const specs: KernelSpec[] = [...WGSLS.map((n): [string] => [n]), ['matmul_split_tiled'], ['matmul_resid_tiled'], ['argmax_chunks'], ['argmax_pick'], ['embed_gather'], ['embed_gather_batch'], ['sampler_penalty'], ['argmax_masked'], ['topk_scan'], ['topk_merge'], ['logsumexp'], ['sampler_sigma'], ['quant32']]
   if (useSG) {
     for (const n of ['rmsnorm_sg', 'attention_sg', 'matmul_split_sg', 'rmsnorm_rope_sg']) specs.push([n, { SG: sgMax }])
     specs.push(['matmul_b1_sg', { SG: sgMax, ROWS: ROWS_MR }])
@@ -118,14 +141,27 @@ export function planKernels(cfg: KernelCfg) {
       for (const n of ['matmul_t2_split_wg', 'matmul_t2_swiglu_wg', 'matmul_t2_resid_wg']) specs.push([n, { ...G, WG: WG_NS }])
     }
     for (const n of ['hadamard', 'matmul_f32', 'gdn_regroup']) specs.push([n])
-    if (A.hadamard) specs.push(['hadamard_wg', { LN: hadamardThreads(A.hadamard.block_size), BSZ: A.hadamard.block_size }])
+    if (A.hadamard) specs.push(['hadamard_wg', { LN: hadamardThreads(A.hadamard.block_size), BSZ: A.hadamard.block_size, MB: pop?.mb ?? 7 }])
+    if (pop) {
+      // one pipeline per (mode, shape) in use
+      const want = new Map<string, KernelSpec>()
+      const add = (mode: number, sh: [number, number]): void => {
+        const shape = popNorm(mode, sh)
+        want.set(popKernel(mode, shape), ['matmul_t2_pop', { ...G, MB: pop.mb, MODE: mode, ROWS: shape[0], KS: shape[1] }, popKernel(mode, shape)])
+      }
+      for (const mode of [0, 1, 2]) add(mode, pop.def)
+      for (const [key, sh] of Object.entries(pop.shapes)) add(key === 'head' ? 0 : Number(key.split(':')[0]), sh)
+      specs.push(...want.values())
+    }
   }
   return { specs, ROWS_MR, ATT, ROPE_K, COPY_KV }
 }
 
-/** Threads per workgroup of hadamard_wg for a block size: each owns block / threads elements, at
- *  most 16 (its register stage), and a workgroup is at most 256 threads. */
-export const hadamardThreads = (block: number): number => (block <= 2048 ? Math.min(128, block) : 256)
+/** Threads per workgroup of hadamard_wg for a block size: as many as a workgroup may hold (256).
+ *  Each owns block / threads elements (at most 16, its register stage); a GPU thread is slow in
+ *  series, so more threads with less work each is faster (M1, block 512: 1.65 ms per token of
+ *  rotation at 128 threads, 1.27 ms at 256). */
+export const hadamardThreads = (block: number): number => (globalThis as { __HAD_LN?: number }).__HAD_LN ?? Math.min(256, block)
 
 /** Compile every planned pipeline in parallel. `scaleF16`: read weight scales as a native f16 array. */
 export async function compilePipelines(device: GPUDevice, specs: KernelSpec[], scaleF16: boolean): Promise<Record<string, GPUComputePipeline>> {

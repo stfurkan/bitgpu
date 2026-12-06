@@ -20,9 +20,15 @@
 //       32 = gated attention output: multiply the input by sigmoid(gate), the gate read in place
 //            from the doubled q projection bound as `gamma`: [rows, W / hd heads, 2 hd], gate in
 //            the second half of each head (gate_sigmoid.wgsl after split_head.wgsl)
+//       64 = write the result quantized for the integer decode kernels instead of as f32: to
+//            yq, nothing to y. Per 32-element unit, q = round(v * QM / max|v|) with
+//            QM = 2^MB - 1, stored as bit planes - per 128 elements MB + 2 vec4<u32>, one word
+//            per unit: signs, magnitude bits from the most significant down, then the unit
+//            scales max|v| / QM as f32 bits (the layout matmul_t2_pop.wgsl reads)
 // Workgroup memory is 4 * BSZ bytes: exactly WebGPU's guaranteed 16 KB at BSZ = 4096.
 override LN: u32 = 128u;                  // threads per workgroup, a power of two, BSZ/16 <= LN <= BSZ
-override BSZ: u32 = 512u;                 // Hadamard block size
+override BSZ: u32 = 512u;                 // Hadamard block size, a multiple of 32
+override MB: u32 = 7u;                    // magnitude bit planes of the quantized output
 struct Params { rows: u32, W: u32, flags: u32, eps: f32, scale: f32, hd: u32, nk: u32, rep: u32 };
 
 @group(0) @binding(0) var<uniform> p: Params;
@@ -31,6 +37,7 @@ struct Params { rows: u32, W: u32, flags: u32, eps: f32, scale: f32, hd: u32, nk
 @group(0) @binding(3) var<storage, read> gamma: array<f32>;     // [W] norm weight (flag 4), or the gate source (flag 32)
 @group(0) @binding(4) var<storage, read_write> y: array<f32>;   // [rows, W]
 @group(0) @binding(5) var<storage, read_write> y2: array<f32>;  // [rows, W] (flag 8)
+@group(0) @binding(6) var<storage, read_write> yq: array<u32>;  // [rows, W/128, MB + 2, 4] (flag 64)
 var<workgroup> a: array<f32, BSZ>;
 
 @compute @workgroup_size(LN)
@@ -112,6 +119,32 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
       }
     }
     workgroupBarrier();
+  }
+  if ((p.flags & 64u) != 0u) {
+    // one thread per 32-element unit of the block: its largest magnitude, then its bit planes
+    let QM = (1u << MB) - 1u;
+    let STR = MB + 2u;
+    for (var u = t; u < BSZ / 32u; u = u + LN) {
+      var mx = 0.0;
+      for (var e = 0u; e < 32u; e = e + 1u) { mx = max(mx, abs(a[u * 32u + e])); }
+      let inv = select(0.0, f32(QM) / mx, mx > 0.0);
+      var sg = 0u;
+      var pl: array<u32, 8>;
+      for (var e = 0u; e < 32u; e = e + 1u) {
+        let v = a[u * 32u + e];
+        let q = min(u32(round(abs(v) * inv)), QM);
+        sg = sg | (select(0u, 1u, v < 0.0) << e);
+        for (var m = 0u; m < MB; m = m + 1u) { pl[m] = pl[m] | (((q >> (MB - 1u - m)) & 1u) << e); }
+      }
+      let gu = (rbase + blk * BSZ) / 32u + u;       // unit index over all rows
+      let o = (gu / 4u) * STR * 4u + (gu % 4u);
+      if (live) {
+        yq[o] = sg;
+        for (var m = 0u; m < MB; m = m + 1u) { yq[o + (m + 1u) * 4u] = pl[m]; }
+        yq[o + (MB + 1u) * 4u] = bitcast<u32>(mx * p.scale / f32(QM));
+      }
+    }
+    return;
   }
   for (var j = 0u; j < C; j = j + 1u) {
     let g = blk * BSZ + t + LN * j;

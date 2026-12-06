@@ -29,7 +29,7 @@ const paramBytes = (fields) => {
 }
 
 // runs entirely in the page (WebGPU context)
-const runKernel = async ({ src, pbytes, inputs, outLen, outLen2, outs, sg, dispatch, overrides }) => {
+const runKernel = async ({ src, pbytes, inputs, outLen, outLen2, outs, sg, dispatch, overrides, quant }) => {
   const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' })
   if (!adapter) return { err: 'no adapter' }
   // a subgroup kernel needs workgroup_size == the device's (uniform) subgroup size
@@ -82,7 +82,28 @@ const runKernel = async ({ src, pbytes, inputs, outLen, outLen2, outs, sg, dispa
   const out = []
   for (let i = 0; i < rbs.length; i++) {
     await rbs[i].mapAsync(GPUMapMode.READ)
-    out.push(...new Float32Array(rbs[i].getMappedRange().slice(0), 0, lens[i]))
+    const bytes = rbs[i].getMappedRange().slice(0)
+    if (quant && i === rbs.length - 1) {
+      // int8 bit planes -> the float values they stand for, plus what the kernel must guarantee:
+      // per 32-element unit the scale is max|v| / QM, so some element has |q| = QM (or all are 0)
+      const u = new Uint32Array(bytes), f = new Float32Array(bytes)
+      const STR = quant.mb + 2, QM = (1 << quant.mb) - 1
+      let peak = true
+      for (let unit = 0; unit < (lens[i] / (STR * 4)) * 4; unit++) {
+        const o = (unit >> 2) * STR * 4 + (unit & 3)
+        let top = 0
+        for (let e = 0; e < 32; e++) {
+          let q = 0
+          for (let m = 0; m < quant.mb; m++) q = q * 2 + ((u[o + (m + 1) * 4] >>> e) & 1)
+          top = Math.max(top, q)
+          out.push(((u[o] >>> e) & 1 ? -q : q) * f[o + (quant.mb + 1) * 4])
+        }
+        if (top !== QM && top !== 0) peak = false
+      }
+      if (!peak) return { err: 'a quantized unit does not use its full range (scale is not max|v| / QM)' }
+      continue
+    }
+    out.push(...new Float32Array(bytes, 0, lens[i]))
   }
   const oom = await device.popErrorScope()
   const val = await device.popErrorScope()
@@ -102,6 +123,8 @@ const browser = await chromium.launch({
   args: ['--enable-unsafe-webgpu', '--enable-gpu', '--use-angle=metal'],
 })
 let fails = 0
+const outByName = new Map() // sameAs: outputs that must be bit-identical between two cases
+const sameAs = []
 try {
   const page = await browser.newPage()
   page.on('console', (m) => { if (m.type() === 'error') console.log('  [page error]', m.text()) })
@@ -111,20 +134,40 @@ try {
     const c = JSON.parse(readFileSync(join(casesDir, f), 'utf8'))
     const src = readFileSync(join(REPO, 'shaders', c.shader), 'utf8')
     const { out, err, skip } = await page.evaluate(runKernel, {
-      src, pbytes: paramBytes(c.params), inputs: c.inputs, outLen: c.outLen, outLen2: c.outLen2, outs: c.outs, sg: c.sg, dispatch: c.dispatch, overrides: c.overrides,
+      src, pbytes: paramBytes(c.params), inputs: c.inputs, outLen: c.outLen, outLen2: c.outLen2, outs: c.outs, sg: c.sg, dispatch: c.dispatch, overrides: c.overrides, quant: c.quant,
     })
     if (skip) { console.log(`  [SKIP] ${c.name.padEnd(22)} ${skip} on this adapter`); continue }
     if (err || !out) { console.log(`  [FAIL] ${c.name}: ${err}`); fails++; continue }
+    if (c.shader === 'matmul_t2_pop.wgsl') outByName.set(c.name, new Float32Array(out))
+    if (c.sameAs) sameAs.push([c.name, c.sameAs])
     let mad = 0, dot = 0, na = 0, nb = 0
     for (let i = 0; i < c.expected.length; i++) {
       mad = Math.max(mad, Math.abs(out[i] - c.expected[i]))
       dot += out[i] * c.expected[i]; na += out[i] * out[i]; nb += c.expected[i] * c.expected[i]
     }
     const cos = dot / (Math.sqrt(na) * Math.sqrt(nb) + 1e-9)
-    const ok = mad < 2e-3 && cos > 0.99999
-    console.log(`  [${ok ? 'PASS' : 'FAIL'}] ${c.name.padEnd(22)} max|Δ|=${mad.toExponential(2)} cos=${cos.toFixed(6)} (n=${c.expected.length})`)
+    // exact: integer-valued results that must match bit for bit. quant: int8 bit planes, each
+    // value within half a quantization step of the float result (a step is at most max|v| / QM
+    // of its unit; bounded here by the largest expected magnitude)
+    let ok = mad < 2e-3 && cos > 0.99999
+    if (c.exact) ok = mad === 0
+    if (c.quant) {
+      let peak = 0
+      for (const v of c.expected) peak = Math.max(peak, Math.abs(v))
+      ok = mad <= (0.5 * peak) / ((1 << c.quant.mb) - 1) + 1e-5 && cos > 0.9995
+    }
+    console.log(`  [${ok ? 'PASS' : 'FAIL'}] ${c.name.padEnd(22)} max|Δ|=${mad.toExponential(2)} cos=${cos.toFixed(6)} (n=${c.expected.length})${c.exact ? ' exact' : ''}`)
     if (!ok) fails++
   }
+  // the integer decode kernel's result must not depend on its shape: bit-identical outputs
+  let sameBad = 0
+  for (const [name, ref] of sameAs) {
+    const a = outByName.get(name), b = outByName.get(ref)
+    const ua = new Uint32Array(a.buffer), ub = new Uint32Array(b.buffer)
+    if (!a || !b || ua.length !== ub.length || ua.some((v, i) => v !== ub[i])) { console.log(`  [FAIL] ${name}: not bit-identical to ${ref}`); sameBad++ }
+  }
+  if (sameAs.length) console.log(`  [${sameBad ? 'FAIL' : 'PASS'}] matmul_t2_pop: ${sameAs.length} shape cases bit-identical to the first shape of their inputs`)
+  fails += sameBad
 } catch (e) {
   await browser.close()
   server.close()
@@ -279,13 +322,13 @@ console.log('\ngenerated variants vs base kernel')
 //    equals) - on logits with many exact ties (the candidate list overflows: the full-vocabulary
 //    path), banned (-inf) entries, chunks that do not divide the vocabulary, a vocabulary with
 //    fewer finite logits than K or fewer chunks than K, and K from 1 to 64.
-const runTopK = async ({ scanSrc, mergeSrc, roundsSrc, cases }) => {
+const runTopK = async ({ scanSrc, mergeSrc, roundsSrc, chunksSrc, pickSrc, cases }) => {
   const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' })
   const device = await adapter.requestDevice()
   device.pushErrorScope('validation')
   const U = GPUBufferUsage
   const mk = (code) => device.createComputePipeline({ layout: 'auto', compute: { module: device.createShaderModule({ code }), entryPoint: 'main' } })
-  const pScan = mk(scanSrc), pMerge = mk(mergeSrc), pRounds = mk(roundsSrc)
+  const pScan = mk(scanSrc), pMerge = mk(mergeSrc), pRounds = mk(roundsSrc), pChunks = mk(chunksSrc), pPick = mk(pickSrc)
   const uni = (a) => { const b = device.createBuffer({ size: 32, usage: U.UNIFORM | U.COPY_DST }); device.queue.writeBuffer(b, 0, new Uint32Array(a)); return b }
   const sto = (n) => device.createBuffer({ size: Math.max(n, 1) * 4, usage: U.STORAGE | U.COPY_SRC | U.COPY_DST })
   const bind = (p, bufs) => device.createBindGroup({ layout: p.getBindGroupLayout(0), entries: bufs.map((buffer, binding) => ({ binding, resource: { buffer } })) })
@@ -304,6 +347,7 @@ const runTopK = async ({ scanSrc, mergeSrc, roundsSrc, cases }) => {
     const lg = new Float32Array(N)
     for (let i = 0; i < N; i++) lg[i] = kind === 'ties' ? Math.floor(rnd() * 9) - 4 : (rnd() - 0.5) * 30
     if (kind === 'bans') for (let i = 0; i < N; i++) if (rnd() < 0.3) lg[i] = -Infinity
+    if (kind === 'none') lg.fill(-Infinity)
     if (kind === 'sparse') { for (let i = 0; i < N; i++) if (i % Math.ceil(N / (K - 3)) !== 0) lg[i] = -Infinity }
     const lgBuf = sto(N); device.queue.writeBuffer(lgBuf, 0, lg)
     const chunks = Math.ceil(N / C), CAP = cap ?? 1024
@@ -315,6 +359,10 @@ const runTopK = async ({ scanSrc, mergeSrc, roundsSrc, cases }) => {
     pass.setPipeline(pMerge); pass.setBindGroup(0, bind(pMerge, [uni([0, K, chunks, 2]), lI, lV, cMax, cnt, tI, tV])); pass.dispatchWorkgroups(1)
     pass.setPipeline(pScan); pass.setBindGroup(0, bind(pScan, [uni([N, K, C, 1, CAP, 0, 0, 0]), lgBuf, tV, cMax, cnt, lI, lV])); pass.dispatchWorkgroups(wgs)
     pass.setPipeline(pMerge); pass.setBindGroup(0, bind(pMerge, [uni([CAP, K, N, 1]), lI, lV, lgBuf, cnt, cI, cV])); pass.dispatchWorkgroups(1)
+    // the greedy argmax pair (argmax_chunks + argmax_pick): token and its logit
+    const aC = 64, aChunks = Math.ceil(N / aC), aMax = sto(aChunks), aTok = sto(4), aVal = sto(4)
+    pass.setPipeline(pChunks); pass.setBindGroup(0, bind(pChunks, [uni([N, aC, 0, 0]), lgBuf, aMax])); pass.dispatchWorkgroups(Math.ceil(aChunks / 64))
+    pass.setPipeline(pPick); pass.setBindGroup(0, bind(pPick, [uni([N, aChunks, aC, 2]), lgBuf, aMax, aTok, aVal])); pass.dispatchWorkgroups(1)
     for (let r = 0; r < K; r++) { pass.setPipeline(pRounds); pass.setBindGroup(0, bind(pRounds, [uni([N, r, 0, 0]), lgBuf, rI, rV])); pass.dispatchWorkgroups(1) }
     pass.end()
     device.queue.submit([enc.finish()])
@@ -329,14 +377,15 @@ const runTopK = async ({ scanSrc, mergeSrc, roundsSrc, cases }) => {
     // argmax_masked repeats its round-0 pick once the finite logits run out; only the CPU order
     // defines that case
     const listed = (await read(cnt, 1))[0]
-    out.push({ name, vsCpu: same(got, cpu), vsRounds: kind === 'sparse' ? null : same(got, rounds), listed, over: listed > CAP })
-    for (const b of [lgBuf, cMax, tI, tV, cnt, lI, lV, cI, cV, rI, rV]) b.destroy()
+    const amax = (await read(aTok, 4))[2] === cpuI[0] && (await read(aVal, 4))[2] === new Uint32Array(cpuV.buffer)[0]
+    out.push({ name, vsCpu: same(got, cpu), vsRounds: kind === 'sparse' || kind === 'none' ? null : same(got, rounds), listed, over: listed > CAP, amax })
+    for (const b of [lgBuf, cMax, tI, tV, cnt, lI, lV, cI, cV, rI, rV, aMax, aTok, aVal]) b.destroy()
   }
   const val = await device.popErrorScope()
   device.destroy()
   return { out, err: val && val.message }
 }
-console.log('\ntop-K (topk_scan + topk_merge) vs argmax_masked rounds and a CPU sort')
+console.log('\ntop-K (topk_scan + topk_merge) and greedy argmax (argmax_chunks + argmax_pick) vs argmax_masked rounds and a CPU sort')
 {
   const page = await browser.newPage()
   page.on('console', (m) => { if (m.type() === 'error') console.log('  [page error]', m.text()) })
@@ -347,14 +396,15 @@ console.log('\ntop-K (topk_scan + topk_merge) vs argmax_masked rounds and a CPU 
   for (const kind of ['random', 'ties', 'bans', 'sparse'])
     for (const [N, K, C] of [[248320, 20, 64], [151669, 20, 64], [151669, 32, 64], [248320, 64, 64], [5000, 1, 64], [5000, 7, 333], [300, 20, 64], [70, 40, 16]])
       if (kind !== 'sparse' || K > 3) cases.push({ name: `${kind} N=${N} K=${K} C=${C}`, N, K, C, kind, seed: seed++ })
+  cases.push({ name: 'no finite logit N=5000 K=5', N: 5000, K: 5, C: 64, kind: 'none', seed: seed++ })
   cases.push({ name: 'random N=248320 K=20, list capacity 8', N: 248320, K: 20, C: 64, kind: 'random', seed: seed++, cap: 8 }) // forced overflow
   const src = (n) => readFileSync(join(REPO, 'shaders', `${n}.wgsl`), 'utf8')
-  const r = await page.evaluate(runTopK, { scanSrc: src('topk_scan'), mergeSrc: src('topk_merge'), roundsSrc: src('argmax_masked'), cases })
+  const r = await page.evaluate(runTopK, { scanSrc: src('topk_scan'), mergeSrc: src('topk_merge'), roundsSrc: src('argmax_masked'), chunksSrc: src('argmax_chunks'), pickSrc: src('argmax_pick'), cases })
   if (r.err) { console.log(`  [FAIL] validation: ${r.err}`); fails++ }
   for (const c of r.out) {
-    const ok = c.vsCpu && c.vsRounds !== false
+    const ok = c.vsCpu && c.vsRounds !== false && c.amax
     if (!ok) fails++
-    console.log(`  [${ok ? 'PASS' : 'FAIL'}] ${c.name.padEnd(40)} == CPU sort: ${c.vsCpu}${c.vsRounds === null ? '' : `, == argmax_masked rounds: ${c.vsRounds}`} (${c.listed} candidates${c.over ? ': overflow, full-vocabulary path' : ''})`)
+    console.log(`  [${ok ? 'PASS' : 'FAIL'}] ${c.name.padEnd(40)} == CPU sort: ${c.vsCpu}${c.vsRounds === null ? '' : `, == argmax_masked rounds: ${c.vsRounds}`} (${c.listed} candidates${c.over ? ': overflow, full-vocabulary path' : ''}); greedy argmax pair == top-1: ${c.amax}`)
   }
   await page.close()
 }
