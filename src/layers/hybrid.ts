@@ -81,8 +81,24 @@ export function createHybridLayer(env: LayerEnv) {
       hyRS[li] = [device.createBuffer({ size: rsSz, usage: S_ | CS | CD }), device.createBuffer({ size: rsSz, usage: S_ | CS | CD })]
       hyCS[li] = [device.createBuffer({ size: csSz, usage: S_ | CS | CD }), device.createBuffer({ size: csSz, usage: S_ | CS | CD })]
   }
-  /** Ping-pong state: RS/CS[li] = [half0, half1]; `par` is the half the next stack() call reads. */
-  const st = { RS: hyRS, CS: hyCS, par: 0 }
+  /** The recurrent state lives in a small set of buffers per linear layer (two to start with):
+   *  RS/CS[li][i]. A stack() call reads set `par` and writes set `wr` (when `wr` is -1: set 1 if
+   *  it read set 0, else set 0), then `par` becomes the set it wrote and `prev` the set it read.
+   *  A call of up to RECUR_FLUSH tokens (every decode step) leaves the set it read intact, so the
+   *  last decode step can be undone by going back to `prev`,
+   *  and the decode loop keeps the state of an earlier point alive by steering `wr` around it. */
+  const st = { RS: hyRS, CS: hyCS, par: 0, wr: -1, prev: 0 }
+  /** Make sure there are `n` state sets (decode checkpoints; see the greedy loop in the engine). */
+  const ensureSets = (n: number): void => {
+    for (const li of linearLayers) {
+      while (hyRS[li].length < n) {
+        hyRS[li].push(device.createBuffer({ size: rsSz, usage: S_ | CS | CD }))
+        hyCS[li].push(device.createBuffer({ size: csSz, usage: S_ | CS | CD }))
+      }
+    }
+  }
+  /** The set the next stack() call writes. */
+  const writeSet = (): number => (st.wr >= 0 ? st.wr : st.par === 0 ? 1 : 0)
 
   // qwen3_5 hybrid layer: a gated-DeltaNet (linear) or gated-attention (full) token mixer, then the
   // SwiGLU MLP. This is the forward()/prefill path - the recurrent scan and causal conv run over the
@@ -91,7 +107,8 @@ export function createHybridLayer(env: LayerEnv) {
   function hybridLayer(pass: GPUComputePassEncoder, li: number, h: GPUBuffer, S: number, posBase: number, cos: GPUBuffer, sin: GPUBuffer): GPUBuffer {
         const w = (r: string): GpuWeight => W[`layers.${li}.${r}`]
     const ls = posBase > 0 ? 1 : 0 // continue the recurrence unless this is a fresh segment
-    const par = st.par // ping-pong read/write halves; flipped once per stack() call
+    const par = st.par // the state set this call reads
+    const wrS = writeSet() // and the one it writes; stack() advances them once per call
     // f16-activation decode (activation:'f16'): the RMSNorm outputs feeding the 1-bit projection GEMVs
     // go f16 (the matmuls read f16, accumulate + output f32); the conv1d, DeltaNet recurrence and
     // attention stay f32, and the residual stream stays f32. Pays on packed-f16 GPUs (NVIDIA/AMD).
@@ -126,7 +143,7 @@ export function createHybridLayer(env: LayerEnv) {
       }
       const convd = actBuf(S * CONVDIM)
       const cvSt = (CONVK - 1) * CONVDIM
-      setup(pass, 'conv1d_causal', [['u', S], ['u', CONVDIM], ['u', CONVK], ['u', ls]], [mixed, w('linear.conv1d').buf!, hyCS[li][par]], [convd, hyCS[li][par ^ 1]])
+      setup(pass, 'conv1d_causal', [['u', S], ['u', CONVDIM], ['u', CONVK], ['u', ls]], [mixed, w('linear.conv1d').buf!, hyCS[li][par]], [convd, hyCS[li][wrS]])
       {
         const [gx, gy] = grid2d(Math.ceil((S * CONVDIM + cvSt) / 64))
         pass.dispatchWorkgroups(gx, gy, 1)
@@ -152,7 +169,7 @@ export function createHybridLayer(env: LayerEnv) {
       const core = actBuf(S * VALDIM)
       if (recur1) {
         // reads q | k | v in place from the conv output
-        setup(pass, 'deltanet_recur1', [['u', NV], ['u', DKV], ['u', DKV], ['u', NK], ['u', ls], ['u', 0], ['u', 0], ['u', 0]], [convd, gb, hyRS[li][par]], [core, hyRS[li][par ^ 1]])
+        setup(pass, 'deltanet_recur1', [['u', NV], ['u', DKV], ['u', DKV], ['u', NK], ['u', ls], ['u', 0], ['u', 0], ['u', 0]], [convd, gb, hyRS[li][par]], [core, hyRS[li][wrS]])
         pass.dispatchWorkgroups(NV * (DKV / 32))
       } else {
         // The scan: deltanet_scan over keys and queries normalized up front (deltanet_qk_norm),
@@ -180,7 +197,7 @@ export function createHybridLayer(env: LayerEnv) {
         // The scan is sub-chunked so the running state flushes through the f32 state buffers every
         // <=RECUR_FLUSH tokens (the precision cadence the 27B needs - see RECUR_FLUSH). Chunks chain
         // through the two ping-pong halves; the chunk count is forced ODD (an 8-token first chunk
-        // when needed) so the final state always lands in par^1, which the rest of the engine
+        // when needed) so the final state always lands in the write set, which the rest of the engine
         // (stack's hyPar flip, snapshots) assumes. S <= RECUR_FLUSH (decode, short prefills) stays
         // the identical single dispatch it always was.
         {
@@ -189,8 +206,8 @@ export function createHybridLayer(env: LayerEnv) {
           for (let r = S - sizes.reduce((a, b) => a + b, 0); r > 0; r -= RECUR_FLUSH) sizes.push(Math.min(r, RECUR_FLUSH))
           let off = 0
           for (let c = 0; c < sizes.length; c++) {
-            const cin = hyRS[li][par ^ (c & 1)] //          c=0 reads par, then alternate
-            const cout = hyRS[li][par ^ ((c & 1) ^ 1)] //   c=0 writes par^1; odd count ends at par^1
+            const cin = hyRS[li][c & 1 ? wrS : par] //   c=0 reads the read set, then alternate
+            const cout = hyRS[li][c & 1 ? par : wrS] //  c=0 writes the write set; an odd count ends there
             if (kqn) {
               setup(pass, 'deltanet_scan', [['u', sizes[c]], ['u', NV], ['u', DKV], ['u', DKV], ['u', NK], ['u', S * NV], ['u', c === 0 ? ls : 1], ['u', off], ['u', CONVDIM], ['u', 2 * KEYDIM], ['u', 0], ['u', 0]], [kqn, convd, gb, cin], [core, cout])
               pass.dispatchWorkgroups(NV * (DKV / 32))
@@ -278,5 +295,5 @@ export function createHybridLayer(env: LayerEnv) {
     return hn
   }
   const layer: LayerFn = hybridLayer
-  return { layer, st, linearLayers, rsSz, csSz }
+  return { layer, st, linearLayers, rsSz, csSz, ensureSets, writeSet }
 }

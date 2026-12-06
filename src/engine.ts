@@ -49,6 +49,9 @@ interface RawGenResult {
   /** The sampler RNG as it stands after this call - promptLookup:'auto' hands it to the plain
    *  continuation so the draw stream continues exactly where the probation left off. */
   rng?: MT19937
+  /** Hybrid backbone: the turn stopped before emitting anything, so the recurrent state holds the
+   *  prompt's last token (see rebuildState). */
+  stale?: boolean
   /** Per-emitted-token logprob records (sampled path only, when GenerateOptions.logprobs set). */
   lp?: TokenLogprobs[]
   /** True GPU time per decoded token (ms), from timestamp-query - populated only by profileDecode
@@ -324,6 +327,13 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   // window rolls (fullHistory keeps the whole conversation for penalties/PLD; the cache holds
   // sinks + recent). Maintained by the decode loops; meaningless while overflow is 'error'.
   let cacheLen = 0
+  // Hybrid backbone only. The recurrent state must hold every history token EXCEPT the last (the
+  // next turn re-feeds it, and feeding a token twice corrupts the recurrence). A turn that stops
+  // on its very first token leaves the prompt's last token in the state, with no earlier state to
+  // go back to (the prefill ran it as part of a segment). `staleFor` then names the history array
+  // this is true for; the next reuse turn, or a snapshot, rebuilds the state first. Anything that
+  // starts a new conversation installs a new history array, which clears it by itself.
+  let staleFor: number[] | null = null
   const resetCache = (): void => {
     fullHistory = []
     cacheLen = 0
@@ -628,7 +638,13 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
         if (inH !== h && inH !== layer0) arenaFree(inH) //   the hidden this layer just consumed
       }
     }
-    if (hybrid) hybrid.st.par ^= 1 // advance the recurrent/conv ping-pong for the next segment or decode token
+    if (hybrid) {
+      // advance the recurrent/conv state: what this call wrote is what the next one reads
+      const wr = hybrid.writeSet()
+      hybrid.st.prev = hybrid.st.par
+      hybrid.st.par = wr
+      hybrid.st.wr = -1
+    }
     const fn = actBuf(S * Hd)
     rms(pass, cur, FINAL_NORM, S, Hd, fn)
     pass.end()
@@ -774,6 +790,8 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
     const tokBuf = device.createBuffer({ size: Math.max(1, nTokens) * 4, usage: S_ | CS }) // GPU-resident token ids
     const embG = device.createBuffer({ size: Hd * 4, usage: S_ | CS | CD }) // GPU embedding of the current token (lives across the whole call)
     const lg = device.createBuffer({ size: vocab * 4, usage: S_ | CS })
+    const rbFree: GPUBuffer[] = [] // token readback buffers: idle, and every one created (for cleanup)
+    const rbAll: GPUBuffer[] = []
     rt.transients = [] // track prefill scratch so it can be destroyed once the prefill completes
     try {
       const t0 = performance.now()
@@ -816,40 +834,116 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
       // chained steps of a large model on a slow device are one multi-second submission.
       const budgetMs = submitBudgetMs()
       let chain = budgetMs > 0 ? 1 : syncN
-      while (total < nTokens && !stopped) {
-        if (ctl?.signal?.aborted) break
-        const batch = Math.min(chain, nTokens - total)
-        slot = evictFor(slot, batch) // sink mode: roll the window before the batch needs the room
+      const stale = stopped && !!hybrid // the prompt's last token is in the recurrent state (see rebuildState)
+      // Batches are PIPELINED: the next batch is encoded and submitted before the previous one's
+      // tokens have been read back, so the GPU does not sit idle through the readback round trip
+      // (about 2-3 ms per token on an M1 at four steps per batch). This needs nothing from the
+      // CPU: the token a step feeds is gathered on the GPU from tokBuf. The price is that a stop
+      // token or an abort is noticed with later steps already run, so the loop can TRUNCATE:
+      //   - the KV cache needs nothing (rows past the cut are overwritten before they are read);
+      //   - the hybrid backbone's recurrent state cannot be un-advanced, so every batch leaves the
+      //     state it started from untouched (its steps alternate between two OTHER state sets,
+      //     see hybrid.st) and a truncation goes back to that set and replays the steps before
+      //     the cut. This also fixes plain (unpipelined) greedy decode, where a stop token used
+      //     to leave the state advanced past the last emitted token.
+      // One batch in flight (the old behaviour, minus one round trip per batch) under a WebKit
+      // time budget, a rolling window (it evicts between batches) and GPU-timestamp profiling.
+      const pipeHook = (globalThis as { __DECODE_PIPE?: number }).__DECODE_PIPE
+      let PIPE = tsOn || budgetMs > 0 || roll ? 1 : Math.max(1, Math.min(2, pipeHook ?? 2))
+      // each batch in flight pins one more state set: stay unpipelined when that is a lot of memory (the 27B)
+      if (hybrid && PIPE > 1 && linearLayers.length * (rsSz + csSz) > 128 * 1048576) PIPE = 1
+      if (hybrid) hybrid.ensureSets(PIPE + 2)
+      interface Flight { total0: number; n: number; slot0: number; ck: number; toks: Promise<{ out: Uint32Array; dt: number }> }
+      const flights: Flight[] = []
+      let sched = total // decode positions scheduled (submitted)
+      let schedSlot = slot
+      // one decode step into `enc`: feed token idxOut-1 at cache position pos; with `head`, write token idxOut
+      const step = (enc: GPUCommandEncoder, idxOut: number, pos: number, head: boolean, tsFirst = false, tsLast = false): void => {
+        // profiling: stamp the GPU clock at the start of the batch's first pass and the end of its
+        // last pass -> the delta is the batch's true on-GPU decode time (shipping path: tsOn=false).
+        let pass = enc.beginComputePass(tsFirst ? { timestampWrites: { querySet: tsQ(), beginningOfPassWriteIndex: 0 } } : undefined)
+        gatherOne(pass, tokBuf, idxOut - 1, embG)
+        pass.end()
+        const r = stack(enc, embG, 1, pos)
+        if (!head) return
+        const last = actBuf(Hd)
+        enc.copyBufferToBuffer(r.fn, 0, last, 0, Hd * 4)
+        pass = enc.beginComputePass(tsLast ? { timestampWrites: { querySet: tsQ(), endOfPassWriteIndex: 1 } } : undefined)
+        lmHead(pass, last, 1, lg)
+        runN(pass, 'argmax', [['u', vocab], ['u', idxOut], ['u', 0], ['u', 0]], [lg], tokBuf, 1)
+        pass.end()
+      }
+      const submitBatch = (): void => {
+        const batch = Math.min(chain, nTokens - sched)
+        schedSlot = evictFor(schedSlot, batch) // sink mode: roll the window before the batch needs the room
         poolUse('decode') // reuse decode scratch + uniforms across batches; resets the slot indices
-        let t = performance.now()
+        const t = performance.now()
         const enc = device.createCommandEncoder()
+        // the state this batch starts from, and two sets that are neither it nor a pending batch's
+        const ck = hybrid ? hybrid.st.par : 0
+        const pair: number[] = []
+        if (hybrid) {
+          const keep = new Set([ck, ...flights.map((f) => f.ck)])
+          for (let i = 0; pair.length < 2; i++) if (!keep.has(i)) pair.push(i)
+        }
         for (let j = 0; j < batch; j++) {
-          const idxOut = total + j,
-            pos = slot + j
-          // profiling: stamp the GPU clock at the start of the batch's first pass and the end of its
-          // last pass -> the delta is the batch's true on-GPU decode time (shipping path: tsOn=false).
-          let pass = enc.beginComputePass(tsOn && j === 0 ? { timestampWrites: { querySet: tsQ(), beginningOfPassWriteIndex: 0 } } : undefined)
-          gatherOne(pass, tokBuf, idxOut - 1, embG)
-          pass.end()
-          const r = stack(enc, embG, 1, pos)
-          const last = actBuf(Hd)
-          enc.copyBufferToBuffer(r.fn, 0, last, 0, Hd * 4)
-          pass = enc.beginComputePass(tsOn && j === batch - 1 ? { timestampWrites: { querySet: tsQ(), endOfPassWriteIndex: 1 } } : undefined)
-          lmHead(pass, last, 1, lg)
-          runN(pass, 'argmax', [['u', vocab], ['u', idxOut], ['u', 0], ['u', 0]], [lg], tokBuf, 1)
-          pass.end()
+          if (hybrid) hybrid.st.wr = pair[j & 1]
+          step(enc, sched + j, schedSlot + j, true, tsOn && j === 0, tsOn && j === batch - 1)
         }
         if (tsOn) {
           enc.resolveQuerySet(tsQ(), 0, 2, tsResolveBuf(), 0)
           enc.copyBufferToBuffer(tsResolveBuf(), 0, tsReadBuf(), 0, 16)
         }
+        // the batch's tokens ride back in the same submission (mapAsync waits for it)
+        const rb = rbFree.pop() ?? device.createBuffer({ size: syncN * 4, usage: GPUBufferUsage.MAP_READ | CD })
+        if (!rbAll.includes(rb)) rbAll.push(rb)
+        enc.copyBufferToBuffer(tokBuf, sched * 4, rb, 0, batch * 4)
         device.queue.submit([enc.finish()])
         recMs += performance.now() - t
-        t = performance.now()
-        await device.queue.onSubmittedWorkDone()
-        const dtGpu = performance.now() - t
-        gpuMs += dtGpu
-        if (budgetMs > 0) chain = Math.max(1, Math.min(syncN, Math.floor(budgetMs / Math.max(1e-3, dtGpu / batch))))
+        const t2 = performance.now()
+        const toks = rb.mapAsync(GPUMapMode.READ, 0, batch * 4).then(() => {
+          const out = new Uint32Array(rb.getMappedRange(0, batch * 4).slice(0))
+          rb.unmap()
+          rbFree.push(rb)
+          return { out, dt: performance.now() - t2 }
+        })
+        flights.push({ total0: sched, n: batch, slot0: schedSlot, ck, toks })
+        sched += batch
+        schedSlot += batch
+      }
+      // Cut the run before step j of batch f: wait out everything submitted, rewind the hybrid
+      // state to the batch's start and replay its first j steps (no head: their tokens are known).
+      const truncate = async (f: Flight, j: number, pending: Flight[]): Promise<void> => {
+        await Promise.all(pending.map((x) => x.toks))
+        if (hybrid) {
+          hybrid.st.par = f.ck
+          hybrid.st.wr = -1
+          if (j > 0) {
+            poolUse('decode')
+            const enc = device.createCommandEncoder()
+            for (let jj = 0; jj < j; jj++) step(enc, f.total0 + jj, f.slot0 + jj, false)
+            device.queue.submit([enc.finish()])
+            await device.queue.onSubmittedWorkDone()
+          }
+        }
+        total = f.total0 + j
+        slot = f.slot0 + j
+      }
+      while (!stopped) {
+        const aborted = ctl?.signal?.aborted ?? false
+        while (!aborted && flights.length < PIPE && sched < nTokens) submitBatch()
+        if (flights.length === 0) break
+        if (aborted) {
+          // drop what is in flight: the tokens returned so far are exactly what the state holds
+          const pending = flights.splice(0)
+          await truncate(pending[0], 0, pending)
+          break
+        }
+        const f = flights.shift()!
+        let t = performance.now()
+        const { out, dt } = await f.toks
+        gpuMs += PIPE > 1 ? performance.now() - t : dt // pipelined: the wait for THIS batch, which overlaps the next one's run
+        if (budgetMs > 0) chain = Math.max(1, Math.min(syncN, Math.floor(budgetMs / Math.max(1e-3, dt / f.n))))
         if (tsOn) {
           await tsReadBuf().mapAsync(GPUMapMode.READ)
           const ticks = new BigUint64Array(tsReadBuf().getMappedRange())
@@ -857,22 +951,26 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
           tsReadBuf().unmap()
         }
         t = performance.now()
-        const toks = await readbackU32(tokBuf, total + batch)
-        rbMs += performance.now() - t
-        let fed = batch // slots that belong to the history (EOS discards the rest of the batch)
-        for (let j = 0; j < batch; j++) {
-          const tk = toks[total + j]
-          if (stopSet?.has(tk)) { stopped = true; fed = j; break } // EOS lands at the batch boundary (greedy)
+        let j = 0
+        for (; j < f.n; j++) {
+          const tk = out[j]
+          if (stopSet?.has(tk)) { stopped = true; break } // a stop token is never emitted
           gen.push(tk)
           ctl?.onToken?.(tk)
         }
-        total += batch
-        slot += fed
+        rbMs += performance.now() - t
+        if (stopped) {
+          // step j fed the last emitted token to produce the stop token: the state must end before it
+          await truncate(f, j, flights.splice(0))
+          break
+        }
+        total = f.total0 + f.n
+        slot = f.slot0 + f.n
       }
       cacheLen = slot // sink-mode bookkeeping: the last history token's (re-feed) slot
       const decodeMs = performance.now() - t1,
         nd = Math.max(1, gen.length - 1)
-      return { prefillMs, decodeMs, tokPerSec: nd / (decodeMs / 1000), tokens: gen, firstArgmax: firstTok, recMs: recMs / nd, gpuMs: gpuMs / nd, rbMs: rbMs / nd, tsMs: tsOn ? tsNs / 1e6 / nd : 0 }
+      return { prefillMs, decodeMs, tokPerSec: nd / (decodeMs / 1000), tokens: gen, firstArgmax: firstTok, recMs: recMs / nd, gpuMs: gpuMs / nd, rbMs: rbMs / nd, tsMs: tsOn ? tsNs / 1e6 / nd : 0, stale }
     } finally {
       // Restore the shared flags even when a step throws (a stuck active pool would corrupt every
       // later call), and release this call's GPU scratch instead of waiting on GC.
@@ -883,6 +981,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
       tokBuf.destroy()
       embG.destroy()
       lg.destroy()
+      for (const b of rbAll) b.destroy()
     }
   }
 
@@ -1120,6 +1219,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
 
       const gen: number[] = []
       let stopped = stopSet?.has(firstTok) ?? false
+      const stale = stopped && !!hybrid // the prompt's last token is in the recurrent state (see rebuildState)
       if (!stopped) {
         gen.push(firstTok) // a stop token is never emitted or recorded, even at position 0
         history.push(firstTok)
@@ -1165,7 +1265,14 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
         const tk = await chooseToken(ci, cv)
         rbMs += performance.now() - t
         total += 1
-        if (stopSet?.has(tk)) { stopped = true; break } // EOS: stop without emitting the stop token
+        if (stopSet?.has(tk)) {
+          // EOS: stop without emitting the stop token. This step fed the last emitted token to get
+          // here; the next turn re-feeds it, so the hybrid's recurrent state goes back one step
+          // (the set the step read is intact). K/V needs nothing: the re-feed rewrites the row.
+          if (hybrid) hybrid.st.par = hybrid.st.prev
+          stopped = true
+          break
+        }
         gen.push(tk)
         history.push(tk)
         recordLp(ci, cv, lse)
@@ -1176,7 +1283,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
       cacheLen = slot // sink-mode bookkeeping (filled slots; the last emitted token is unfed)
       const decodeMs = performance.now() - t1
       const nd = Math.max(1, gen.length - 1)
-      return { prefillMs, decodeMs, tokPerSec: nd / (decodeMs / 1000), tokens: gen, firstArgmax: firstTok, recMs: recMs / nd, gpuMs: gpuMs / nd, rbMs: rbMs / nd, rng, ...(lpOut ? { lp: lpOut } : {}) }
+      return { prefillMs, decodeMs, tokPerSec: nd / (decodeMs / 1000), tokens: gen, firstArgmax: firstTok, recMs: recMs / nd, gpuMs: gpuMs / nd, rbMs: rbMs / nd, rng, stale, ...(lpOut ? { lp: lpOut } : {}) }
     } finally {
       // Restore the shared flags even when a step throws, and release this call's GPU buffers.
       poolUse(null)
@@ -1593,6 +1700,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
     if (A.hybrid && genOpts.promptLookup && genOpts.promptLookup !== 'auto')
       throw new Error("bitgpu: promptLookup is not supported on the qwen3_5 hybrid backbone (rejected drafts would corrupt the linear-attention recurrent state); use promptLookup: 'auto' or omit it")
     const reuse = (genOpts.reuseCache ?? false) && fullHistory.length > 0
+    if (reuse && staleFor === fullHistory) await rebuildState()
     if (genOpts.signal?.aborted) {
       // aborted before any work: don't touch fullHistory (the cache still matches it)
       return { tokens: [], prefillMs: 0, decodeMs: 0, tokensPerSecond: 0, timing: { recordMs: 0, gpuMs: 0, readbackMs: 0 } }
@@ -1717,6 +1825,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
         r = await generateImpl(prefillTokens, posBase, maxTokens, null, SYNC_N, { stopTokens: genOpts.stopTokens, onToken: genOpts.onToken, signal: genOpts.signal })
         hist.push(...r.tokens) // greedy doesn't touch history; record the generated tokens for the next turn
       }
+      if (r.stale) staleFor = hist
       return {
         tokens: r.tokens,
         prefillMs: r.prefillMs,
@@ -1783,8 +1892,29 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   const snapshotBytes = (len: number): number =>
     (A.hybrid ? kvLayers.length : A.layers) * 2 * len * (kvRowBytes + scRowBytes) + linearLayers.length * (rsSz + csSz)
 
+  // Re-run the conversation up to (not including) its last token, from position 0: the exact
+  // state a reuse turn or a snapshot expects. Only after a turn that stopped on its first token
+  // on the hybrid backbone (see staleFor), so the cost of a full prefill is paid rarely.
+  async function rebuildState(): Promise<void> {
+    const hist = fullHistory
+    staleFor = null
+    await ensureKvCapacity(hist.length)
+    rt.transients = []
+    try {
+      if (hist.length > 1) {
+        await runPrefill(hist.slice(0, -1), 0)
+        await device.queue.onSubmittedWorkDone()
+      }
+    } finally {
+      flushTransients()
+      rt.transients = null
+    }
+    cacheLen = hist.length - 1
+  }
+
   async function saveCache(opts?: { from?: number }): Promise<KvSnapshot | null> {
     if (fullHistory.length === 0) return null
+    if (staleFor === fullHistory) await rebuildState()
     const len = roll ? cacheLen : fullHistory.length - 1 // rolled cache: slots, not history
     // DELTA: exclude the first `base` cache positions (a shared prewarmed prefix). Each cache
     // position is a whole, independent K/V row (q8 block scales included), so slicing at any

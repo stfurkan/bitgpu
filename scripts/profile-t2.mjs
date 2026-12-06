@@ -12,6 +12,7 @@
 //            prefill   the same one-workgroup breakdown for a prefill
 //            prefill-without   prefill: cost of each part = full minus without it
 //            seq       every dispatch of one decode step, by kernel and size
+//            sampled   generate() tok/s: greedy vs the per-step sampler path
 //   PROFILE_GLOBALS='{"__HADAMARD2":true}' sets engine test hooks in the page (here: the older
 //   two-pass rotation kernel), for A/B runs of one build.
 //
@@ -143,6 +144,12 @@ try {
       let pf = 1e9
       for (let i = 0; i < 3; i++) { engine.resetCache(); pf = Math.min(pf, (await engine.generate(long.slice(0, PF), { maxTokens: 1 })).prefillMs) }
       log(`BENCH ${tag}: decode ${gpu.toFixed(2)} ms GPU, ${wall.toFixed(2)} ms wall (profile) | generate() ${gen.toFixed(1)} tok/s | ${dispPerTok} dispatches/token | prefill ${PF} tokens ${pf.toFixed(0)} ms = ${(1000 * PF / pf).toFixed(0)} tok/s | tokens ${same}/${fp.known_good.length}`)
+    }
+    if (mode === 'sampled') {
+      // generate() tok/s by decode path: plain greedy (GPU-resident, pipelined) and the per-step
+      // sampler path (top-K read back and picked on the CPU each token), with and without logprobs
+      const run = async (o) => { let best = 0; for (let i = 0; i < 3; i++) { engine.resetCache(); best = Math.max(best, (await engine.generate(ids, { maxTokens: 48, ...o })).tokensPerSecond) } return best }
+      log(`SAMPLED ${tag}: greedy ${(await run({})).toFixed(1)} tok/s | sampled (temperature 0.7, top-k 20, top-p 0.8, presence 1.5) ${(await run({ temperature: 0.7, topK: 20, topP: 0.8, presencePenalty: 1.5, penaltyLastN: 64, seed: 1 })).toFixed(1)} tok/s | + logprobs 5: ${(await run({ temperature: 0.7, topK: 20, topP: 0.8, presencePenalty: 1.5, penaltyLastN: 64, seed: 1, logprobs: 5 })).toFixed(1)} tok/s | top-k 1: ${(await run({ temperature: 0.7, topK: 1, seed: 1 })).toFixed(1)} tok/s`)
     }
     if (mode === 'without') {
       // cost of a part = full step minus the step with that part's dispatches not issued at all

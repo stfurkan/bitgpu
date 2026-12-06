@@ -342,6 +342,107 @@ try {
     same('q8 decode == q8 prefill', t.q8Gen, t.q8Ref)
     same("activation 'f16' falls back to f32 for ternary", [t.actMode, t.actGen], ['f32', t.gen])
   }
+  // ── where a turn ends: stop tokens, maxTokens, aborts ──
+  // The recurrent state must hold exactly the history minus its last token whenever a turn
+  // returns, however it ended: a later reuse turn, or a snapshot, continues from it. Greedy decode
+  // runs several steps per submission and pipelines submissions, so it has to rewind and replay;
+  // the per-step sampled path undoes one step; a turn that stops on its first token rebuilds.
+  // Every case below ends a turn some way and then requires a reuse turn to equal a cold prefill
+  // of the same conversation.
+  for (const name of ['synth-qwen35', 'synth-qwen35-pq2', 'synth-qwen35-ptq1', 'synth-qwen35-q2']) {
+    if (!existsSync(join(REPO, 'examples', `model-${name}`, 'manifest.json'))) { console.log(`  [FAIL] ${name}: not staged`); fail++; continue }
+    console.log(`\n===== turn endings: ${name} =====`)
+    const ids = JSON.parse(readFileSync(join(REPO, 'test-fixtures', `forward-${name}`, 'params.json'), 'utf8')).ids
+    const t = await page.evaluate(async ({ base, name, ids }) => {
+      try {
+        const { createEngine } = await import(`${base}/dist/index.js`)
+        const url = `${base}/examples/model-${name}`
+        const eq = (a, b) => JSON.stringify(a) === JSON.stringify(b)
+        const checks = []
+        const e = await createEngine({ modelUrl: url })
+        const prompt = ids.slice(0, 9), delta = ids.slice(2, 5)
+        const N = 14
+        const free = (await e.generate(prompt, { maxTokens: N })).tokens
+        const cold = async (hist) => { e.resetCache(); return (await e.generate([...hist, ...delta], { maxTokens: 6 })).tokens }
+        const cont = async () => (await e.generate(delta, { maxTokens: 6, reuseCache: true })).tokens
+        // unpipelined == pipelined
+        globalThis.__DECODE_PIPE = 1
+        e.resetCache()
+        const one = (await e.generate(prompt, { maxTokens: N })).tokens
+        delete globalThis.__DECODE_PIPE
+        checks.push(['greedy: pipelined batches == one batch at a time', eq(one, free), JSON.stringify(free)])
+        // maxTokens at every batch offset
+        let bad = []
+        for (let n = 1; n <= 10; n++) {
+          e.resetCache()
+          const g = (await e.generate(prompt, { maxTokens: n })).tokens
+          if (!eq(g, free.slice(0, n)) || !eq(await cont(), await cold([...prompt, ...g]))) bad.push(n)
+        }
+        checks.push(['greedy: maxTokens 1..10, then reuse == cold', bad.length === 0, bad.join(',')])
+        // a stop token at every position where the free run's token is new (0 = the very first token)
+        for (const [label, opts] of [['greedy', {}], ['greedy, one batch at a time', { pipe1: true }], ['sampled path', { temperature: 0.01, topK: 1, seed: 1 }]]) {
+          bad = []
+          const tried = []
+          for (let pos = 0; pos <= 10; pos++) {
+            if (free.indexOf(free[pos]) !== pos) continue
+            tried.push(pos)
+            const { pipe1, ...go } = opts
+            if (pipe1) globalThis.__DECODE_PIPE = 1
+            e.resetCache()
+            const g = (await e.generate(prompt, { maxTokens: N, stopTokens: [free[pos]], ...go })).tokens
+            const c = await cont()
+            delete globalThis.__DECODE_PIPE
+            if (!eq(g, free.slice(0, pos)) || !eq(c, await cold([...prompt, ...g]))) bad.push(pos)
+          }
+          checks.push([`${label}: stop token at positions ${tried.join(',')}, then reuse == cold`, bad.length === 0 && tried.length >= 4, `failed at ${bad.join(',') || '-'}`])
+        }
+        // a stop on the first token of a REUSE turn (the state rebuild), then another turn
+        {
+          e.resetCache()
+          const g1 = (await e.generate(prompt, { maxTokens: 5 })).tokens
+          const next = (await e.generate(delta, { maxTokens: 3, reuseCache: true })).tokens
+          e.resetCache()
+          await e.generate(prompt, { maxTokens: 5 })
+          const g2 = (await e.generate(delta, { maxTokens: 3, reuseCache: true, stopTokens: [next[0]] })).tokens
+          const c = (await e.generate(delta, { maxTokens: 6, reuseCache: true })).tokens
+          e.resetCache()
+          const want = (await e.generate([...prompt, ...g1, ...delta, ...delta], { maxTokens: 6 })).tokens
+          checks.push(['a reuse turn that stops on its first token, then reuse == cold', g2.length === 0 && eq(c, want), JSON.stringify([c, want])])
+        }
+        // aborts raised from onToken after k tokens: whatever was returned is what the state holds
+        bad = []
+        for (const k of [1, 2, 3, 4, 5, 6, 7, 9]) {
+          for (const go of [{}, { temperature: 0.01, topK: 1, seed: 1 }]) {
+            const ac = new AbortController()
+            let seen = 0
+            e.resetCache()
+            const g = (await e.generate(prompt, { maxTokens: N, signal: ac.signal, onToken: () => { if (++seen === k) ac.abort() }, ...go })).tokens
+            if (g.length < k || g.length > k + 8 || !eq(g, free.slice(0, g.length)) || !eq(await cont(), await cold([...prompt, ...g]))) bad.push(`${k}${go.seed ? 's' : ''}:${g.length}`)
+          }
+        }
+        checks.push(['abort after 1..9 tokens (greedy and sampled path), then reuse == cold', bad.length === 0, bad.join(' ')])
+        // snapshot taken after a stop-terminated turn (the state sits in a non-default set)
+        {
+          const pos = [3, 4, 5, 6, 7].find((q) => free.indexOf(free[q]) === q)
+          e.resetCache()
+          const g = (await e.generate(prompt, { maxTokens: N, stopTokens: [free[pos]] })).tokens
+          const snap = await e.saveCache()
+          const eR = await createEngine({ modelUrl: url })
+          await eR.restoreCache(snap)
+          const c = (await eR.generate(delta, { maxTokens: 6, reuseCache: true })).tokens
+          eR.dispose()
+          checks.push(['snapshot after a stop-terminated turn: restore + continue == cold', eq(c, await cold([...prompt, ...g])), JSON.stringify(c)])
+        }
+        e.dispose()
+        return { ok: true, checks }
+      } catch (e) { return { ok: false, error: String(e && e.stack || e) } }
+    }, { base: `http://127.0.0.1:${port}`, name, ids })
+    if (!t.ok) { console.log(`  [FAIL] ${name} threw: ${t.error}`); fail++; continue }
+    for (const [label, ok, detail] of t.checks) {
+      console.log(`  [${ok ? 'PASS' : 'FAIL'}] ${label}${ok ? '' : '  ' + detail}`)
+      if (!ok) fail++
+    }
+  }
 } finally {
   await browser.close(); server.close()
 }
