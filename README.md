@@ -159,6 +159,72 @@ Reach for `'q8'` to run a 4x longer window in the same VRAM (or the same window 
 GPUs); keep the default `'f32'` when bit-exact reproducibility is the point.
 `engine.capabilities.kvCache` reports what is actually active.
 
+### Integer decode (`activation: 'int8'`, the Ternary-Bonsai-2 default)
+
+Ternary-Bonsai-2 models decode with **integer arithmetic**. The input of every decode projection
+is rounded to int8 (one scale per 32 values) by the pass that produces it - the Hadamard rotation
+these models run anyway - and stored as bit planes; the matmul is then AND + popcount against
+the ternary weights' own bit planes, with one float multiply per 32 weights. On an M1 that is
+about twice the speed of the float kernels (which do one float multiply per weight):
+
+| M1, tok/s | float decode | integer decode |
+| --- | --- | --- |
+| Ternary-Bonsai-2 2B, Chrome, greedy | 36.0 | **74** |
+| Ternary-Bonsai-2 2B, Chrome, sampled chat (card settings) | 33.6 | **61** |
+| Ternary-Bonsai-2 4B, Chrome, greedy | 17.2 | **37** |
+| Ternary-Bonsai-2 4B, Chrome, sampled chat | 16.4 | **32** |
+| Ternary-Bonsai-2 2B, Safari 27.2, greedy | 22.5 | **31** |
+| Ternary-Bonsai-2 2B, Safari 27.2, sampled chat | 18.2 | **28** |
+
+(Float decode as it was before the integer path existed. The float kernels that remain as its
+fallback, and behind `activation: 'f32'`, are slower than that - 29 tok/s on the 2B in Chrome,
+16 in Safari - because the weights are now stored for the integer kernel.)
+
+It needs no adapter feature (no subgroups, no `shader-f16`): the same kernel runs everywhere, and
+on first load the engine times a few thread layouts of it on the model's own matrices and
+keeps the fastest for this GPU and browser in IndexedDB (`tune: false` skips that). Every
+layout computes the same values bit for bit, so tuning never changes a token. That first load
+on a device takes about a second longer (2.7 s instead of 1.7 s for the 2B from disk: the
+timing, the self-check below, and compiling the candidate layouts); later loads do not.
+
+The integer sums are exact. What differs from float decode is the int8 rounding of the
+activations, and it is measured, per model, against the float kernels on the same weights
+(`node scripts/quality-int8.mjs <tag>`: 20,440 teacher-forced positions of WikiText-2, then task
+checks, all greedy):
+
+| integer vs float decode | gate | 2B | 4B |
+| --- | --- | --- | --- |
+| signal-to-noise of every projection (worst) | >= 38 dB | 42.7 dB | 41.9 dB |
+| mean KL(float \|\| integer) | <= 0.002 | 0.00012 | 0.00013 |
+| same top-1 token | >= 98.5 % | 99.26 % | 99.34 % |
+| \|ln perplexity ratio\| | <= 0.005 | 0.00017 | 0.00011 |
+| multiple-choice answers that flip (200) | <= 1.5 % | 0 | 0 |
+| forced tool calls valid, and identical to float (20) | no worse than float | 20, 20 | 20, 20 |
+| JSON-schema replies valid, float vs integer (10) | no worse than float | 10 vs 10 | 10 vs 10 |
+| fact recalled from a long prompt (5) | no worse than float | 5 | 5 |
+
+The 9B has not had the 20k-token run (it does not fit this 8 GB machine without swapping); its
+gate measures the worst projection at 40.8 dB. In Chrome, greedy decode still reproduces
+llama.cpp's tokens on the gated prompt for all three models (48 of 48, on the M1 and on the
+hosted gate's GPU). That is not a guarantee: in Safari the same 2B prompt takes a different
+token at position 22 and then continues with the reference's next tokens.
+
+Two checks guard the path at run time, and either one drops the engine to the float kernels
+for good (`engine.capabilities.activation` then reads `'f32'`): at load, two decode steps must
+give the float kernels' logits up to the rounding; and every decoded token's logit is read back
+with the token and must be a finite, plausible number - if not, that step is redone in float
+and nothing of it is kept.
+
+What to know:
+
+- Prefill is float, as before: only the decode steps are integer. Within the mode decoding is
+  exact and deterministic (same seed, same tokens), but a token that was *decoded* leaves a
+  state that differs from the same token *prefilled* by the int8 rounding - so a `reuseCache`
+  turn is no longer guaranteed token-identical to a cold prefill of the same conversation
+  (float decode keeps that guarantee; in practice the two agree, as the table says).
+- `activation: 'f32'` turns it off. The 1-bit models stay on the float kernels: there are no
+  integer kernels for them yet.
+
 ### f16 activation-compute (`activation: 'f16'`)
 
 `activation: 'f16'` runs the decode matmuls with **f16 activations** (the 1-bit weights stay packed,
@@ -466,9 +532,9 @@ the same weights and produce the same logits:
 
 | packing | bits / weight | 2B file | load (2B, M1, from disk) | notes |
 |---|---|---|---|---|
-| `PQ2_0` | 2.125 | 517 MB | 1.7 s | the layout the kernels read: fastest load; the [committed manifests](models/) |
+| `PQ2_0` | 2.125 | 517 MB | 1.7 s | plain 2-bit codes: fastest load; the [committed manifests](models/) |
 | `Q2_0` | 2.25 | 547 MB | not measured | the type upstream llama.cpp reads |
-| `PTQ1_0` | 1.75 | 429 MB | 2.6 s | 17% fewer bytes to download; expanded to 2-bit codes while it streams |
+| `PTQ1_0` | 1.75 | 429 MB | 2.6 s | 17% fewer bytes to download; expanded to 2 bits per weight while it streams |
 
 So `PTQ1_0` wins a first visit on any ordinary connection (at 100 Mbit/s the 2B is ready in
 35 s instead of 42 s, the 4B in 75 s instead of 90 s) and costs about a second per later load
@@ -605,7 +671,13 @@ npm run test:27b                             # LIVE Bonsai-27B gate: streams the
 npm run stage:model -- t2-2b-gguf && npm run test:t2
                                              # Ternary-Bonsai-2 gate (also t2-4b-gguf, t2-9b-gguf as an argument): layer
                                              #   outputs and logits vs a numpy reference, greedy tokens vs llama.cpp, the
-                                             #   chat layer end to end, the PTQ1_0 packing bit-identical to PQ2_0
+                                             #   chat layer end to end, the PTQ1_0 packing bit-identical to PQ2_0,
+                                             #   integer decode engaged and within 38 dB of the float kernels
+node scripts/quality-int8.mjs t2-2b-gguf     # integer decode's quality gate on a real model (about 40 min on an M1 for
+                                             #   the 2B): per-projection SNR, then KL / top-1 / perplexity over 20k
+                                             #   teacher-forced tokens against the float kernels, then task checks.
+                                             #   Needs evaluation text (QUALITY_TEXT, see the script). Run it for a new
+                                             #   ternary model, or after changing the quantizer or the integer kernel.
 npm run test:safari                          # the real Safari via safaridriver: a long prompt on the real Bonsai-1.7B with
                                              #   default settings (WebKit kills GPU jobs that run 3 s - Chrome gates cannot
                                              #   see that). Needs Safari 26+ and "Allow remote automation". Local only (Safari

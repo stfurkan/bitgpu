@@ -90,9 +90,14 @@ A ternary model packs every projection, the embedding and the head as `"kind": "
 
 A 2-bit code `c` is the weight `c - 1` (weight `j` of a block in bits `2 * (j % 4)` of byte
 `j / 4`). The loader splits `q2_0` / `pq2_0` regions into a code buffer and a scale buffer as
-they stream, and expands `ptq1_0` to the same 2-bit codes, so the kernels see one layout (with a
-scale every 64 weights for `q2_0`, every 128 otherwise). Ternary tensors are only valid on the
-hybrid backbone.
+they stream, and expands `ptq1_0` to the same 2-bit codes, so every packing becomes one layout
+(with a scale every 64 weights for `q2_0`, every 128 otherwise). In VRAM the codes are then
+regrouped into two bit planes per 128 weights - four u32 words marking the `+1` weights (bit
+`j` of word `u` is weight `32u + j`), then four marking the `-1` weights - the same size as the
+codes: the float kernels read a weight as `(+1 bit) - (-1 bit)`, and the integer decode kernel
+ANDs whole words against activation bit planes. A ternary tensor's input width must be a
+multiple of 128, and the code `3` (a weight of `+2` scales, which no ternary file uses) is
+refused. Ternary tensors are only valid on the hybrid backbone.
 
 **Hadamard basis.** These models store their matrices rotated: the file holds `W_f` with
 `y = W_f . H(D * x)`, where `D` is a vector of +-1 signs and `H` the normalized Walsh-Hadamard

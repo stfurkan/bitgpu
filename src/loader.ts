@@ -22,8 +22,8 @@ export interface GpuWeight {
   /** 1-bit head dequant: a 0 bit is `lo`, a 1 bit is `hi` (see matmul_b1_sg.wgsl) */
   lo?: number
   hi?: number
-  /** ternary weights: `sign` holds 2-bit codes (a weight is (code - 1) * scale) and `nb` counts
-   *  scale groups of `group` weights per row */
+  /** ternary weights: `sign` holds the +1 / -1 bit planes (see ternaryPlanes in unpack.ts; a
+   *  weight is ((+1 bit) - (-1 bit)) * scale) and `nb` counts scale groups of `group` weights per row */
   ternary?: boolean
   group?: number
   /** the stored weight is in the Hadamard basis: its input activation is rotated first */
@@ -36,7 +36,7 @@ const PACK: Record<string, { group: number; bytes: number; bits: number }> = {
   q1_0: { group: 128, bytes: 18, bits: 1 }, //   [f16 scale][16 sign bytes]
   q2_0: { group: 64, bytes: 18, bits: 2 }, //    [f16 scale][16 code bytes]
   pq2_0: { group: 128, bytes: 34, bits: 2 }, //  [f16 scale][32 code bytes]
-  ptq1_0: { group: 128, bytes: 28, bits: 2 }, // [24 + 2 trit bytes][f16 scale], expanded to 2-bit codes at load
+  ptq1_0: { group: 128, bytes: 28, bits: 2 }, // [24 + 2 trit bytes][f16 scale], expanded to 2 bits per weight at load
 }
 
 /** The model's weight format: 1-bit or ternary, and how many weights share one scale. One
@@ -372,7 +372,8 @@ export function createWeightLoader(device: GPUDevice, manifest: Manifest, readRe
   // A packed tensor: ONE region of the data file streams BOTH of its GPU buffers. The split by
   // container lives in src/unpack.ts (block phase carries across chunks, which cut anywhere):
   // the scale bytes go to the scales sink unchanged (the kernels read them as packed f16, see
-  // scale_at in the matmul shaders) and the code bytes - sign bits, or 2-bit ternary codes -
+  // scale_at in the matmul shaders) and the code bytes - sign bits, or ternary codes (regrouped
+  // into bit planes on the way) -
   // feed the weight sink.
   const wirePacked = (t: ManifestTensor, codePush: Push, codeFinish: () => void, scalePush: Push, scaleFinish: () => void): void => {
     const region = t.region!
@@ -387,7 +388,7 @@ export function createWeightLoader(device: GPUDevice, manifest: Manifest, readRe
   for (const [name, t] of Object.entries(T)) {
     if (name === 'lm_head') {
       // The lm_head: 1 bit per weight on the GPU in sign-byte layout (see matmul_b1_sg.wgsl), or
-      // 2-bit ternary codes. A tied head's buffers are the embedding's and are attached once
+      // ternary bit planes. A tied head's buffers are the embedding's and are attached once
       // those exist (below).
       let sign: GPUBuffer | undefined
       let scales: GPUBuffer | undefined
