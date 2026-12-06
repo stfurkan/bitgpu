@@ -95,6 +95,9 @@ export function planKernels(cfg: KernelCfg) {
     // qwen3_5 hybrid backbone kernels (gated DeltaNet linear layers + gated full attention).
     for (const n of ['conv1d_causal', 'deltanet_gbeta', 'rope_partial', 'slice_cols', 'split_head', 'gate_sigmoid']) specs.push([n])
     specs.push(['deltanet_recur', { WGV: A.hybrid.linear_head_dim }])
+    // the decode step's single-token forms
+    specs.push(['deltanet_recur1'])
+    specs.push(['deltanet_ab_gbeta'])
     specs.push(['deltanet_norm_gate', { WG: 64 }])
     specs.push(['attention_online', { WGD: A.head_dim }])
     specs.push([kv8 ? 'attention_online_cache_kv8' : 'attention_online_cache', { WGD: A.head_dim }])

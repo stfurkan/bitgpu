@@ -78,6 +78,50 @@ dump("deltanet_recur", "deltanet_recur.wgsl",
      [qa, ka, va, ga, ba, statein], exp_dn, S2 * H2 * DV, overrides={"WGV": DV}, dispatch=[H2, 1],
      out_len2=H2 * DK * DV)
 
+# the same recurrence for ONE token, continuing from a non-zero state, q|k|v read from one buffer
+H1, HK1 = 6, 2
+q1 = np.random.randn(HK1, DK).astype(np.float32)
+k1 = np.random.randn(HK1, DK).astype(np.float32)
+v1 = np.random.randn(H1, DV).astype(np.float32)
+g1 = (-np.abs(np.random.randn(H1)) * 0.5).astype(np.float32)
+b1 = (1.0 / (1.0 + np.exp(-np.random.randn(H1)))).astype(np.float32)
+st0 = (np.random.randn(H1, DK, DV) * 0.3).astype(np.float32)
+core1 = np.zeros((H1, DV), np.float64)
+st1 = np.zeros((H1, DK, DV), np.float64)
+for hh in range(H1):
+    kk, qq = k1[hh % HK1].astype(np.float64), q1[hh % HK1].astype(np.float64)
+    kn = kk / np.sqrt((kk * kk).sum() + 1e-6)
+    qn = qq / np.sqrt((qq * qq).sum() + 1e-6) / np.sqrt(DK)
+    Sm = st0[hh].astype(np.float64) * np.exp(np.float64(g1[hh]))
+    delta = (v1[hh] - kn @ Sm) * b1[hh]
+    Sm = Sm + np.outer(kn, delta)
+    core1[hh], st1[hh] = qn @ Sm, Sm
+for load, tag in ((1, ""), (0, "_fresh")):
+    if not load:   # loadState = 0 ignores state_in: same as a zero state
+        c0 = np.zeros((H1, DV)); s0 = np.zeros((H1, DK, DV))
+        for hh in range(H1):
+            kk, qq = k1[hh % HK1].astype(np.float64), q1[hh % HK1].astype(np.float64)
+            kn = kk / np.sqrt((kk * kk).sum() + 1e-6); qn = qq / np.sqrt((qq * qq).sum() + 1e-6) / np.sqrt(DK)
+            s0[hh] = np.outer(kn, v1[hh] * b1[hh]); c0[hh] = qn @ s0[hh]
+        want = np.concatenate([c0.ravel(), s0.ravel()])
+    else:
+        want = np.concatenate([core1.ravel(), st1.ravel()])
+    dump("deltanet_recur1" + tag, "deltanet_recur1.wgsl",
+         [["u", H1], ["u", DK], ["u", DV], ["u", HK1], ["u", load], ["u", 0], ["u", 0], ["u", 0]],
+         [np.concatenate([q1.ravel(), k1.ravel(), v1.ravel()]), np.concatenate([g1, b1]), st0], want, H1 * DV,
+         dispatch=[H1 * (DV // 32), 1], outs=[H1 * DV, H1 * DK * DV])
+
+# dense a/b projections + gates for one token
+Hab, Kab = 48, 2560
+xab = np.random.randn(Kab).astype(np.float32)
+wa_ = (np.random.randn(Hab, Kab) * 0.03).astype(np.float32)
+wb_ = (np.random.randn(Hab, Kab) * 0.03).astype(np.float32)
+an = (-np.exp(np.random.randn(Hab))).astype(np.float32)
+dt = np.random.randn(Hab).astype(np.float32)
+aa, bb = wa_.astype(np.float64) @ xab, wb_.astype(np.float64) @ xab
+dump("deltanet_ab_gbeta", "deltanet_ab_gbeta.wgsl", [["u", Hab], ["u", Kab], ["u", 0], ["u", 0]],
+     [xab, wa_, wb_, an, dt], np.concatenate([an * q._softplus(aa + dt), q._sigmoid(bb)]), 2 * Hab, dispatch=[Hab, 1])
+
 # gated RMSNorm: gamma * rmsnorm(core) * silu(z)
 rows, DVn = 32, 128
 core = np.random.randn(rows, DVn).astype(np.float32)

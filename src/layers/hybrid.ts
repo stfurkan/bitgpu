@@ -113,40 +113,54 @@ export function createHybridLayer(env: LayerEnv) {
         const [gx, gy] = grid2d(Math.ceil((S * CONVDIM + cvSt) / 64))
         pass.dispatchWorkgroups(gx, gy, 1)
       }
-      const q = actBuf(S * KEYDIM),
-        k = actBuf(S * KEYDIM),
-        v = actBuf(S * VALDIM)
-      run(pass, 'slice_cols', [['u', S], ['u', KEYDIM], ['u', CONVDIM], ['u', 0]], [convd], q, S * KEYDIM)
-      run(pass, 'slice_cols', [['u', S], ['u', KEYDIM], ['u', CONVDIM], ['u', KEYDIM]], [convd], k, S * KEYDIM)
-      run(pass, 'slice_cols', [['u', S], ['u', VALDIM], ['u', CONVDIM], ['u', 2 * KEYDIM]], [convd], v, S * VALDIM)
-      const a = actBuf(S * NV),
-        b = actBuf(S * NV)
+      // The decode step (one token) has its own forms of the gate and recurrence kernels; the
+      // general ones below serve prefill and the FORCE_SLOW differential check.
+      const one = S === 1 && !rt.FORCE_SLOW
+      const recur1 = one && DKV % 32 === 0 && DKV <= 128 // deltanet_recur1's geometry: 32 columns x 4 threads per workgroup
+      const gb = actBuf(2 * S * NV) // [g (S*NV) ; beta (S*NV)]
       // decay / beta inputs: 1-bit projections on the 27B, dense f32 on Ternary-Bonsai-2 (stored
       // F32 or BF16, never rotated: they read the plain normed hidden)
-      for (const [role, o] of [['linear.a', a], ['linear.b', b]] as const) {
-        if (w(role).buf) denseMM(pass, w(role), n1, S, o)
-        else fusedMM(pass, w(role), n1, S, [o, dummy, dummy2], af)
+      if (one && w('linear.a').buf && w('linear.b').buf) {
+        runN(pass, 'deltanet_ab_gbeta', [['u', NV], ['u', Hd], ['u', 0], ['u', 0]], [n1, w('linear.a').buf!, w('linear.b').buf!, w('linear.A_log').buf!, w('linear.dt_bias').buf!], gb, NV)
+      } else {
+        const a = actBuf(S * NV),
+          b = actBuf(S * NV)
+        for (const [role, o] of [['linear.a', a], ['linear.b', b]] as const) {
+          if (w(role).buf) denseMM(pass, w(role), n1, S, o)
+          else fusedMM(pass, w(role), n1, S, [o, dummy, dummy2], af)
+        }
+        run(pass, 'deltanet_gbeta', [['u', S], ['u', NV], ['u', 0], ['u', 0]], [a, b, w('linear.A_log').buf!, w('linear.dt_bias').buf!], gb, S * NV)
       }
-      const gb = actBuf(2 * S * NV) // [g (S*NV) ; beta (S*NV)]
-      run(pass, 'deltanet_gbeta', [['u', S], ['u', NV], ['u', 0], ['u', 0]], [a, b, w('linear.A_log').buf!, w('linear.dt_bias').buf!], gb, S * NV)
       const core = actBuf(S * VALDIM)
-      // The scan is sub-chunked so the running state flushes through the f32 state buffers every
-      // <=RECUR_FLUSH tokens (the precision cadence the 27B needs - see RECUR_FLUSH). Chunks chain
-      // through the two ping-pong halves; the chunk count is forced ODD (an 8-token first chunk
-      // when needed) so the final state always lands in par^1, which the rest of the engine
-      // (stack's hyPar flip, snapshots) assumes. S <= RECUR_FLUSH (decode, short prefills) stays
-      // the identical single dispatch it always was.
-      {
-        const sizes: number[] = []
-        if (Math.ceil(S / RECUR_FLUSH) % 2 === 0) sizes.push(RECUR_FLUSH / 2, RECUR_FLUSH / 2) // odd count: split the first 16 into 8+8
-        for (let r = S - sizes.reduce((a, b) => a + b, 0); r > 0; r -= RECUR_FLUSH) sizes.push(Math.min(r, RECUR_FLUSH))
-        let off = 0
-        for (let c = 0; c < sizes.length; c++) {
-          const cin = hyRS[li][par ^ (c & 1)] //          c=0 reads par, then alternate
-          const cout = hyRS[li][par ^ ((c & 1) ^ 1)] //   c=0 writes par^1; odd count ends at par^1
-          setup(pass, 'deltanet_recur', [['u', sizes[c]], ['u', NV], ['u', DKV], ['u', DKV], ['u', NK], ['u', S * NV], ['u', c === 0 ? ls : 1], ['u', off]], [q, k, v, gb, gb, cin], [core, cout])
-          pass.dispatchWorkgroups(NV)
-          off += sizes[c]
+      if (recur1) {
+        // reads q | k | v in place from the conv output
+        setup(pass, 'deltanet_recur1', [['u', NV], ['u', DKV], ['u', DKV], ['u', NK], ['u', ls], ['u', 0], ['u', 0], ['u', 0]], [convd, gb, hyRS[li][par]], [core, hyRS[li][par ^ 1]])
+        pass.dispatchWorkgroups(NV * (DKV / 32))
+      } else {
+        const q = actBuf(S * KEYDIM),
+          k = actBuf(S * KEYDIM),
+          v = actBuf(S * VALDIM)
+        run(pass, 'slice_cols', [['u', S], ['u', KEYDIM], ['u', CONVDIM], ['u', 0]], [convd], q, S * KEYDIM)
+        run(pass, 'slice_cols', [['u', S], ['u', KEYDIM], ['u', CONVDIM], ['u', KEYDIM]], [convd], k, S * KEYDIM)
+        run(pass, 'slice_cols', [['u', S], ['u', VALDIM], ['u', CONVDIM], ['u', 2 * KEYDIM]], [convd], v, S * VALDIM)
+        // The scan is sub-chunked so the running state flushes through the f32 state buffers every
+        // <=RECUR_FLUSH tokens (the precision cadence the 27B needs - see RECUR_FLUSH). Chunks chain
+        // through the two ping-pong halves; the chunk count is forced ODD (an 8-token first chunk
+        // when needed) so the final state always lands in par^1, which the rest of the engine
+        // (stack's hyPar flip, snapshots) assumes. S <= RECUR_FLUSH (decode, short prefills) stays
+        // the identical single dispatch it always was.
+        {
+          const sizes: number[] = []
+          if (Math.ceil(S / RECUR_FLUSH) % 2 === 0) sizes.push(RECUR_FLUSH / 2, RECUR_FLUSH / 2) // odd count: split the first 16 into 8+8
+          for (let r = S - sizes.reduce((a, b) => a + b, 0); r > 0; r -= RECUR_FLUSH) sizes.push(Math.min(r, RECUR_FLUSH))
+          let off = 0
+          for (let c = 0; c < sizes.length; c++) {
+            const cin = hyRS[li][par ^ (c & 1)] //          c=0 reads par, then alternate
+            const cout = hyRS[li][par ^ ((c & 1) ^ 1)] //   c=0 writes par^1; odd count ends at par^1
+            setup(pass, 'deltanet_recur', [['u', sizes[c]], ['u', NV], ['u', DKV], ['u', DKV], ['u', NK], ['u', S * NV], ['u', c === 0 ? ls : 1], ['u', off]], [q, k, v, gb, gb, cin], [core, cout])
+            pass.dispatchWorkgroups(NV)
+            off += sizes[c]
+          }
         }
       }
       const z = actBuf(S * VALDIM)
