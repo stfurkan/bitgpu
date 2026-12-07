@@ -261,42 +261,49 @@ that use `noRepeatNgramSize`, `penaltyLastN`, DRY, `topNSigma`, `logprobs` or a
 
 #### On NVIDIA (0.23 and 0.24)
 
-Measured on a Tesla T4 (headless Chrome 158 on Linux / Vulkan, driver 580, a shared cloud VM,
-so single runs vary by 10 to 20%). The kernel tests and the full gate of all six models pass
-there, including prefilled rows against decode steps bit for bit on the dense 1-bit models
-and every GPU-draw check.
+Measured on a Tesla T4 and an A100 (headless Chrome 158 on Linux / Vulkan, driver 580, shared
+cloud VMs; single runs on the T4 vary by 10 to 20%). On both cards the kernel tests and the
+full gate of all six models pass, including prefilled rows against decode steps bit for bit
+on the dense 1-bit models and every GPU-draw check. Neither card has `shader-f16`, so `'f16'`
+runs as `'f32'`.
 
 Integer prefill against float prefill (0.23), milliseconds:
 
-| prompt tokens | Bonsai 1.7B | Bonsai 8B | Ternary-Bonsai-2 2B |
+| prompt tokens | 1.7B, T4 | 8B, T4 | Ternary-Bonsai-2 2B, T4 | 1.7B, A100 | 8B, A100 | 2B, A100 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 64 | 159 -> 68 | 948 -> 412 | 347 -> 105 | 67 -> 36 | 194 -> 97 | 102 -> 56 |
+| 156 | 576 -> 148 | 2804 -> 1062 | 672 -> 231 | 204 -> 54 | 747 -> 176 | 221 -> 98 |
+| 512 | 2003 -> 523 | | 1971 -> 778 | 558 -> 160 | | 555 -> 296 |
+
+Sampled chat (temperature, top-k, top-p, repetition penalty), tokens per second, 0.23 -> 0.24,
+best of three, interleaved runs:
+
+| | T4 | A100 |
+| --- | --- | --- |
+| Bonsai 1.7B | 112-138 -> 134-209 | 140 -> 205 |
+| Bonsai 8B | 59-69 -> 61-76 | 98 -> 123 |
+| Ternary-Bonsai-2 2B | 111-119 -> 153-170 | 139 -> 230 |
+
+The GPU draw picked the CPU draw's tokens in 48 of 48 seeded runs on the 1.7B and in 48 of 48
+on the 2B, on both cards.
+
+**Greedy decode is where these cards differ from the M1.** The four attention kernels are
+three more dispatches per layer than the one kernel they replace, and on NVIDIA a dispatch
+costs more than on Apple silicon while the old kernel's work was cheaper. On the T4 the new
+attention still wins deep into a conversation and loses a little at the start; on the A100
+it loses at every depth measured:
+
+| greedy tok/s, 0.23 -> 0.24 | 60 tokens of context | 2000 | 4000 |
 | --- | --- | --- | --- |
-| 64 | 159 -> 68 | 948 -> 412 | 347 -> 105 |
-| 156 | 576 -> 148 | 2804 -> 1062 | 672 -> 231 |
-| 512 | 2003 -> 523 | | 1971 -> 778 |
+| 1.7B, T4 | about 220 -> 200 | 111 -> 135 | 70 -> 106 (`'q8'`: 60 -> 120) |
+| 8B, T4 | within the spread | 41 -> 58 | |
+| 1.7B, A100 | 268 -> 210 | 207 -> 177 | 163 -> 136 (one run) |
+| 8B, A100 | 154 -> 125 | 121 -> 108 | |
+| Ternary-Bonsai-2 2B, A100 | 257 -> 240 | | |
 
-Greedy decode by context depth, tokens per second, 0.23 -> 0.24 (the T4 has no `shader-f16`,
-so `'f16'` runs as `'f32'`):
-
-| tokens of context | 1.7B, `'f32'` | 1.7B, `'q8'` | 8B, `'f32'` | 8B, `'q8'` |
-| --- | --- | --- | --- | --- |
-| 1000 | within the spread | within the spread | 55 -> 65 | 46 -> 66 |
-| 2000 | 111 -> 135 | 95 -> 137 | 41 -> 58 | 34 -> 53 |
-| 4000 | 70 -> 106 | 60 -> 120 | | |
-
-A 4000-token prompt on the 1.7B prefills in 10 s instead of 30 s (`'q8'`: 8.4 s instead of
-26 s). The Ternary-Bonsai-2 2B, with few attention layers, moves little (126 -> 145 tok/s at
-4000 with `'f32'`, unchanged with `'q8'`).
-
-Sampled chat (temperature, top-k, top-p, repetition penalty) against greedy, three interleaved
-runs per build: the 1.7B goes from 112-138 to 134-209 tok/s, the 2B from 111-119 to 153-170
-and the 8B from 59-69 to 61-76, each now level with its greedy speed. The GPU draw picked the
-CPU draw's tokens in 48 of 48 seeded runs on the 1.7B and in 48 of 48 on the 2B.
-
-One cost: on a short context the four attention kernels are more dispatches than the one
-kernel they replace, and on this card that shows. Greedy decode of the 1.7B at 60 tokens of
-context spends about 0.4 ms more GPU time per token than 0.23 (3.5 -> 3.9 ms, roughly 220 ->
-200 tok/s); the 8B and the 2B are within the run-to-run spread. On the M1 there is no
-difference.
+So on a fast NVIDIA card 0.24 is faster for sampled chat and slower for greedy decode than
+0.23, by 10 to 20%. A 4000-token prompt on the 1.7B prefills in 10 s instead of 30 s on the
+T4 and in 2 s instead of 3.3 s on the A100.
 
 The same quality gate, on the real integer kernels (20,440 teacher-forced positions, then tasks):
 
