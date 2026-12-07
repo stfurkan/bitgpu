@@ -75,7 +75,7 @@ const pageRun = async ({ base, tag, ids, nGen, extra, question }) => {
     const url = `${base}/examples/model-${tag}`
     const out = { errors }
     // a lost GPU device says why (and what the run was doing) instead of a bare mapAsync failure
-    const watch = (e) => { e.device?.addEventListener?.('uncapturederror', (ev) => errors.push(String(ev.error?.message ?? ev))); e.lost?.then((info) => errors.push(`DEVICE LOST during "${stage}": ${info.reason || '?'} - ${info.message}`)) }
+    const watch = (e) => { e.device?.addEventListener?.('uncapturederror', (ev) => errors.push(String(ev.error?.message ?? ev))); e.lost?.then((info) => { if (info.reason !== 'destroyed') errors.push(`DEVICE LOST during "${stage}": ${info.reason || '?'} - ${info.message}`) }) } // 'destroyed' is our own dispose()
     const bits = (f) => { const u = new Uint32Array(f.buffer, f.byteOffset, f.length); let h = 2166136261; for (let i = 0; i < u.length; i++) h = Math.imul(h ^ u[i], 16777619); return (h >>> 0).toString(16) }
     const greedyRef = async (e, prompt, n) => { // teacher-forced greedy through forward()
       const seq = prompt.slice(), ref = []
