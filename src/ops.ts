@@ -1,7 +1,7 @@
 // Model ops on top of the dispatch runtime: the kernel choice for each matmul / norm / cache
 // write by row count and device path. Shared by both layer runners and the engine's lm_head.
 import type { GpuWeight } from './loader'
-import { ATT_P, ATT_PC, attLanes, type AttSG, popKernel, popRowsKernel, popRowsX, popShape, popStride, type PopCfg } from './pipelines'
+import { ATT_P, ATT_PC, attLanes, popKernel, popRowsKernel, popRowsX, popShape, popStride, type PopCfg } from './pipelines'
 import { isWebKit, type Field, type Runtime } from './runtime'
 import type { EngineOptions, ManifestArch } from './types'
 
@@ -21,7 +21,7 @@ export interface OpsEnv {
   kv: KvCache
   useSG: boolean
   /** the adapter's uniform subgroup size (meaningful when useSG) */
-  attSG: AttSG
+  attSG: number
   kv8: boolean
   roll: boolean
   COPY_KV: string

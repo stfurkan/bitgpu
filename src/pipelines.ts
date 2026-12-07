@@ -22,7 +22,7 @@ export interface KernelCfg {
   A: ManifestArch
   useSG: boolean
   sgMax: number
-  attSG: AttSG
+  attSG: number
   /** workgroup size of the no-subgroup reduction kernels */
   WG_NS: number
   kv16: boolean
@@ -65,25 +65,21 @@ export const ATT_P = 128
 export const ATT_PC = 8
 /** Position lanes of attn1_mix: its workgroup is head_dim / 4 columns x lanes, 64 threads or more. */
 export const attLanes = (headDim: number): number => Math.max(1, Math.floor(256 / headDim))
-/** How the scores stage runs its subgroup form (attn1_scores_sg), or null for the
- *  thread-per-row kernel: `nsg` subgroups per workgroup, `cpt` columns of a key row per thread.
- *  The columns must fill whole subgroups, and the rolling window (keys rotated at read) has
- *  only the thread-per-row form. A head wider than one subgroup's columns (head_dim 256 at
- *  subgroup size 32: the hybrids) takes several subgroups per workgroup, one column per thread,
- *  when `split` says the device lays subgroups out as the kernel assumes (probeSubgroupSplit).
+/** Subgroups per workgroup of the scores stage's subgroup form (attn1_scores_sg), or 0 for the
+ *  thread-per-row kernel. The columns of a key row must fill whole subgroups, a thread holds
+ *  at most 8 query heads, and the rolling window (keys rotated at read) has only the
+ *  thread-per-row form. A head wider than one subgroup's columns (head_dim 256 at subgroup
+ *  size 32: the hybrids) takes several subgroups per workgroup, where `split` says the device
+ *  lays subgroups out as the kernel assumes (probeSubgroupSplit).
  *
- *  globalThis.__ATT_SG = false: never; 'cpt': one subgroup with several columns per thread. */
-export type AttSG = { nsg: number; cpt: number } | null
-export const attScoresSG = (A: { heads: number; kv_heads: number; head_dim: number; hybrid?: unknown }, useSG: boolean, sgMax: number, roll: boolean, split: boolean): AttSG => {
+ *  globalThis.__ATT_SG = false: the thread-per-row kernel always. */
+export const attScoresSG = (A: { heads: number; kv_heads: number; head_dim: number; hybrid?: unknown }, useSG: boolean, sgMax: number, roll: boolean, split: boolean): number => {
   const D4 = A.head_dim / 4,
     G = A.heads / A.kv_heads
-  const hook = (globalThis as { __ATT_SG?: boolean | string }).__ATT_SG
-  if (hook === false) return null
-  if (!(useSG && !(roll && !A.hybrid) && sgMax > 0 && D4 % sgMax === 0 && G <= 8)) return null
+  if ((globalThis as { __ATT_SG?: boolean }).__ATT_SG === false) return 0
+  if (!(useSG && !(roll && !A.hybrid) && sgMax > 0 && D4 % sgMax === 0 && G <= 8 && ATT_PC * G <= 64)) return 0
   const n = D4 / sgMax
-  if (n === 1) return { nsg: 1, cpt: 1 }
-  if (hook === 'cpt') return G * n <= 16 ? { nsg: 1, cpt: n } : null
-  return split && n <= 4 && sgMax * n <= 256 && ATT_PC * G <= 64 ? { nsg: n, cpt: 1 } : null
+  return n === 1 || (split && n <= 4) ? n : 0
 }
 /** Whether a workgroup of nsg * sg threads is nsg subgroups of consecutive threads, which
  *  attn1_scores_sg assumes when it runs more than one subgroup per workgroup. */
@@ -202,7 +198,7 @@ export function planKernels(cfg: KernelCfg) {
     const G = A.heads / A.kv_heads,
       D4 = A.head_dim / 4,
       LN = attLanes(A.head_dim)
-    if (attSG) specs.push([`attn1_scores_sg${sfx}`, { SG: sgMax, G, PC: ATT_PC, CPT: attSG.cpt, NSG: attSG.nsg }])
+    if (attSG) specs.push([`attn1_scores_sg${sfx}`, { SG: sgMax, G, PC: ATT_PC, NSG: attSG }])
     else specs.push([`attn1_scores${sfx}`, { ROLL: roll && !A.hybrid ? 1 : 0, G }])
     specs.push(['attn1_soft'], [`attn1_mix${sfx}`, { G, P: ATT_P, D4, LN }], ['attn1_reduce', { P: ATT_P, LN }])
   }

@@ -477,8 +477,7 @@ const runAttn1 = async ({ src, cases }) => {
       pass.setPipeline(pRed); pass.setBindGroup(0, bind(pRed, [uM, part, sum, outB])); pass.dispatchWorkgroups(...grid(Math.ceil((S * H * D4) / 64)), 1)
     }
     const forms = [['', mk(src['attn1_scores' + sfx], { G }), false]]
-    if (sgSize && D4 % sgSize === 0 && G * (D4 / sgSize) <= 16) forms.push(['sg ', mk(src['attn1_scores_sg' + sfx], { SG: sgSize, G, PC: 8, CPT: D4 / sgSize }), true])
-    if (sgSize && D4 % sgSize === 0 && D4 / sgSize > 1 && D4 / sgSize <= 4 && G <= 8) forms.push(['sgN', mk(src['attn1_scores_sg' + sfx], { SG: sgSize, G, PC: 8, CPT: 1, NSG: D4 / sgSize }), true])
+    if (sgSize && D4 % sgSize === 0 && D4 / sgSize <= 4 && G <= 8) forms.push(['sg ', mk(src['attn1_scores_sg' + sfx], { SG: sgSize, G, PC: 8, NSG: D4 / sgSize }), true])
     const enc = device.createCommandEncoder()
     const pass = enc.beginComputePass()
     const outs = forms.map(() => sto(H * D))

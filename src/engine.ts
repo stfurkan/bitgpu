@@ -76,7 +76,7 @@ interface EngineInternal extends Engine {
   debugPop(on: boolean): void
   /** Debug: the integer decode kernel's shape per kind of matrix (see PopCfg), null on the float path. */
   popShapes: Record<string, [number, number]> | null
-  /** Debug: the decode attention scores kernel: 'rows' (thread per key row) or 'sg<n>x<c>' (n subgroups per workgroup, c columns per thread). */
+  /** Debug: the decode attention scores kernel: 'rows' (thread per key row) or 'sg<n>' (n subgroups per workgroup). */
   attScores: string
   /** Debug: integer prefill is live (the prompt rows run matmul_pop_rows). */
   popPrefill: boolean
@@ -2458,7 +2458,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
     debugSampler: serialize(debugSampler),
     debugStep: serialize(debugStep),
     debugPrefill: serialize(debugPrefill),
-    attScores: attSG ? `sg${attSG.nsg}x${attSG.cpt}` : 'rows',
+    attScores: attSG ? `sg${attSG}` : 'rows',
     get popPrefill(): boolean {
       return popLive() && pop!.rows === true
     },
