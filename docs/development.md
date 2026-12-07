@@ -1,0 +1,125 @@
+# Development
+
+Building, the test suites, the GPU gates and the release process. Back to the [README](../README.md).
+
+```sh
+npm run gen:shaders   # inline shaders/*.wgsl (+ generated f16 variants) -> src/shaders.generated.ts
+npm run build         # tsdown -> dist (ESM + .d.ts)
+npm run typecheck
+npm run test:sampler  # sampler parity vs transformers.js v4.2.0
+npm run test:pld      # prompt-lookup drafter unit checks
+npm run test:chat     # bitgpu/chat: stream logic, orchestration, template/encode parity vs transformers.js
+npm run check:publish # publint + are-the-types-wrong
+npm run test:demo     # drives examples/chat.html?dev in Chrome (needs two models' weights on disk)
+```
+
+## GPU verification gate
+
+`examples/verify.html` re-runs the full bit-exactness + throughput suite (forward cosines vs the
+committed reference fixtures in `test-fixtures/forward-<tag>/`, known-good greedy ids, sampler kernel
+parity, determinism, KV reuse/growth, prompt-lookup identity, KV snapshot save/restore round
+trips - including into a fresh engine - the f16/q8 KV-mode sections: within-mode exactness
+plus greedy agreement vs f32 out to a 1500-token prompt, the rolling-window section:
+pre-eviction bit-exactness, 600 tokens through a 192-token window, determinism across
+evictions) against the **built package** and prints `PACKAGE OK` or `REGRESSION`.
+
+It needs model weights, which are not committed. Stage the baseline model (Bonsai-1.7B,
+~240 MB) into `examples/model-1.7b-gguf`:
+
+```sh
+npm run stage:model -- 1.7b-gguf             # downloads the pinned GGUF + tokenizer (or symlink your own dir there)
+npm run build
+npm run verify:headless                      # serves the repo itself + drives system Chrome headlessly
+FAST=1 npm run verify:headless               # dev iteration: baseline model, core sections only (~3 min; NOT a release gate)
+npm run test:27b                             # LIVE Bonsai-27B gate: streams the real 3.8 GB weights (nothing persisted),
+                                             #   proves long-prompt segment parity + typed tool calling at real scale -
+                                             #   the classes the tiny synth hybrid cannot catch (silent scratch-VRAM OOM
+                                             #   only exists at ~31.5 MB/token). Run before releases touching the hybrid.
+npm run stage:model -- t2-2b-gguf && npm run test:t2
+                                             # Ternary-Bonsai-2 gate (also t2-4b-gguf, t2-9b-gguf as an argument): layer
+                                             #   outputs and logits vs a numpy reference, greedy tokens vs llama.cpp, the
+                                             #   chat layer end to end, the PTQ1_0 packing bit-identical to PQ2_0,
+                                             #   integer decode engaged and within 38 dB of the float kernels
+node scripts/quality-int8.mjs t2-2b-gguf     # integer decode's quality gate on a real model (about 40 min on an M1 for
+                                             #   the 2B): per-projection SNR, then KL / top-1 / perplexity over 20k
+                                             #   teacher-forced tokens against the float kernels, then task checks.
+                                             #   Needs evaluation text (QUALITY_TEXT, see the script). Run it for a new
+                                             #   ternary model, or after changing the quantizer or the integer kernel.
+npm run test:safari                          # the real Safari via safaridriver: a long prompt on the real Bonsai-1.7B with
+                                             #   default settings (WebKit kills GPU jobs that run 3 s - Chrome gates cannot
+                                             #   see that). Needs Safari 26+ and "Allow remote automation". Local only (Safari
+                                             #   on hosted CI Macs has no WebGPU adapter): run before every release.
+```
+
+**Which gate a change needs** is mechanical, not a judgement call: `npm run gate:level` compares
+the working tree with the last release tag and prints `FAST` or `FULL`. It is an allowlist - `FAST`
+(`FAST=1 npm run verify:headless`, local) only when every changed file is docs, a demo page, the
+CPU-side chat layer, a workflow or an offline tool; anything touching the engine, the loaders, a
+shader, a manifest, a fixture, the gate itself or the build is `FULL`.
+
+**The full gate without a local GPU:** the on-demand `Model gate` workflow runs it on GitHub's
+hosted Apple silicon runners, one job per model in parallel, with the weights fetched from the
+Hub (pinned to a commit, SHA-256 checked, cached) by `scripts/stage-model.mjs`:
+
+```sh
+gh workflow run model-gate.yml                     # every model, on main (--ref <branch> for a branch)
+gh workflow run model-gate.yml -f models=4b-gguf   # one model
+gh run watch
+npm run stage:model -- 4b-gguf                     # the same staging on a dev machine
+MODELS=4b-gguf npm run verify:headless             # one staged model locally
+```
+
+The Safari gate and the 27B gate are not in that workflow (no WebGPU in hosted Safari; the 27B
+does not fit a hosted runner) and stay local.
+
+Or serve the repo root (`python3 -m http.server 8000`) and open
+`http://localhost:8000/examples/verify.html` in a WebGPU browser and click Run. The release
+workflow runs this gate on every model before publishing (see Releasing). CI on every push covers
+the CPU-checkable parts (types, sampler math, drafter, chat, packaging) plus a real-GPU smoke job
+on the hosted Mac runners that runs the two weight-free gates (test:kernels and test:hybrid). The headless driver also runs the baseline model once with
+`?nosg=1` (the no-subgroup workgroup-reduction fallback used on Firefox and older adapters), so
+that path is release-gated too - it is bit-identical to the subgroup path on the committed
+known-good ids.
+
+The gate is model-parametric: `verify.html?model=<tag>` loads `examples/model-<tag>` against
+`test-fixtures/forward-<tag>`, and the headless driver automatically runs every staged variant.
+Committed fixture sets: `forward-1.7b-gguf` (hidden 2048), `forward-4b-gguf` (hidden 2560) and
+`forward-8b-gguf` (hidden 4096, untied lm_head) - so engine changes are checked against three
+geometries, tied and untied; stage the extra weights with `npm run stage:model -- 4b-gguf 8b-gguf`. The chat-layer checks need
+`tokenizer.json` + `tokenizer_config.json` in the staged model dir and skip loudly when absent.
+To add fixtures for another model, run
+`tools/reference.py --dump test-fixtures/forward-<tag>` on the converted work dir and record the
+engine's greedy continuation as `known_good` in that set's `params.json`.
+
+## Releasing
+
+Publishing runs through GitHub Actions with npm trusted publishing (OIDC + provenance, no token).
+After `npm run test:safari` passes locally (and `npm run test:27b` when the hybrid path changed): bump `version` in package.json, commit, then
+
+```sh
+git tag v0.1.1 && git push origin main v0.1.1
+```
+
+The release workflow then runs four jobs, each holding only the permission it needs:
+
+1. `gpu-smoke` - the two weight-free real-GPU gates (`test:kernels`, `test:hybrid`) on a hosted
+   Mac runner, on the tagged commit.
+2. `model-gate` - the full model gate on every model (the `Model gate` workflow above), on the
+   tagged commit. If one job flakes, "Re-run failed jobs" repeats only that one.
+3. `publish` - re-runs the CPU checks, verifies the tag matches the package version, and
+   publishes. It waits for `gpu-smoke`, `model-gate` and a reviewer's approval on the
+   `npm-release` environment (Actions tab -> the run -> Review deployments).
+4. `github-release` - creates the matching GitHub Release.
+
+To rehearse without publishing, run the workflow manually (Actions tab -> Release -> Run
+workflow): it does everything except the publish and the GitHub Release. Actions are pinned to
+commit SHAs (Dependabot opens the update PRs) and dependencies install with `--ignore-scripts`.
+The npm Trusted Publisher entry is tied to this repo, the file name `release.yml` and the
+`npm-release` environment - renaming any of them breaks publishing.
+
+The WGSL kernels live in `shaders/` and are inlined into the bundle at build time (no runtime
+`fetch`). `scripts/gen-shaders.ts` does the inlining. It also generates the two families that
+differ from a base kernel only in a storage type - the f16 K/V cache (`_kv16`) and f16 decode
+activations (`_af16`) - by re-pointing the base's `alias kv_t = f32;` / `alias act_t = f32;`
+line; the generated WGSL is written to `shaders/.generated/` for reading, and
+`npm run test:kernels` runs every generated kernel against its base.

@@ -24,7 +24,7 @@ name: Release
 #
 # Not run here: the real-Safari gate (test:safari; hosted Safari has no WebGPU adapter) and
 # the 27B gate (test:27b; too large for a hosted runner). Run those locally before tagging -
-# see README.
+# see docs/development.md.
 
 on:
   push:

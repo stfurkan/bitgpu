@@ -205,7 +205,7 @@ export interface EngineOptions {
    *  device (no adapter feature needed). The integer arithmetic is
    *  exact; the int8 rounding is the only difference from f32, measured per model against the
    *  float kernels (signal-to-noise per projection, KL divergence, top-1 agreement and
-   *  perplexity over 20k tokens, task checks: see the README). The engine verifies the path
+   *  perplexity over 20k tokens, task checks: see docs/engine.md). The engine verifies the path
    *  against its float kernels once at load and checks every decoded token's logit, and falls
    *  back to f32 for good if either check fails; `capabilities.activation` then reads `'f32'`.
    *  Within the mode decoding is deterministic (same seed -> same tokens), but a `reuseCache`

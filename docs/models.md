@@ -1,0 +1,93 @@
+# Models: GGUF loading and the converter
+
+How a GGUF becomes something the engine can load, with or without a conversion step. Back to the [README](../README.md).
+
+## Any supported GGUF, zero steps: `bitgpu/gguf`
+
+For GGUF models there is no conversion step at all - `fromGguf` fetches ONLY the header
+(HTTP ranges, a few MB, never the weights), builds the manifest in memory, and derives the
+lookup tables, so one URL is the whole setup:
+
+```ts
+import { createEngine } from 'bitgpu'
+import { fromGguf } from 'bitgpu/gguf'
+
+const engine = await createEngine({
+  ...(await fromGguf('https://huggingface.co/prism-ml/Bonsai-1.7B-gguf/resolve/main/Bonsai-1.7B-Q1_0.gguf')),
+  kvCache: 'q8',
+})
+```
+
+The Qwen3.5 hybrid **Bonsai-27B** loads exactly the same way - `fromGguf` on
+`prism-ml/Bonsai-27B-gguf/resolve/main/Bonsai-27B-Q1_0.gguf` with `kvCache: 'q8'` and, say,
+`maxSeqLen: 4096` - or via its [committed manifest](../models/) like the dense models. bitgpu runs its
+**text trunk** (the model is multimodal; the vision path is out of scope). Text chat AND tool calling
+work through `bitgpu/chat` unchanged - the Qwen3.5 template's XML tool protocol is auto-detected and
+enforced like the dense models' JSON protocol (verified end-to-end on the real 27B) - but the GGUF
+repo ships no tokenizer, so point `createChat` at
+[prism-ml/Bonsai-27B-unpacked](https://huggingface.co/prism-ml/Bonsai-27B-unpacked)
+for `tokenizer.json` + `tokenizer_config.json`. Recommended sampling (per the model card):
+`temperature: 0.5, topP: 0.85, topK: 20`. It is a ~3.8 GB download and comfortably wants a 16 GB
+(or larger) GPU budget - on an 8 GB laptop it runs but the weights spill to swap, so decode is slow.
+A hybrid upside: its 48 gated-DeltaNet layers cost O(1) per token, so decode throughput stays nearly
+flat as context grows (only the 16 full-attention layers scale with length) - a long-context
+durability edge over a same-size pure-attention model.
+
+**Ternary-Bonsai-2** (2B, 4B, 9B) loads the same way from any of its three packings, e.g.
+`prism-ml/Ternary-Bonsai-2-2B-gguf/resolve/main/Ternary-Bonsai-2-2B-PQ2_0.gguf`. All three hold
+the same weights and produce the same logits:
+
+| packing | bits / weight | 2B file | load (2B, M1, from disk) | notes |
+|---|---|---|---|---|
+| `PQ2_0` | 2.125 | 517 MB | 1.7 s | plain 2-bit codes: fastest load; the [committed manifests](../models/) |
+| `Q2_0` | 2.25 | 547 MB | not measured | the type upstream llama.cpp reads |
+| `PTQ1_0` | 1.75 | 429 MB | 2.6 s | 17% fewer bytes to download; expanded to 2 bits per weight while it streams |
+
+So `PTQ1_0` wins a first visit on any ordinary connection (at 100 Mbit/s the 2B is ready in
+35 s instead of 42 s, the 4B in 75 s instead of 90 s) and costs about a second per later load
+(1.8 s on the 4B); the [demo](https://stfurkan.github.io/bitgpu/examples/chat.html) uses it.
+The GGUF repos ship no tokenizer: point `createChat` at
+[prism-ml/Ternary-Bonsai-2-4B-mlx-2bit](https://huggingface.co/prism-ml/Ternary-Bonsai-2-4B-mlx-2bit)
+for `tokenizer.json` + `tokenizer_config.json` (one tokenizer for the 2B, 4B and 9B). bitgpu
+runs the text trunk. The 27B members of the family (Ternary-Bonsai-2-27B, 2.5-27B) use the same
+code paths and are covered by synthetic tests only: they have not been run on a real GPU yet.
+Activation `'f16'` currently falls back to f32 on ternary models.
+
+The parse is gated: it must reproduce the committed manifests byte for byte AND an
+engine built from it must reproduce the known-good greedy ids bit-exactly on GPU. Prefer the
+committed [`models/`](../models/) manifests when one exists (a `manifest.json` is smaller than a
+GGUF header and caches better); `fromGguf` is for models nobody has converted yet.
+
+## Offline converter
+
+bitgpu loads its own small format instead of re-parsing the GGUF at every load: a
+`manifest.json` (the architecture contract + every tensor mapped to a byte range) and a tiny
+aux file, both produced ONCE from the GGUF - while the `.gguf` itself is used byte-for-byte
+unchanged, so it can keep streaming from wherever it already lives (e.g. the Hugging Face Hub):
+
+```sh
+npm run convert:gguf -- --gguf <a 1-bit Q1_0 .gguf, or its URL>   # the .gguf itself stays the data file
+```
+
+Host the two small files anywhere (they're static), point `createEngine` at them, done:
+
+```ts
+createEngine({
+  manifestUrl: 'https://your-site.example/model/manifest.json',
+  auxUrl: 'https://your-site.example/model/<model>.aux.bin',
+  dataUrl: 'https://huggingface.co/<repo>/resolve/main/<model>.gguf',
+})
+```
+
+Compatibility envelope: Qwen3-family models quantized with the 1-bit recipe (silu/SwiGLU,
+head_dim <= 128, 128-wide scale blocks, tied or untied lm_head), as GGUFs with PrismML's Q1_0
+tensor type - the engine validates the manifest loudly at load. The Qwen3.5 **hybrid** backbone
+(Bonsai-27B: a 3:1 mix of gated-DeltaNet linear attention and gated full attention, head_dim 256,
+partial RoPE) is also supported under the same 1-bit recipe. GGUF is the only weight container:
+ONNX-derived manifests (`version: 1`) were removed in 0.20.0 and are refused at load.
+Reference models: [prism-ml/Bonsai-1.7B-gguf](https://huggingface.co/prism-ml/Bonsai-1.7B-gguf) /
+[4B](https://huggingface.co/prism-ml/Bonsai-4B-gguf) /
+[8B](https://huggingface.co/prism-ml/Bonsai-8B-gguf) /
+[27B](https://huggingface.co/prism-ml/Bonsai-27B-gguf) (`Bonsai-*-Q1_0.gguf`; the 27B is the Qwen3.5 hybrid). Format spec:
+[docs/FORMAT.md](FORMAT.md); the full pipeline including regenerating the verification
+fixtures for a new model: [tools/README.md](../tools/README.md).

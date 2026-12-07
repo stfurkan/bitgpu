@@ -1,0 +1,277 @@
+# The engine
+
+`createEngine`, `generate` and the options that change how a model decodes: KV cache storage, integer decode, the rolling window, speculation. Back to the [README](../README.md).
+
+## Usage
+
+```ts
+import { createEngine, WebGPUUnavailableError } from 'bitgpu'
+
+let engine
+try {
+  engine = await createEngine({
+    modelUrl: 'https://cdn.example.com/bonsai', // dir with manifest.json + data/aux files
+    onProgress: (p) => console.log(p.phase),
+  })
+} catch (err) {
+  if (err instanceof WebGPUUnavailableError) {
+    // render a "WebGPU not supported" fallback
+  } else throw err
+}
+
+// Greedy by default; stream tokens, stop on EOS, cancel with a signal.
+const result = await engine.generate(promptTokenIds, {
+  maxTokens: 256,
+  stopTokens: [151645],
+  onToken: (id) => process.stdout.write(String(id) + ' '),
+})
+console.log(result.tokens, result.tokensPerSecond)
+
+// Sampling (matches transformers.js v4.2.0 exactly): set a temperature above 0. (Up to 0.20 a
+// temperature of exactly 1 meant greedy; it now samples the unscaled distribution.)
+await engine.generate(promptTokenIds, { temperature: 0.5, topK: 20, repetitionPenalty: 1.15 })
+
+// Extra warpers, all off by default (the draw is bit-identical to the plain sampler when unset):
+// topP (nucleus over the top-K), minP (>= minP * top prob - robust for low-precision models),
+// presencePenalty (flat subtraction on seen tokens - the Qwen3.5 family's anti-repetition knob).
+await engine.generate(promptTokenIds, { temperature: 0.5, topP: 0.85, topK: 20, minP: 0.05, presencePenalty: 1.5 })
+// penaltyLastN limits repetitionPenalty / presencePenalty to the last N tokens (default: the
+// whole history; llama.cpp's default window is 64).
+
+// DRY ("don't repeat yourself"): penalizes only tokens that would EXTEND a repeated sequence
+// (exponentially in the repeat length), so verbatim loops break while ordinary word reuse is
+// untouched. Off by default; sequence-breaker token ids exempt structural tokens (bitgpu/chat
+// fills them from the tokenizer automatically). Not combinable with promptLookup.
+await engine.generate(promptTokenIds, { temperature: 0.5, dryMultiplier: 0.8, dryAllowedLength: 2 })
+
+// Top-n-sigma (arXiv 2411.07641): keep candidates within n standard deviations of the max logit,
+// with sigma computed ON THE GPU over the full penalized logit vector (not a top-K estimate) -
+// the cutoff adapts to how peaked the distribution actually is, which suits low-precision models.
+// Off by default (bit-identical draw when unset). Typical n: 1.0-1.5.
+await engine.generate(promptTokenIds, { temperature: 0.5, topNSigma: 1.0 })
+
+// Penalties apply under greedy decoding too (penalized argmax, deterministic, no RNG),
+// exactly like transformers.js greedy search:
+await engine.generate(promptTokenIds, { repetitionPenalty: 1.15, noRepeatNgramSize: 3 })
+
+engine.dispose()
+```
+
+### KV cache modes (`kvCache`)
+
+The KV cache is what grows with conversation length (~224 KB per position at f32 on
+Bonsai-1.7B; `maxSeqLen` caps it). `kvCache` selects its **storage** precision - attention
+arithmetic always stays f32, values are compressed once at cache-write:
+
+| Mode | Bytes/value | KV memory | Requires |
+| --- | --- | --- | --- |
+| `'f32'` (default) | 4 | 1x | - |
+| `'f16'` | 2 | 1/2 | `shader-f16` (silently falls back to f32 without it) |
+| `'q8'` | ~1.125 | ~1/4 | nothing - works on every WebGPU adapter |
+
+```ts
+const engine = await createEngine({ modelUrl, kvCache: 'q8', maxSeqLen: 4096 })
+```
+
+`'q8'` stores 8-bit values with one f32 scale per 32-element block (llama.cpp q8_0-style, the
+tier the wider ecosystem treats as near-lossless). Within any mode decoding stays exact and
+deterministic (same seed -> same tokens; with float decode also cache reuse == full prefill -
+see [integer decode](#integer-decode) for its note on reuse turns), but f16/q8 outputs are
+**not guaranteed bit-identical to f32** - they are measured instead: the GPU gate compares
+greedy continuations against f32 on every Bonsai size and both kernel paths, and q8 currently
+agrees on the 32 gated tokens (67 to 96 of 96 over three short runs, by decode mode), 24/24 after a 400-token prompt and 48/48 after a
+1500-token prompt (logits cosine >= 0.99997). Decode speed is close to f32 at any depth
+(1.7B, float decode, 1500 tokens deep: 25 against 27 tok/s on an M1).
+Reach for `'q8'` to run a 4x longer window in the same VRAM (or the same window on smaller
+GPUs); keep the default `'f32'` when bit-exact reproducibility is the point.
+`engine.capabilities.kvCache` reports what is actually active.
+
+<a id="integer-decode"></a>
+### Integer decode (`activation: 'int8'`, the default)
+
+Every model except the 1-bit hybrid Bonsai-27B decodes with integer arithmetic by default. Two
+things to know before the details: a `reuseCache` turn is no longer guaranteed token-identical
+to a cold prefill of the same conversation, and the first load on a device takes one to two
+seconds longer (later loads do not). `activation: 'f32'` gives float decode, which keeps
+reuse == cold prefill and loads without the extra step.
+
+Ternary-Bonsai-2 models decode with **integer arithmetic**. The input of every decode projection
+is rounded to int8 (one scale per 32 values) by the pass that produces it - the Hadamard rotation
+these models run anyway - and stored as bit planes; the matmul is then AND + popcount against
+the ternary weights' own bit planes, with one float multiply per 32 weights. On an M1 that is
+about twice the speed of the float kernels (which do one float multiply per weight):
+
+| M1, tok/s | float decode | integer decode |
+| --- | --- | --- |
+| Ternary-Bonsai-2 2B, Chrome, greedy | 36.0 | **74** |
+| Ternary-Bonsai-2 2B, Chrome, sampled chat (card settings) | 33.6 | **61** |
+| Ternary-Bonsai-2 4B, Chrome, greedy | 17.2 | **37** |
+| Ternary-Bonsai-2 4B, Chrome, sampled chat | 16.4 | **32** |
+| Ternary-Bonsai-2 2B, Safari 27.2, greedy | 22.5 | **31** |
+| Ternary-Bonsai-2 2B, Safari 27.2, sampled chat | 18.2 | **28** |
+
+The 2B keeps that speed deep into a conversation: 74 tok/s for 128 tokens after a 429-token
+prompt (sampled chat 59). A decode step's attention used to walk the cached positions one by
+one, which cost a third of the step at that depth; it now gives every position its own thread.
+
+(Float decode as it was before the integer path existed. The float kernels that remain as its
+fallback, and behind `activation: 'f32'`, are slower than that - 29 tok/s on the 2B in Chrome,
+16 in Safari - because the weights are now stored for the integer kernel.)
+
+It needs no adapter feature (no subgroups, no `shader-f16`): the same kernel runs everywhere, and
+on first load the engine times a few thread layouts of it on the model's own matrices and
+keeps the fastest for this GPU and browser in IndexedDB (`tune: false` skips that). Every
+layout computes the same values bit for bit, so tuning never changes a token. That first load
+on a device takes about a second longer (2.7 s instead of 1.7 s for the 2B from disk: the
+timing, the self-check below, and compiling the candidate layouts); later loads do not.
+
+The integer sums are exact. What differs from float decode is the int8 rounding of the
+activations, and it is measured, per model, against the float kernels on the same weights
+(`node scripts/quality-int8.mjs <tag>`: 20,440 teacher-forced positions of WikiText-2, then task
+checks, all greedy):
+
+| integer vs float decode | gate | 2B | 4B |
+| --- | --- | --- | --- |
+| signal-to-noise of every projection (worst) | >= 38 dB | 42.7 dB | 41.9 dB |
+| mean KL(float \|\| integer) | <= 0.002 | 0.00012 | 0.00013 |
+| same top-1 token | >= 98.5 % | 99.26 % | 99.34 % |
+| \|ln perplexity ratio\| | <= 0.005 | 0.00017 | 0.00011 |
+| multiple-choice answers that flip (200) | <= 1.5 % | 0 | 0 |
+| forced tool calls valid, and identical to float (20) | no worse than float | 20, 20 | 20, 20 |
+| JSON-schema replies valid, float vs integer (10) | no worse than float | 10 vs 10 | 10 vs 10 |
+| fact recalled from a long prompt (5) | no worse than float | 5 | 5 |
+
+The 9B has not had the 20k-token run (it does not fit this 8 GB machine without swapping); its
+gate measures the worst projection at 40.8 dB. In Chrome, greedy decode still reproduces
+llama.cpp's tokens on the gated prompt for all three models (48 of 48, on the M1 and on the
+hosted gate's GPU). That is not a guarantee: in Safari the same 2B prompt takes a different
+token at position 22 and then continues with the reference's next tokens.
+
+Two checks guard the path at run time, and either one drops the engine to the float kernels
+for good (`engine.capabilities.activation` then reads `'f32'`): at load, two decode steps must
+give the float kernels' logits up to the rounding; and every decoded token's logit is read back
+with the token and must be a finite, plausible number - if not, that step is redone in float
+and nothing of it is kept.
+
+What to know:
+
+- Prefill is float, as before: only the decode steps are integer. Within the mode decoding is
+  exact and deterministic (same seed, same tokens), but a token that was *decoded* leaves a
+  state that differs from the same token *prefilled* by the int8 rounding - so a `reuseCache`
+  turn is no longer guaranteed token-identical to a cold prefill of the same conversation
+  (float decode keeps that guarantee; in practice the two agree, as the table says).
+- `activation: 'f32'` turns it off.
+
+#### On the 1-bit models
+
+The dense 1-bit Bonsai models (1.7B, 4B, 8B) run the same kernel, also by default since 0.22
+(up to 0.21 they decoded in float). A 1-bit
+weight is one sign bit, so the matmul is one AND + popcount per bit plane. These models have no
+rotation to quantize in: a small kernel (`quant_planes`) does it, fused with the two RMSNorms
+of a layer. Their activations fill a unit of 32 less evenly than rotated ones, so they are
+rounded to sign + 8 magnitude bits (-255..255) instead of 7; a plane costs no measurable time.
+The first load on a device is where the kernel is timed and self-checked: 2.3 s instead of
+0.6 s for the 1.7B in Safari, once per device and browser version (`tune: false` skips the
+timing).
+
+| M1, tok/s | float decode | integer decode |
+| --- | --- | --- |
+| Bonsai 1.7B, Chrome, greedy | 55 | **118** |
+| Bonsai 1.7B, Chrome, sampled chat | 42.5 | **85-90** |
+| Bonsai 1.7B, Chrome, greedy after a 429-token prompt | 50 | **94-98** |
+| Bonsai 4B, Chrome, greedy | 25.8 | **57** |
+| Bonsai 4B, Chrome, sampled chat | 23.1 | **47** |
+| Bonsai 4B, Chrome, greedy after a 429-token prompt | 21 | **47** |
+| Bonsai 8B, Chrome, greedy | 15.0 | **37** |
+| Bonsai 8B, Chrome, sampled chat | 13.8 | **31.5** |
+| Bonsai 1.7B, Safari 27.2, greedy | 25.3 | **39.5** |
+| Bonsai 1.7B, Safari 27.2, sampled chat | 23.3 | **36.5** |
+
+(Up to 0.21 a dense decode step's attention walked the cached positions in series, so decode
+slowed down deep into a conversation: 20 tok/s on the 1.7B and 13 on the 4B after that
+429-token prompt, 5.6 on the 1.7B at 1500 tokens of depth. Since 0.22 every decode step, float
+or integer, in every KV mode, gives each cached position its own thread - the kernels the
+hybrid models use - and the float 1.7B holds 27 tok/s at that depth, the integer one 52.)
+
+The same quality gate, on the real integer kernels (20,440 teacher-forced positions, then tasks):
+
+| integer vs float decode | gate | 1.7B | 4B | 8B |
+| --- | --- | --- | --- | --- |
+| signal-to-noise of every projection (worst) | >= 38 dB | 44.6 dB | 44.7 dB | 44.5 dB |
+| mean KL(float \|\| integer) | <= 0.002 | 0.00005 | 0.00004 | 0.00008 |
+| same top-1 token | >= 98.5 % | 99.63 % | 99.68 % | 99.59 % |
+| \|ln perplexity ratio\| | <= 0.005 | 0.00017 | 0.00021 | 0.00004 |
+| multiple-choice answers that flip (200) | <= 1.5 % | 0 | 0 | 0 |
+| forced tool calls valid, and identical to float (20) | no worse than float | 20, 20 | 20, 20 | 20, 20 |
+| JSON-schema replies valid, float vs integer (10) | no worse than float | 10 vs 10 | 10 vs 10 | 10 vs 10 |
+| fact recalled from a long prompt (5) | no worse than float | 5 | 5 | 5 |
+
+Greedy decode reproduces the float kernels' known-good tokens on the gate prompt (32 of 32) on
+all three models, in Chrome with and without subgroups, in Safari 27.2 (1.7B) and on the hosted
+gate's GPU. As with the ternary models that is a measurement, not a guarantee.
+
+The same two run-time checks guard it, and the same `reuseCache` note applies. The 1-bit hybrid
+Bonsai-27B stays on the float kernels.
+
+### f16 activation-compute (`activation: 'f16'`)
+
+`activation: 'f16'` runs the decode matmuls with **f16 activations** (the 1-bit weights stay packed,
+the accumulator and residual stream stay f32). It needs `shader-f16` + the subgroup path and silently
+falls back to f32 without them, so it is always safe to request. On GPUs with **packed-f16 throughput
+(NVIDIA / AMD)** it is a real decode win; on Apple it is ~neutral (the 1-bit GEMV is unpack- not
+dot-bound), which is why it is opt-in rather than the default. It is measured **greedy-exact** against
+f32 on every model - dense **and** the qwen3.5 hybrid. Asking for it replaces integer decode
+(the default on the dense models, and about twice as fast as either float mode on Apple
+silicon), so today it is for the hybrid Bonsai-27B, which has no integer kernels:
+
+```ts
+const engine = await createEngine({ modelUrl /* Bonsai-27B */, activation: 'f16', kvCache: 'q8', maxSeqLen: 4096 })
+```
+
+`engine.capabilities.activation` reports whether it engaged.
+
+### Unbounded conversations (`overflow: 'sinks'`)
+
+By default a conversation that outgrows `maxSeqLen` throws. `overflow: 'sinks'` switches to a
+StreamingLLM-style rolling window instead: the first `sinkTokens` positions (default 4, the
+"attention sinks" that anchor the model's attention) plus the most recent window are kept, the
+middle is evicted in batches, and generation or multi-turn chat continues indefinitely in fixed
+memory - `maxTokens` is no longer clamped to the window:
+
+```ts
+const engine = await createEngine({ modelUrl, kvCache: 'q8', overflow: 'sinks', maxSeqLen: 4096 })
+```
+
+Implementation detail that matters: keys are cached **unroped** and rotated at read time by
+their cache-relative position (the StreamingLLM reference scheme), so eviction is a plain
+byte-exact compaction - nothing is ever re-rotated or, under q8, requantized. This is the
+combination llama.cpp cannot offer (its context shift rewrites roped K in place and is
+disabled for quantized K caches); here `q8 + sinks` is the flagship pairing: unbounded chat in
+a quarter of the memory. The guarantees follow the mode philosophy: within-mode decoding is
+exact and deterministic (same seed -> same tokens, across evictions; gated on real hardware),
+and **before the first eviction f32+sinks is bit-identical to default f32** (gated against the
+known-good ids). After an eviction the model genuinely forgets the evicted middle - that is
+the trade, by design: prefer it over hard failure for open-ended chat; prefer `'error'` plus
+prompt-side trimming when every token of context must count. Prompts longer than the window
+still throw (`bitgpu/chat`'s `onOverflow` handles that side). Snapshots keep working - sink
+mode saves version-2 snapshots (restore requires sink mode with the same `sinkTokens`).
+
+### Speculative decoding: why only `promptLookup`
+
+The engine speculates out of the box where it pays: `promptLookup` drafts from n-gram matches
+in the prompt and verifies them in one batched pass, with auto-probation that measures the
+break-even and bails when speculation does not help (output is bit-identical either way).
+It belongs to float decode: a draft is verified in a float batch, so while integer decode is
+active (the default on most models) `promptLookup` is ignored and every token comes from the
+integer kernels - which are faster than a float speculation batch at its measured ceiling.
+
+There is deliberately no draft-model / two-model mode, and the reason is measured, not
+guessed: speculative decoding pays only when verifying k tokens in one batched pass costs
+about one token's time - true for f16 models, whose decode is weight-bandwidth-bound, but not
+for 1-bit models. The weight stream here is so small that batch-1 decode already saturates GPU
+compute, so a k-row verify costs ~k single steps (measured: S=9 verify ~= 9.8x one step, and
+even a perfect zero-cost drafter decoded slower than plain on the subgroup path). A full
+in-engine two-model orchestration was built, gate-proven bit-exact, measured slower, and
+removed - fast single-stream 1-bit decode and profitable speculation are the same budget,
+already spent on the former. Where batching still wins (dispatch-latency-bound setups like the
+no-subgroup fallback path) is exactly where `promptLookup`'s probation keeps it on.
