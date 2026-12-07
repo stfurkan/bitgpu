@@ -186,6 +186,7 @@ const pageRun = async ({ base, tag, ids, nGen, extra, question }) => {
     const e8 = await createEngine({ modelUrl: url, kvCache: 'q8' })
     watch(e8)
     out.q8mode = e8.capabilities.kvCache
+    out.q8scores = e8.attScores
     out.q8Gen = (await e8.generate(ids, { maxTokens: nGen })).tokens
     e8.dispose()
     stage = 'fromGguf engine'
@@ -275,7 +276,7 @@ try {
     check('200-token prompt: default segments == 16-token segments', JSON.stringify(t.long) === JSON.stringify(t.long16), JSON.stringify(t.long))
     check('snapshot restore + continue == cold prefill', JSON.stringify(t.snapRestored) === JSON.stringify(t.snapFull), `${JSON.stringify(t.snapRestored)} (${t.snapBytes} B)`)
     // q8 rounds K/V to 8 bits: the tokens follow the reference until the first near-tie
-    check(`q8 KV cache engaged, greedy tokens follow the reference`, t.q8mode === 'q8' && lead(t.q8Gen) >= 16, `${lead(t.q8Gen)}/${KG.length}`)
+    check(`q8 KV cache engaged, greedy tokens follow the reference`, t.q8mode === 'q8' && lead(t.q8Gen) >= 16, `${lead(t.q8Gen)}/${KG.length}, scores kernel ${t.q8scores}`)
     {
       const s = t.sampledGpu
       check('sampled, GPU draw: same seed same tokens, another seed other tokens', s.det)

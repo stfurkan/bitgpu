@@ -77,7 +77,7 @@
       }
       const cap = engine.capabilities;
       log(`path: ${cap.useSubgroups ? 'subgroups (SG=' + cap.subgroupSize + ')' : 'no-subgroup fallback'}  adapter: ${cap.adapter.vendor || '?'}/${cap.adapter.architecture || '?'}  scales: ${cap.nativeF16Scales ? 'native f16' : 'f16 unpacked in core WGSL'}`);
-      log(`activation: ${cap.activation}  integer prefill: ${engine.popPrefill}  integer kernel shapes: ${JSON.stringify(engine.popShapes)}`);
+      log(`activation: ${cap.activation}  attention scores: ${engine.attScores}  integer prefill: ${engine.popPrefill}  integer kernel shapes: ${JSON.stringify(engine.popShapes)}`);
       engine.lost.then((info) => log(`DEVICE LOST: ${info.reason || '?'} - ${info.message}`));
 
       // 1) forward correctness vs reference fixtures
