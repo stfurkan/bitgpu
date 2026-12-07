@@ -463,11 +463,19 @@ const runAttn1 = async ({ src, cases }) => {
     const sfx = q8 ? '_kv8' : ''
     const G = H / KV, D4 = D / 4, LN = Math.max(1, 64 / D4), P = 128
     const pR = mk(src['attention_online_cache' + sfx], { WGD: D })
+    const pFR = mk(src.attn1_flash_reduce, { P })
     const pSoft = mk(src.attn1_soft), pM = mk(src['attn1_mix' + sfx], { G, P, D4, LN }), pRed = mk(src.attn1_reduce, { P, LN })
     const grid = (wg) => { const y = Math.ceil(wg / 65535); return [Math.ceil(wg / y), y] }
     // the four stages for S queries (query s = row r0 + s of qBuf, seeing L0 + s positions) into `outB`
     const chain = (pass, pS, sgForm, qBuf, S, r0, L0, outB) => {
       const Lm = L0 + S - 1, chunks = Math.ceil(Lm / P)
+      if (sgForm === 'flash') {
+        const part = sto(S * chunks * H * (D4 + 1) * 4), uF = uni(params(H, KV, D, L0, scale, S, r0))
+        pass.setPipeline(pS); pass.setBindGroup(0, bind(pS, q8 ? [uF, qBuf, ...kB, ...vB, part, outB] : [uF, qBuf, ...kB, ...vB, qBuf, qBuf, part, outB]))
+        pass.dispatchWorkgroups(...grid(S * chunks * KV), 1)
+        if (Lm > P) { pass.setPipeline(pFR); pass.setBindGroup(0, bind(pFR, [uF, part, outB])); pass.dispatchWorkgroups(...grid(Math.ceil((S * H * D4) / 64)), 1) }
+        return
+      }
       const sc = sto(S * H * Lm), part = sto(S * chunks * LN * H * D), sum = sto(S * H)
       const uS = uni(params(H, KV, D, L0, scale, S, r0)), uM = uni(params2(H, KV, D, L0, S, r0))
       pass.setPipeline(pS); pass.setBindGroup(0, bind(pS, sgForm ? [uS, qBuf, ...kB, sc] : [uS, qBuf, ...kB, qBuf, qBuf, sc]))
@@ -478,6 +486,7 @@ const runAttn1 = async ({ src, cases }) => {
     }
     const forms = [['', mk(src['attn1_scores' + sfx], { G }), false]]
     if (sgSize && D4 % sgSize === 0 && D4 / sgSize <= 4 && G <= 8) forms.push(['sg ', mk(src['attn1_scores_sg' + sfx], { SG: sgSize, G, PC: 8, NSG: D4 / sgSize }), true])
+    if (sgSize && D4 % sgSize === 0 && D4 / sgSize <= 4 && G <= 8) { forms.push(['flash ', mk(src['attn1_flash' + sfx], { SG: sgSize, NSG: D4 / sgSize, G, P }), 'flash']); const ln = 128 / D4; if (ln > 1 && 4 * (D4 / sgSize) * P * G + 16 * 128 * G + 512 <= 16384) forms.push(['flashL', mk(src['attn1_flash' + sfx], { SG: sgSize, NSG: D4 / sgSize, LN: ln, G, P }), 'flash']) }
     const enc = device.createCommandEncoder()
     const pass = enc.beginComputePass()
     const outs = forms.map(() => sto(H * D))
@@ -496,12 +505,12 @@ const runAttn1 = async ({ src, cases }) => {
     }
     // Rows: S queries in one dispatch (query s sees L0 + s positions), at a row offset, against
     // each query alone - bit for bit, which is what makes a prefilled row equal a decode step.
-    if (L >= 4) {
-      const S = 3, R0 = 2, L0 = L - S + 1
+    for (const [S, R0] of L >= 60 ? [[3, 2], [40, 1]] : L >= 4 ? [[3, 2]] : []) {
+      const L0 = L - S + 1
       const qRows = new Float32Array((R0 + S) * H * D).map(() => rnd() * 2), qRB = up(qRows)
       for (const [label, pS, sgForm] of forms) {
         const e3 = device.createCommandEncoder(), p3 = e3.beginComputePass()
-        const all = sto((R0 + S) * H * D), one = [0, 1, 2].map(() => sto((R0 + S) * H * D))
+        const all = sto((R0 + S) * H * D), one = Array.from({ length: S }, () => sto((R0 + S) * H * D))
         chain(p3, pS, sgForm, qRB, S, R0, L0, all)
         for (let q1 = 0; q1 < S; q1++) chain(p3, pS, sgForm, qRB, 1, R0 + q1, L0 + q1, one[q1])
         p3.end(); device.queue.submit([e3.finish()])
@@ -511,7 +520,7 @@ const runAttn1 = async ({ src, cases }) => {
           const B_ = new Uint32Array((await read(one[q1], (R0 + S) * H * D)).buffer), o = (R0 + q1) * H * D
           for (let i = 0; i < H * D; i++) { if (A_[o + i] !== B_[o + i]) diff++; if (A_[o + i] !== 0) nz++ }
         }
-        out.push({ name: `${label}rows ${name}`, mad: diff + (nz > 0 ? 0 : 1), ref: 1, exact: true })
+        out.push({ name: `${label}rows${S > 3 ? S : ''} ${name}`, mad: diff + (nz > 0 ? 0 : 1), ref: 1, exact: true })
       }
     }
     if (!q8) {
@@ -545,10 +554,10 @@ console.log('\ndecode attention (attn1 scores, soft, mix, reduce) vs the online 
   page.on('console', (m) => { if (m.type() === 'error') console.log('  [page error]', m.text()) })
   await page.goto(`http://127.0.0.1:${port}/`)
   await page.waitForFunction(() => !!navigator.gpu, { timeout: 10000 })
-  const src = Object.fromEntries(['attn1_scores', 'attn1_scores_sg', 'attn1_soft', 'attn1_mix', 'attn1_reduce', 'attn1_scores_kv8', 'attn1_scores_sg_kv8', 'attn1_mix_kv8', 'attention_online_cache', 'attention_online_cache_kv8'].map((n) => [n, readFileSync(join(REPO, 'shaders', `${n}.wgsl`), 'utf8')]))
+  const src = Object.fromEntries(['attn1_scores', 'attn1_scores_sg', 'attn1_soft', 'attn1_mix', 'attn1_reduce', 'attn1_scores_kv8', 'attn1_scores_sg_kv8', 'attn1_mix_kv8', 'attn1_flash', 'attn1_flash_kv8', 'attn1_flash_reduce', 'attention_online_cache', 'attention_online_cache_kv8'].map((n) => [n, readFileSync(join(REPO, 'shaders', `${n}.wgsl`), 'utf8')]))
   const cases = []
   let seed = 11
-  for (const q8 of [false, true]) for (const [H, KV, D, L] of [[8, 2, 256, 1], [8, 2, 256, 37], [8, 2, 256, 430], [16, 4, 256, 1500], [4, 2, 128, 65], [16, 8, 128, 300]]) cases.push({ name: `${q8 ? 'q8 ' : 'f32'} H=${H} KV=${KV} D=${D} L=${L}`, H, KV, D, L, q8, seed: seed++ })
+  for (const q8 of [false, true]) for (const [H, KV, D, L] of [[8, 2, 256, 1], [8, 2, 256, 37], [8, 2, 256, 430], [16, 4, 256, 1500], [4, 2, 128, 65], [16, 8, 128, 130], [16, 8, 128, 200], [16, 8, 128, 300]]) cases.push({ name: `${q8 ? 'q8 ' : 'f32'} H=${H} KV=${KV} D=${D} L=${L}`, H, KV, D, L, q8, seed: seed++ })
   const r = await page.evaluate(runAttn1, { src, cases })
   if (r.err) { console.log(`  [FAIL] validation: ${r.err}`); fails++ }
   for (const c of r.out) {

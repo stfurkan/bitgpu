@@ -46,6 +46,7 @@ const FAMILIES: Family[] = [
       copy_kv16: 'copy',
       attn1_scores_kv16: 'attn1_scores',
       attn1_scores_sg_kv16: 'attn1_scores_sg',
+      attn1_flash_kv16: 'attn1_flash',
       attn1_mix_kv16: 'attn1_mix',
     },
   },

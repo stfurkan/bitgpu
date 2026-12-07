@@ -22,6 +22,7 @@ export interface OpsEnv {
   useSG: boolean
   /** the adapter's uniform subgroup size (meaningful when useSG) */
   attSG: number
+  attFl: { nsg: number; ln: number } | null
   kv8: boolean
   roll: boolean
   COPY_KV: string
@@ -402,6 +403,35 @@ export function createOps(env: OpsEnv) {
     const perRow = (n: number, r0: number): [number, number] => {
       const Lm = L + r0 + n - 1
       return [H * Lm * 4, Math.ceil(Lm / ATT_P) * ATT_LN * H * Dh * 4] // scores, partial sums: bytes per query
+    }
+    if (env.attFl) {
+      // the fused kernel: one dispatch, and a second where a query sees more than ATT_P positions
+      const kF = `attn1_flash${sfx}`
+      const W = Dh / 4 + 1
+      for (let r0 = 0; r0 < S; ) {
+        let n = S - r0
+        const bytes = (m: number): number => m * Math.ceil((L + r0 + m - 1) / ATT_P) * H * W * 16
+        while (n > 1 && bytes(n) > ATT_ROWS_BYTES) n = Math.ceil(n / 2)
+        const L0 = L + r0,
+          Lm = L0 + n - 1,
+          chunks = Math.ceil(Lm / ATT_P)
+        attPart = grow(attPart, bytes(n), 8 * H * W * 16)
+        const pt = attPart
+        const f: Field[] = [['u', H], ['u', KV], ['u', Dh], ['u', L0], ['f', 1 / Math.sqrt(Dh)], ['u', n], ['u', r0], ['u', 0]]
+        const go = (name: string, wg: number): void => {
+          const [x, y] = rt.grid2d(wg)
+          const full = isFull(name)
+          pass.dispatchWorkgroups(full ? x : 1, full ? y : 1, 1)
+        }
+        setup(pass, kF, f, kv8 ? [qr, Kc[li], Ksc[li], Vc[li], Vsc[li]] : [qr, Kc[li], Vc[li], ...tabs], [pt, att])
+        go(kF, n * chunks * KV)
+        if (Lm > ATT_P) {
+          setup(pass, 'attn1_flash_reduce', f, [pt], [att])
+          go('attn1_flash_reduce', Math.ceil((n * H * Dh) / 4 / 64))
+        }
+        r0 += n
+      }
+      return
     }
     for (let r0 = 0; r0 < S; ) {
       // queries in this group: as many as keep both scratch buffers under the cap
