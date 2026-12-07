@@ -130,6 +130,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
       let inv = select(0.0, f32(QM) / mx, mx > 0.0);
       var sg = 0u;
       var pl: array<u32, 8>;
+      for (var m = 0u; m < MB; m = m + 1u) { pl[m] = 0u; }   // by hand: see `la` in matmul_pop.wgsl
       for (var e = 0u; e < 32u; e = e + 1u) {
         let v = a[u * 32u + e];
         let q = min(u32(round(abs(v) * inv)), QM);

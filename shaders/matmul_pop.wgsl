@@ -88,7 +88,12 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
   // lane by lane (this thread's j-th lane is lane j * KS + ks), so that every index into the
   // per-row arrays is a loop constant and they stay in registers
   for (var j = 0u; j < LPT; j = j + 1u) {
-    var la: array<f32, 8>;      // this lane's sum per weight row
+    // this lane's sum per weight row. Zeroed by hand: WGSL zero-initializes a variable each time
+    // its declaration is reached, but Chrome on NVIDIA / Vulkan keeps the previous iteration's
+    // value for a declaration without an initializer inside a loop (measured on a Tesla T4,
+    // Chrome 158), which made every lane a running total.
+    var la: array<f32, 8>;
+    for (var r = 0u; r < NR; r = r + 1u) { la[r] = 0.0; }
     for (var b = j * KS + ks; b < nblk; b = b + LANES) {
       let o = b * STR;
       let sg = xq[o];
