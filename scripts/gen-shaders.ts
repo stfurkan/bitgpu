@@ -66,6 +66,46 @@ const files = readdirSync(shaderDir)
 const shaders = new Map<string, string>()
 for (const file of files) shaders.set(file.slice(0, -'.wgsl'.length), readFileSync(join(shaderDir, file), 'utf8'))
 
+// A variable declared inside a loop without an initializer must be written before it is read.
+// WGSL zero-initializes it each time the declaration is reached, but Chrome on NVIDIA / Vulkan
+// keeps the previous iteration's value (Tesla T4, Chrome 158: integer decode produced running
+// totals there until 0.22.2). So every such declaration is listed here once it has been read
+// for that property; a new one fails the build until it gets an initializer, an explicit
+// zeroing loop, or an entry.
+const LOOP_VARS_WRITTEN_FIRST = new Set([
+  'attention_sg_roll:kd', 'attention_sg_roll:rot', 'attention_wg_roll:rot', 'norm_rope:rot',
+  'rmsnorm_rope_sg:pd', 'rmsnorm_rope_sg:sgn', 'rmsnorm_rope_sg_kv8:pd', 'rmsnorm_rope_sg_kv8:sgn',
+  'matmul_resid_tiled:xr', 'matmul_split_tiled:xr',
+  'matmul_pop:la', 'hadamard_wg:pl', // zeroed by hand on the next line
+])
+function loopVars(name: string, src: string): string[] {
+  const code = src.replace(/\/\/[^\n]*/g, '')
+  const decls = new Map<number, string>()
+  for (const m of code.matchAll(/\bvar\s+(\w+)\s*:\s*[^=;()]+;/g)) decls.set(m.index, m[1])
+  const found: string[] = []
+  const loops: boolean[] = []
+  let stmt = 0 // where the text that leads up to the next '{' starts
+  for (let i = 0; i < code.length; i++) {
+    if (decls.has(i) && loops.some(Boolean)) found.push(`${name}:${decls.get(i)}`)
+    const c = code[i]
+    if (c === '{') loops.push(/\b(for|while|loop)\b/.test(code.slice(stmt, i)))
+    else if (c === '}') loops.pop()
+    // a for header holds two ';' inside its parentheses: only a ';' at depth 0 ends a statement
+    if (c === '{' || c === '}' || (c === ';' && depthAt(code, stmt, i) === 0)) stmt = i + 1
+  }
+  return found
+}
+function depthAt(code: string, from: number, to: number): number {
+  let d = 0
+  for (let i = from; i < to; i++) d += code[i] === '(' ? 1 : code[i] === ')' ? -1 : 0
+  return d
+}
+const unlisted = [...shaders].flatMap(([name, src]) => loopVars(name, src)).filter((v) => !LOOP_VARS_WRITTEN_FIRST.has(v))
+if (unlisted.length) {
+  console.error(`gen-shaders: loop-scoped variable(s) without an initializer: ${unlisted.join(', ')}\n  give each an initializer or zero it by hand (see LOOP_VARS_WRITTEN_FIRST in scripts/gen-shaders.ts)`)
+  process.exit(1)
+}
+
 function variantOf(name: string, base: string, fam: Family): string {
   const code = shaders.get(base)
   if (code === undefined) throw new Error(`gen-shaders: ${name} is generated from ${base}, which does not exist`)
