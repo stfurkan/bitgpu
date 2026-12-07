@@ -61,10 +61,10 @@ not in `models/` needs no extra files. See [models](docs/models.md).
 Against transformers.js on the same Bonsai 1.7B weights, same GPU and prompt, in one page
 (`npm run bench`, on a MacBook Air M1 with 8 GB of RAM):
 
-| | transformers.js 4.3.2 (`dtype: 'q1'`) | bitgpu 0.22 |
+| | transformers.js 4.3.2 (`dtype: 'q1'`) | bitgpu 0.23 |
 | --- | --- | --- |
-| decode | 18.8 tok/s | 106 tok/s |
-| prefill, 156 tokens | 4.9 s | 0.84 s |
+| decode | 19.1 tok/s | 115 tok/s |
+| prefill, 156 tokens | 4.6 s | 0.49 s |
 
 Decode speed per model, in tokens per second:
 
