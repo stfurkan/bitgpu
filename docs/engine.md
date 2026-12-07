@@ -236,6 +236,10 @@ reads the fewest bytes. Prefill gains with it, since prefill rows go through the
 a 4000-token prompt on the 1.7B takes 23 s instead of 46 s with `'f16'` and 20 s instead of
 80 s with `'q8'`.
 
+Safari gains less, because its decode step is bound by the matmuls rather than by attention:
+the 1.7B in Safari 27.2 goes from 27 to 29 tok/s at 2000 tokens and from 21 to 24 at 4000 with
+`'f16'`, and from 20 to 28 and from 15 to 25 with `'q8'`.
+
 #### Sampled decode
 
 Up to 0.23 a sampled step cost 2.5 to 3.5 ms more than a greedy one in Chrome, whatever the
@@ -244,7 +248,8 @@ back before the next step could start. Since 0.24 the draw is a kernel (temperat
 top-p, min-p; repetition and presence penalties from a set of the conversation that stays on
 the GPU), so sampled steps are chained and pipelined like greedy ones and run at greedy speed:
 116 tok/s against 118 on the 1.7B (85-90 before), 75 against 77 on the Ternary-Bonsai-2 2B
-(55-61 before).
+(55-61 before). In Safari 27.2 a sampled step cost about 2 ms more than a greedy one and is
+now level with it too (1.7B: 37 against 37.5 tok/s; 2B: 30 against 30).
 
 The random numbers still come from the seeded generator, one per token, so a seed, the same
 options and the same conversation give the same tokens. The draw is f32 where the CPU's is
