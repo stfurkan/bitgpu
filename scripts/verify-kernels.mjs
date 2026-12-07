@@ -216,6 +216,8 @@ const VARIANT_CASES = {
   // G = 1 (the default): one query head per kv head, so H = KV here
   attn1_scores_kv16: { params: [['u', KVH], ['u', KVH], ['u', D_], ['u', LTOT], ['f', 1 / Math.sqrt(D_)], ['u', 0], ['u', 0], ['u', 0]], ins: [['f32', KVH * D_], ['t', LTOT * KVH * D_], ['f32', LTOT * (D_ / 2)], ['f32', LTOT * (D_ / 2)]], outs: [['f32', KVH * LTOT, 'exact']], dispatch: [Math.ceil((KVH * LTOT) / 64), 1] },
   attn1_scores_sg_kv16: { sg: true, params: [['u', KVH], ['u', KVH], ['u', D_], ['u', LTOT], ['f', 1 / Math.sqrt(D_)], ['u', 0], ['u', 0], ['u', 0]], ins: [['f32', KVH * D_], ['t', LTOT * KVH * D_]], outs: [['f32', KVH * LTOT, 'exact']], dispatch: [KVH * Math.ceil(LTOT / 8), 1] },
+  // defaults: one subgroup, one lane (needs D_ / 4 == the subgroup size, as the sg cases above)
+  attn1_flash_kv16: { sg: true, params: [['u', KVH], ['u', KVH], ['u', D_], ['u', LTOT], ['f', 1 / Math.sqrt(D_)], ['u', 0], ['u', 0], ['u', 0]], ins: [['f32', KVH * D_], ['t', LTOT * KVH * D_], ['t', LTOT * KVH * D_], ['f32', LTOT * (D_ / 2)], ['f32', LTOT * (D_ / 2)]], outs: [['f32', Math.ceil(LTOT / 128) * KVH * (D_ + 4), 'unwritten'], ['f32', KVH * D_, 'exact']], dispatch: [KVH * Math.ceil(LTOT / 128), 1] },
   attn1_mix_kv16: { params: [['u', KVH], ['u', KVH], ['u', D_], ['u', LTOT], ['u', 0], ['u', 0], ['u', 0], ['u', 0]], ins: [['f32', KVH * LTOT], ['t', LTOT * KVH * D_]], outs: [['f32', 2 * KVH * D_, 'exact']], dispatch: [KVH, 1] },
   rmsnorm_sg_af16: { sg: true, params: [['u', 3], ['u', K_], ['f', 1e-6], ['u', 0]], ins: [['f32', 3 * K_], ['f32', K_]], outs: [['t', 3 * K_, 'round']], dispatch: [3, 1] },
   matmul_split_sg_af16: { sg: true, params: [['u', K_], ['u', NB], ['u', 40], ['u', 24], ['u', 24], ['u', 88]], ins: [['t', K_], ['u32', 88 * (K_ / 32)], ['f16u32', 88 * NB]], outs: [['f32', 40, 'close'], ['f32', 24, 'close'], ['f32', 24, 'close']], dispatch: [88, 1] },
@@ -289,11 +291,11 @@ const runPair = async ({ baseSrc, varSrc, pbytes, ins, outs, dispatch, sg, rows,
   if (b.err) return { err: 'variant: ' + b.err }
   const stats = outs.map(([kind, n, check], i) => {
     const base = new Float32Array(a.res[i], 0, n)
-    if (check === 'exact') {
+    if (check === 'exact' || check === 'unwritten') { // unwritten: a binding this case leaves alone (equal, and all zero)
       const x = new Uint32Array(a.res[i], 0, n), y = new Uint32Array(b.res[i], 0, n)
       let diff = 0, nz = 0
       for (let j = 0; j < n; j++) { if (x[j] !== y[j]) diff++; if (base[j] !== 0) nz++ }
-      return { check, ok: diff === 0 && nz > n / 2, msg: `${diff} of ${n} values differ` }
+      return { check, ok: diff === 0 && (check === 'unwritten' ? nz === 0 : nz > n / 2), msg: `${diff} of ${n} values differ` }
     }
     if (check === 'round') {
       const want = new Uint16Array(new Float16Array(base).buffer), got = new Uint16Array(b.res[i], 0, n)
