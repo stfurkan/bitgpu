@@ -45,6 +45,7 @@ const FAMILIES: Family[] = [
       rmsnorm_rope_sg_kv16: 'rmsnorm_rope_sg',
       copy_kv16: 'copy',
       attn1_scores_kv16: 'attn1_scores',
+      attn1_scores_sg_kv16: 'attn1_scores_sg',
       attn1_mix_kv16: 'attn1_mix',
     },
   },
@@ -76,7 +77,7 @@ const LOOP_VARS_WRITTEN_FIRST = new Set([
   'attention_sg_roll:kd', 'attention_sg_roll:rot', 'attention_wg_roll:rot', 'norm_rope:rot',
   'rmsnorm_rope_sg:pd', 'rmsnorm_rope_sg:sgn', 'rmsnorm_rope_sg_kv8:pd', 'rmsnorm_rope_sg_kv8:sgn',
   'matmul_resid_tiled:xr', 'matmul_split_tiled:xr',
-  'matmul_pop:la', 'matmul_pop_rows:la', 'hadamard_wg:pl', // zeroed by hand on the next line
+  'matmul_pop:la', 'matmul_pop_rows:la', 'hadamard_wg:pl', 'attn1_scores_kv8:blk', 'attn1_scores_sg:d', 'attn1_scores_sg_kv8:d', // zeroed by hand on the next line
 ])
 function loopVars(name: string, src: string): string[] {
   const code = src.replace(/\/\/[^\n]*/g, '')

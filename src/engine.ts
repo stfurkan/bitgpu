@@ -547,7 +547,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   }
   // The model ops and the layer runner for this architecture (src/ops.ts, src/layers/).
   const kv: KvCache = { Kc, Vc, Ksc, Vsc }
-  const ops = createOps({ device, A, W, rt, kv, useSG, kv8, roll, COPY_KV, ROWS_MR, prefillTiling: opts.prefillTiling, rollCosT, rollSinT, hadamardSigns, pop, dummy, dummy2 })
+  const ops = createOps({ device, A, W, rt, kv, useSG, sgMax, kv8, roll, COPY_KV, ROWS_MR, prefillTiling: opts.prefillTiling, rollCosT, rollSinT, hadamardSigns, pop, dummy, dummy2 })
   const { rms, lmHead } = ops
   const layerEnv: LayerEnv = { device, A, W, rt, ops, kv, useSG, kv8, roll, actF16, ATT, ROPE_K, ROWS_MR, ROPE_D, rollOnes, rollZeros, pop, dummy, dummy2 }
   const hybrid = A.hybrid ? createHybridLayer(layerEnv) : null

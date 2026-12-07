@@ -55,6 +55,23 @@ export const popStride = (pop: PopCfg): number => pop.mb + 2 + (pop.wbits === 1 
 export const popRowsX = (S: number): number => (S <= 2 ? 2 : 4)
 /** The compiled name of matmul_pop_rows for a mode and its activation rows per thread. */
 export const popRowsKernel = (mode: number, xr: number): string => `matmul_pop_rows_m${mode}x${xr}`
+/** Decode attention (attn1_*): positions per chunk of the weighted value sum. Measured on an M1
+ *  (1.7B and 8B geometry, f16 and q8): 128 is the fastest at 1000 - 2000 positions, 256 a few
+ *  percent ahead at 4000. */
+export const ATT_P = 128
+/** Positions per workgroup of the subgroup scores kernel: 8 is as fast as 16 or 32 at depth and
+ *  the fastest on a short context. */
+export const ATT_PC = 8
+/** Position lanes of attn1_mix: its workgroup is head_dim / 4 columns x lanes, 64 threads or more. */
+export const attLanes = (headDim: number): number => Math.max(1, Math.floor(256 / headDim))
+/** Whether the scores stage runs its subgroup form (attn1_scores_sg): the columns of a key row
+ *  must fill whole subgroups, a thread holds at most 16 vec4 of the query heads, and the
+ *  rolling window (keys rotated at read) has only the thread-per-row form. */
+export const attScoresSG = (A: { heads: number; kv_heads: number; head_dim: number; hybrid?: unknown }, useSG: boolean, sgMax: number, roll: boolean): boolean => {
+  const D4 = A.head_dim / 4
+  if ((globalThis as { __ATT_SG?: boolean }).__ATT_SG === false) return false
+  return useSG && !(roll && !A.hybrid) && sgMax > 0 && D4 % sgMax === 0 && (A.heads / A.kv_heads) * (D4 / sgMax) <= 16
+}
 /** The compiled name of matmul_pop for a mode and shape. */
 export const popKernel = (mode: number, [rows, ks]: [number, number]): string => `matmul_pop_m${mode}r${rows}k${ks}`
 /** A shape as the kernel accepts it for a mode: threads per group 1, 2, 4, 8 or 16, and weight
@@ -142,7 +159,12 @@ export function planKernels(cfg: KernelCfg) {
   // the decode step's attention, whose time does not grow with the context (every model)
   {
     const sfx = kv8 ? '_kv8' : kv16 ? '_kv16' : ''
-    specs.push([`attn1_scores${sfx}`, { ROLL: roll && !A.hybrid ? 1 : 0 }], [`attn1_mix${sfx}`])
+    const G = A.heads / A.kv_heads,
+      D4 = A.head_dim / 4,
+      LN = attLanes(A.head_dim)
+    if (attScoresSG(A, useSG, sgMax, roll)) specs.push([`attn1_scores_sg${sfx}`, { SG: sgMax, G, PC: ATT_PC, CPT: D4 / sgMax }])
+    else specs.push([`attn1_scores${sfx}`, { ROLL: roll && !A.hybrid ? 1 : 0, G }])
+    specs.push(['attn1_soft'], [`attn1_mix${sfx}`, { G, P: ATT_P, D4, LN }], ['attn1_reduce', { P: ATT_P, LN }])
   }
   // short-segment prefill GEMMs: the multi-row scalar kernels at 4 and 8 rows per thread
   for (const n of ['matmul_split_mr', 'matmul_resid_mr']) for (const rows of [4, 8]) specs.push([n, { ROWS: rows }, `${n}${rows}`])

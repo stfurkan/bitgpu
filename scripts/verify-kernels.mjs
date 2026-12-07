@@ -213,8 +213,10 @@ const VARIANT_CASES = {
   attention_sg_kv16_roll: { sg: true, ...attn(true) },
   attention_wg_kv16: attn(false),
   attention_wg_kv16_roll: attn(true),
-  attn1_scores_kv16: { params: [['u', H_], ['u', KVH], ['u', D_], ['u', LTOT], ['f', 1 / Math.sqrt(D_)], ['u', 0], ['u', 0], ['u', 0]], ins: [['f32', H_ * D_], ['t', LTOT * KVH * D_], ['f32', LTOT * (D_ / 2)], ['f32', LTOT * (D_ / 2)]], outs: [['f32', H_ * LTOT, 'exact']], dispatch: [Math.ceil((H_ * LTOT) / 64), 1] },
-  attn1_mix_kv16: { params: [['u', H_], ['u', KVH], ['u', D_], ['u', LTOT], ['u', 0], ['u', 0], ['u', 0], ['u', 0]], ins: [['f32', H_ * LTOT], ['t', LTOT * KVH * D_]], outs: [['f32', H_ * D_, 'exact']], dispatch: [(H_ * D_) / 4, 1] },
+  // G = 1 (the default): one query head per kv head, so H = KV here
+  attn1_scores_kv16: { params: [['u', KVH], ['u', KVH], ['u', D_], ['u', LTOT], ['f', 1 / Math.sqrt(D_)], ['u', 0], ['u', 0], ['u', 0]], ins: [['f32', KVH * D_], ['t', LTOT * KVH * D_], ['f32', LTOT * (D_ / 2)], ['f32', LTOT * (D_ / 2)]], outs: [['f32', KVH * LTOT, 'exact']], dispatch: [Math.ceil((KVH * LTOT) / 64), 1] },
+  attn1_scores_sg_kv16: { sg: true, params: [['u', KVH], ['u', KVH], ['u', D_], ['u', LTOT], ['f', 1 / Math.sqrt(D_)], ['u', 0], ['u', 0], ['u', 0]], ins: [['f32', KVH * D_], ['t', LTOT * KVH * D_]], outs: [['f32', KVH * LTOT, 'exact']], dispatch: [KVH * Math.ceil(LTOT / 8), 1] },
+  attn1_mix_kv16: { params: [['u', KVH], ['u', KVH], ['u', D_], ['u', LTOT], ['u', 0], ['u', 0], ['u', 0], ['u', 0]], ins: [['f32', KVH * LTOT], ['t', LTOT * KVH * D_]], outs: [['f32', 2 * KVH * D_, 'exact']], dispatch: [KVH, 1] },
   rmsnorm_sg_af16: { sg: true, params: [['u', 3], ['u', K_], ['f', 1e-6], ['u', 0]], ins: [['f32', 3 * K_], ['f32', K_]], outs: [['t', 3 * K_, 'round']], dispatch: [3, 1] },
   matmul_split_sg_af16: { sg: true, params: [['u', K_], ['u', NB], ['u', 40], ['u', 24], ['u', 24], ['u', 88]], ins: [['t', K_], ['u32', 88 * (K_ / 32)], ['f16u32', 88 * NB]], outs: [['f32', 40, 'close'], ['f32', 24, 'close'], ['f32', 24, 'close']], dispatch: [88, 1] },
   matmul_resid_mr_sg_af16: { sg: true, rows: 4, params: [['u', 90], ['u', K_], ['u', NB], ['u', 23], ['u', 0], ['u', 0]], ins: [['t', K_], ['u32', 90 * (K_ / 32)], ['f16u32', 90 * NB], ['f32', 90]], outs: [['f32', 90, 'close']], dispatch: [23, 1] },
@@ -431,7 +433,11 @@ console.log('\ntop-K (topk_scan + topk_merge) and greedy argmax (argmax_chunks +
 //    cache - short and long contexts, a context that is not a multiple of the 64 threads.
 const runAttn1 = async ({ src, cases }) => {
   const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' })
-  const device = await adapter.requestDevice()
+  const info = adapter.info ?? {}
+  const sgMax = info.subgroupMaxSize ?? 32
+  // the subgroup scores form: only with uniform subgroups (a workgroup must be one subgroup)
+  const sgSize = adapter.features.has('subgroups') && (info.subgroupMinSize ?? sgMax) === sgMax ? sgMax : 0
+  const device = await adapter.requestDevice({ requiredFeatures: sgSize ? ['subgroups'] : [] })
   device.pushErrorScope('validation')
   const U = GPUBufferUsage
   const mk = (code, constants) => device.createComputePipeline({ layout: 'auto', compute: { module: device.createShaderModule({ code }), entryPoint: 'main', constants } })
@@ -445,29 +451,69 @@ const runAttn1 = async ({ src, cases }) => {
     let s = seed >>> 0
     const rnd = () => ((s = (Math.imul(s, 1664525) + 1013904223) >>> 0) / 4294967296) - 0.5
     const q = new Float32Array(H * D).map(() => rnd() * 2)
-    const params = (a, b, c, d, f) => { const buf = new ArrayBuffer(32); const dv = new DataView(buf); [a, b, c, d].forEach((v, i) => dv.setUint32(i * 4, v, true)); if (f !== undefined) dv.setFloat32(16, f, true); return new Uint8Array(buf) }
+    const params = (a, b, c, d, f, S = 1, r0 = 0) => { const buf = new ArrayBuffer(32); const dv = new DataView(buf); [a, b, c, d].forEach((v, i) => dv.setUint32(i * 4, v, true)); if (f !== undefined) dv.setFloat32(16, f, true); dv.setUint32(20, S, true); dv.setUint32(24, r0, true); return new Uint8Array(buf) }
+    const params2 = (...w) => { const buf = new ArrayBuffer(32); const dv = new DataView(buf); w.forEach((v, i) => dv.setUint32(i * 4, v, true)); return new Uint8Array(buf) }
     const scale = 1 / Math.sqrt(D)
     let kB, vB
     if (q8) { // packed snorm8 + one scale per 32 elements
       const pack = () => { const w = new Uint32Array(L * KV * D / 4).map(() => (Math.random() * 4294967296) >>> 0); const sc = new Float32Array(L * KV * D / 32).map(() => 0.5 + Math.abs(rnd())); return [up(w), up(sc)] }
       kB = pack(); vB = pack()
     } else { kB = [up(new Float32Array(L * KV * D).map(() => rnd() * 2))]; vB = [up(new Float32Array(L * KV * D).map(() => rnd() * 2))] }
-    const qB = up(q), sc = sto(H * L), a = sto(H * D), b = sto(H * D)
+    const qB = up(q), a = sto(H * D), b = sto(H * D)
     const sfx = q8 ? '_kv8' : ''
-    const pS = mk(src['attn1_scores' + sfx]), pM = mk(src['attn1_mix' + sfx]), pR = mk(src['attention_online_cache' + sfx], { WGD: D })
+    const G = H / KV, D4 = D / 4, LN = Math.max(1, 64 / D4), P = 128
+    const pR = mk(src['attention_online_cache' + sfx], { WGD: D })
+    const pSoft = mk(src.attn1_soft), pM = mk(src['attn1_mix' + sfx], { G, P, D4, LN }), pRed = mk(src.attn1_reduce, { P, LN })
+    const grid = (wg) => { const y = Math.ceil(wg / 65535); return [Math.ceil(wg / y), y] }
+    // the four stages for S queries (query s = row r0 + s of qBuf, seeing L0 + s positions) into `outB`
+    const chain = (pass, pS, sgForm, qBuf, S, r0, L0, outB) => {
+      const Lm = L0 + S - 1, chunks = Math.ceil(Lm / P)
+      const sc = sto(S * H * Lm), part = sto(S * chunks * LN * H * D), sum = sto(S * H)
+      const uS = uni(params(H, KV, D, L0, scale, S, r0)), uM = uni(params2(H, KV, D, L0, S, r0))
+      pass.setPipeline(pS); pass.setBindGroup(0, bind(pS, sgForm ? [uS, qBuf, ...kB, sc] : [uS, qBuf, ...kB, qBuf, qBuf, sc]))
+      pass.dispatchWorkgroups(...(sgForm ? grid(S * Math.ceil(Lm / 8) * KV) : grid(Math.ceil((S * Lm * KV) / 64))), 1)
+      pass.setPipeline(pSoft); pass.setBindGroup(0, bind(pSoft, [uM, sc, sum])); pass.dispatchWorkgroups(...grid(S * H), 1)
+      pass.setPipeline(pM); pass.setBindGroup(0, bind(pM, [uM, sc, ...vB, part])); pass.dispatchWorkgroups(...grid(S * chunks * KV), 1)
+      pass.setPipeline(pRed); pass.setBindGroup(0, bind(pRed, [uM, part, sum, outB])); pass.dispatchWorkgroups(...grid(Math.ceil((S * H * D4) / 64)), 1)
+    }
+    const forms = [['', mk(src['attn1_scores' + sfx], { G }), false]]
+    if (sgSize && D4 % sgSize === 0 && G * (D4 / sgSize) <= 16) forms.push(['sg ', mk(src['attn1_scores_sg' + sfx], { SG: sgSize, G, PC: 8, CPT: D4 / sgSize }), true])
     const enc = device.createCommandEncoder()
     const pass = enc.beginComputePass()
-    pass.setPipeline(pS); pass.setBindGroup(0, bind(pS, [uni(params(H, KV, D, L, scale)), qB, ...kB, qB, qB, sc])); pass.dispatchWorkgroups(Math.ceil((H * L) / 64))
-    pass.setPipeline(pM); pass.setBindGroup(0, bind(pM, [uni(params(H, KV, D, L)), sc, ...vB, a])); pass.dispatchWorkgroups((H * D) / 4)
+    const outs = forms.map(() => sto(H * D))
+    forms.forEach(([, pS, sgForm], i) => chain(pass, pS, sgForm, qB, 1, 0, L, outs[i]))
     // the reference: S = 1 query at position L - 1 (Params: S, H, KV, D, scale, posBase)
     const rp = new ArrayBuffer(32); const dv = new DataView(rp); [1, H, KV, D].forEach((v, i) => dv.setUint32(i * 4, v, true)); dv.setFloat32(16, scale, true); dv.setUint32(20, L - 1, true)
     pass.setPipeline(pR); pass.setBindGroup(0, bind(pR, [uni(new Uint8Array(rp)), qB, ...(q8 ? [kB[0], kB[1], vB[0], vB[1]] : [kB[0], vB[0]]), b])); pass.dispatchWorkgroups(H)
     pass.end()
     device.queue.submit([enc.finish()])
-    const ga = await read(a, H * D), gb = await read(b, H * D)
-    let mad = 0, ref = 0
-    for (let i = 0; i < ga.length; i++) { mad = Math.max(mad, Math.abs(ga[i] - gb[i])); ref = Math.max(ref, Math.abs(gb[i])) }
-    out.push({ name, mad, ref })
+    const gb = await read(b, H * D)
+    for (let f = 0; f < forms.length; f++) {
+      const ga = await read(outs[f], H * D)
+      let mad = 0, ref = 0
+      for (let i = 0; i < ga.length; i++) { mad = Math.max(mad, Math.abs(ga[i] - gb[i])); ref = Math.max(ref, Math.abs(gb[i])) }
+      out.push({ name: forms[f][0] + name, mad, ref })
+    }
+    // Rows: S queries in one dispatch (query s sees L0 + s positions), at a row offset, against
+    // each query alone - bit for bit, which is what makes a prefilled row equal a decode step.
+    if (L >= 4) {
+      const S = 3, R0 = 2, L0 = L - S + 1
+      const qRows = new Float32Array((R0 + S) * H * D).map(() => rnd() * 2), qRB = up(qRows)
+      for (const [label, pS, sgForm] of forms) {
+        const e3 = device.createCommandEncoder(), p3 = e3.beginComputePass()
+        const all = sto((R0 + S) * H * D), one = [0, 1, 2].map(() => sto((R0 + S) * H * D))
+        chain(p3, pS, sgForm, qRB, S, R0, L0, all)
+        for (let q1 = 0; q1 < S; q1++) chain(p3, pS, sgForm, qRB, 1, R0 + q1, L0 + q1, one[q1])
+        p3.end(); device.queue.submit([e3.finish()])
+        const A_ = new Uint32Array((await read(all, (R0 + S) * H * D)).buffer)
+        let diff = 0, nz = 0
+        for (let q1 = 0; q1 < S; q1++) {
+          const B_ = new Uint32Array((await read(one[q1], (R0 + S) * H * D)).buffer), o = (R0 + q1) * H * D
+          for (let i = 0; i < H * D; i++) { if (A_[o + i] !== B_[o + i]) diff++; if (A_[o + i] !== 0) nz++ }
+        }
+        out.push({ name: `${label}rows ${name}`, mad: diff + (nz > 0 ? 0 : 1), ref: 1, exact: true })
+      }
+    }
     if (!q8) {
       // ROLL = 1 (keys rotated at read by their cache row) against ROLL = 0 on keys rotated here
       const half = D / 2, f = Math.fround
@@ -478,10 +524,10 @@ const runAttn1 = async ({ src, cases }) => {
         const o = (j * KV + g) * D, rot = d < half ? -k[o + d + half] : k[o + d - half], rb = j * half + (d % half)
         kr[o + d] = f(f(k[o + d] * cosT[rb]) + f(rot * sinT[rb]))
       }
-      const s0 = sto(H * L), s1 = sto(H * L), pS1 = mk(src.attn1_scores, { ROLL: 1 })
+      const s0 = sto(H * L), s1 = sto(H * L), pS = mk(src.attn1_scores, { G }), pS1 = mk(src.attn1_scores, { ROLL: 1, G })
       const e2 = device.createCommandEncoder(), p2 = e2.beginComputePass(), u2 = uni(params(H, KV, D, L, scale))
-      p2.setPipeline(pS); p2.setBindGroup(0, bind(pS, [u2, qB, up(kr), qB, qB, s0])); p2.dispatchWorkgroups(Math.ceil((H * L) / 64))
-      p2.setPipeline(pS1); p2.setBindGroup(0, bind(pS1, [u2, qB, up(k), up(cosT), up(sinT), s1])); p2.dispatchWorkgroups(Math.ceil((H * L) / 64))
+      p2.setPipeline(pS); p2.setBindGroup(0, bind(pS, [u2, qB, up(kr), qB, qB, s0])); p2.dispatchWorkgroups(Math.ceil((KV * L) / 64))
+      p2.setPipeline(pS1); p2.setBindGroup(0, bind(pS1, [u2, qB, up(k), up(cosT), up(sinT), s1])); p2.dispatchWorkgroups(Math.ceil((KV * L) / 64))
       p2.end(); device.queue.submit([e2.finish()])
       const r0 = await read(s0, H * L), r1 = await read(s1, H * L)
       let m2 = 0, ref2 = 0
@@ -493,20 +539,20 @@ const runAttn1 = async ({ src, cases }) => {
   device.destroy()
   return { out, err: val && val.message }
 }
-console.log('\ndecode attention (attn1_scores + attn1_mix) vs the online kernel')
+console.log('\ndecode attention (attn1 scores, soft, mix, reduce) vs the online kernel; rows vs one query, bit for bit')
 {
   const page = await browser.newPage()
   page.on('console', (m) => { if (m.type() === 'error') console.log('  [page error]', m.text()) })
   await page.goto(`http://127.0.0.1:${port}/`)
   await page.waitForFunction(() => !!navigator.gpu, { timeout: 10000 })
-  const src = Object.fromEntries(['attn1_scores', 'attn1_mix', 'attn1_scores_kv8', 'attn1_mix_kv8', 'attention_online_cache', 'attention_online_cache_kv8'].map((n) => [n, readFileSync(join(REPO, 'shaders', `${n}.wgsl`), 'utf8')]))
+  const src = Object.fromEntries(['attn1_scores', 'attn1_scores_sg', 'attn1_soft', 'attn1_mix', 'attn1_reduce', 'attn1_scores_kv8', 'attn1_scores_sg_kv8', 'attn1_mix_kv8', 'attention_online_cache', 'attention_online_cache_kv8'].map((n) => [n, readFileSync(join(REPO, 'shaders', `${n}.wgsl`), 'utf8')]))
   const cases = []
   let seed = 11
-  for (const q8 of [false, true]) for (const [H, KV, D, L] of [[8, 2, 256, 1], [8, 2, 256, 37], [8, 2, 256, 430], [16, 4, 256, 1500], [4, 2, 128, 65]]) cases.push({ name: `${q8 ? 'q8 ' : 'f32'} H=${H} KV=${KV} D=${D} L=${L}`, H, KV, D, L, q8, seed: seed++ })
+  for (const q8 of [false, true]) for (const [H, KV, D, L] of [[8, 2, 256, 1], [8, 2, 256, 37], [8, 2, 256, 430], [16, 4, 256, 1500], [4, 2, 128, 65], [16, 8, 128, 300]]) cases.push({ name: `${q8 ? 'q8 ' : 'f32'} H=${H} KV=${KV} D=${D} L=${L}`, H, KV, D, L, q8, seed: seed++ })
   const r = await page.evaluate(runAttn1, { src, cases })
   if (r.err) { console.log(`  [FAIL] validation: ${r.err}`); fails++ }
   for (const c of r.out) {
-    const ok = c.mad <= 2e-5 * Math.max(1, c.ref) && c.ref > 0
+    const ok = c.exact ? c.mad === 0 : c.mad <= 2e-5 * Math.max(1, c.ref) && c.ref > 0
     if (!ok) fails++
     console.log(`  [${ok ? 'PASS' : 'FAIL'}] ${c.name.padEnd(28)} max|Δ|=${c.mad.toExponential(2)} (largest value ${c.ref.toFixed(2)})`)
   }

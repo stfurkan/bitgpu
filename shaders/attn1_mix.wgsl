@@ -1,54 +1,49 @@
-// Decode-step attention for the Qwen3.5 full-attention layers, stage 2 of 2: softmax over the
-// scores of attn1_scores.wgsl and the weighted sum of the cached values. One workgroup per
-// (head, four output dims); its 64 threads split the positions between them (thread t takes
-// positions t, t + 64, ...), find the largest score, then sum exp(score - max) and
-// exp(score - max) * v, each through a workgroup reduction. The softmax is redone by every
-// workgroup of a head (64 of them at head_dim 256): cheap, and it keeps this to one dispatch.
+// Decode-step attention, stage 3 of 4: the weighted sum of the cached values, split over chunks
+// of P positions.
+//
+// A workgroup is one (query, chunk, kv head). Its threads lie along head_dim - a thread owns
+// one vec4 column of the value rows, in LN position lanes (LN = 64 / (D / 4), at least 1) - so
+// a value row is read once, by neighbouring threads, for all G = H / KV heads that share it.
+// Each thread adds weight * value over its positions of the chunk and writes its partial sum;
+// attn1_reduce adds the partials of a (query, head, column) in order and normalizes.
+//
+// The chunks are cut at fixed positions (chunk c = positions c * P ...), so a query's partial
+// sums - and with them its result, bit for bit - depend only on its own position count, not on
+// how many queries share the dispatch. Queries (S) as in attn1_scores.wgsl.
+override G: u32 = 1u;         // query heads per kv head (H / KV), at most 8
+override P: u32 = 128u;       // positions per chunk
+override D4: u32 = 32u;       // head_dim / 4
+override LN: u32 = 2u;        // position lanes: max(1, 64 / D4)
+override WGS: u32 = D4 * LN;  // (derived: do not set)
 alias kv_t = f32; // K/V cache storage type; the _kv16 variant (scripts/gen-shaders.ts) stores f16
-struct Params { H: u32, KV: u32, D: u32, L: u32, S: u32, R0: u32, _2: u32, _3: u32 };   // S, R0: see attn1_scores.wgsl
+struct Params { H: u32, KV: u32, D: u32, L: u32, S: u32, R0: u32, _2: u32, _3: u32 };
 @group(0) @binding(0) var<uniform> p: Params;
-@group(0) @binding(1) var<storage, read> scores: array<f32>;      // [H, L]
+@group(0) @binding(1) var<storage, read> w: array<f32>;           // [S, H, L + S - 1] softmax weights (attn1_soft)
 @group(0) @binding(2) var<storage, read> vc: array<vec4<kv_t>>;   // cache [cap*KV, D/4]
-@group(0) @binding(3) var<storage, read_write> outp: array<vec4<f32>>; // [H, D/4]
-var<workgroup> rmax: array<f32, 64>;
-var<workgroup> racc: array<vec4<f32>, 64>;
-var<workgroup> rsum: array<f32, 64>;
+@group(0) @binding(3) var<storage, read_write> part: array<vec4<f32>>; // [S, chunks * LN, H, D/4]
 
-@compute @workgroup_size(64)
+@compute @workgroup_size(WGS)
 fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
-  let w = wid.y * nwg.x + wid.x;          // (head, chunk of four dims)
-  let D4 = p.D / 4u;
+  let wg = wid.y * nwg.x + wid.x;
   let S = max(p.S, 1u);
-  let live = w < S * p.H * D4;            // a padded grid can overshoot: compute, write nothing
-  let s = min(w / (p.H * D4), S - 1u);    // query
-  let h = (w / D4) % p.H;
-  let c = w % D4;
-  let t = lid.x;
-  let L = p.L + s;                        // positions this query sees
-  let sb = (s * p.H + h) * (p.L + S - 1u);
-  let hkv = h / (p.H / p.KV);
-  var m = -3.0e38;
-  for (var j = t; j < L; j = j + 64u) { m = max(m, scores[sb + j]); }
-  rmax[t] = m;
-  workgroupBarrier();
-  for (var s = 32u; s > 0u; s = s >> 1u) {
-    if (t < s) { rmax[t] = max(rmax[t], rmax[t + s]); }
-    workgroupBarrier();
+  let Lm = p.L + S - 1u;
+  let chunks = (Lm + P - 1u) / P;
+  if (wg >= S * chunks * p.KV) { return; }
+  let k = wg % p.KV;
+  let ch = (wg / p.KV) % chunks;
+  let s = wg / (p.KV * chunks);
+  let Ls = p.L + s;                       // positions this query sees
+  if (ch * P >= Ls) { return; }           // a chunk past this query's positions: nothing to add, never read
+  let c = lid.x % D4;
+  let lane = lid.x / D4;
+  let wb = (s * p.H + k * G) * Lm;
+  var acc: array<vec4<f32>, 8>;
+  let hi = min(Ls, (ch + 1u) * P);
+  for (var j = ch * P + lane; j < hi; j = j + LN) {
+    let row = j * p.KV + k;
+    let v = vec4<f32>(vc[row * D4 + c]);
+    for (var g = 0u; g < G; g = g + 1u) { acc[g] = acc[g] + w[wb + g * Lm + j] * v; }
   }
-  let top = rmax[0];
-  var acc = vec4<f32>(0.0);
-  var l = 0.0;
-  for (var j = t; j < L; j = j + 64u) {
-    let e = exp(scores[sb + j] - top);
-    l = l + e;
-    acc = acc + e * vec4<f32>(vc[(j * p.KV + hkv) * D4 + c]);
-  }
-  racc[t] = acc;
-  rsum[t] = l;
-  workgroupBarrier();
-  for (var s = 32u; s > 0u; s = s >> 1u) {
-    if (t < s) { racc[t] = racc[t] + racc[t + s]; rsum[t] = rsum[t] + rsum[t + s]; }
-    workgroupBarrier();
-  }
-  if (t == 0u && live) { outp[((p.R0 + s) * p.H + h) * D4 + c] = racc[0] / rsum[0]; }
+  let pb = ((s * chunks + ch) * LN + lane) * p.H + k * G;
+  for (var g = 0u; g < G; g = g + 1u) { part[(pb + g) * D4 + c] = acc[g]; }
 }

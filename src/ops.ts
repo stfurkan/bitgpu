@@ -1,7 +1,7 @@
 // Model ops on top of the dispatch runtime: the kernel choice for each matmul / norm / cache
 // write by row count and device path. Shared by both layer runners and the engine's lm_head.
 import type { GpuWeight } from './loader'
-import { popKernel, popRowsKernel, popRowsX, popShape, popStride, type PopCfg } from './pipelines'
+import { ATT_P, ATT_PC, attLanes, attScoresSG, popKernel, popRowsKernel, popRowsX, popShape, popStride, type PopCfg } from './pipelines'
 import { isWebKit, type Field, type Runtime } from './runtime'
 import type { EngineOptions, ManifestArch } from './types'
 
@@ -20,6 +20,8 @@ export interface OpsEnv {
   rt: Runtime
   kv: KvCache
   useSG: boolean
+  /** the adapter's uniform subgroup size (meaningful when useSG) */
+  sgMax: number
   kv8: boolean
   roll: boolean
   COPY_KV: string
@@ -360,45 +362,81 @@ export function createOps(env: OpsEnv) {
     if (roll) ins.push(env.rollCosT!, env.rollSinT!) // read-time K rotation tables
     return ins
   }
-  // Decode-step attention whose time does not grow with the context: every (head, cached
-  // position) its own thread for the scores (attn1_scores), then softmax and the weighted sum
-  // of V (attn1_mix). For every cache mode: f32, f16, q8, and the rolling window, whose
-  // unroped keys the scores kernel rotates at read. The scores buffer
-  // [heads, positions] is shared by every layer (their dispatches run in order) and regrown by
+  // Decode-step attention spread over threads instead of walking the cached positions in series
+  // (four short dispatches; see shaders/attn1_scores.wgsl):
+  //   scores  q . k for every position, each key row read once for the G = H / KV heads that
+  //           share it - laid along head_dim in one subgroup where the device has subgroups,
+  //           else one thread per key row
+  //   soft    exp(score - max) in place and its sum, once per head
+  //   mix     weight * value, split over chunks of ATT_P positions, each value row read once
+  //   reduce  the chunks' partial sums added in order, divided by the sum of the weights
+  // For every cache mode: f32, f16, q8, and the rolling window, whose unroped keys the scores
+  // kernel rotates at read. The scratch buffers (scores [S, H, positions], the partial sums and
+  // the weight sums) are shared by every layer (their dispatches run in order) and regrown by
   // doubling as the context grows: the decode pool rebuilds a bind group when a bound buffer
   // changes, and a destroyed buffer lives on until the submitted work that uses it is done.
-  let attScores: GPUBuffer | null = null
   //
   // S > 1 (integer prefill): the S queries of a segment, query s seeing L + s positions, in
-  // chunks of rows whose scores fit ATT_ROWS_BYTES. Each query gets the decode step's values
-  // bit for bit, which the serial prefill kernels do not give (they sum in another order, and
-  // int8 rounding turns a last-bit difference into a different token now and then).
-  const ATT_ROWS_BYTES = 32 << 20
+  // groups of rows whose scores AND partial sums each fit ATT_ROWS_BYTES (and the device's
+  // binding limit). Each query gets the decode step's values bit for bit, whatever the group
+  // size: the serial prefill kernels sum in another order, and int8 rounding turns a last-bit
+  // difference into a different token now and then.
+  const ATT_ROWS_BYTES = Math.min(32 << 20, env.device.limits.maxStorageBufferBindingSize)
+  const ATT_LN = attLanes(Dh)
+  const attSG = attScoresSG(A, useSG, env.sgMax, roll)
+  let attScores: GPUBuffer | null = null
+  let attPart: GPUBuffer | null = null
+  let attSum: GPUBuffer | null = null
+  const grow = (b: GPUBuffer | null, need: number, min: number): GPUBuffer => {
+    if (b && b.size >= need) return b
+    b?.destroy()
+    return env.device.createBuffer({ size: Math.max(min, 1 << (32 - Math.clz32(need - 1))), usage: GPUBufferUsage.STORAGE })
+  }
   function attn1(pass: GPUComputePassEncoder, qr: GPUBuffer, li: number, L: number, att: GPUBuffer, S = 1): void {
     const H = A.heads,
       KV = A.kv_heads
     const sfx = kv8 ? '_kv8' : COPY_KV === 'copy_kv16' ? '_kv16' : ''
+    const kS = `${attSG ? 'attn1_scores_sg' : 'attn1_scores'}${sfx}`,
+      kM = `attn1_mix${sfx}`
     const tabs = roll ? [env.rollCosT!, env.rollSinT!] : [qr, qr] // read only when rolling
-    const fullS = isFull(`attn1_scores${sfx}`),
-      fullM = isFull(`attn1_mix${sfx}`) // each on its own, so a profile can leave one out
+    const perRow = (n: number, r0: number): [number, number] => {
+      const Lm = L + r0 + n - 1
+      return [H * Lm * 4, Math.ceil(Lm / ATT_P) * ATT_LN * H * Dh * 4] // scores, partial sums: bytes per query
+    }
     for (let r0 = 0; r0 < S; ) {
-      // rows in this chunk: as many as keep [rows, H, positions of the last row] under the cap
+      // queries in this group: as many as keep both scratch buffers under the cap
       let n = S - r0
-      while (n > 1 && n * H * (L + r0 + n - 1) * 4 > ATT_ROWS_BYTES) n = Math.ceil(n / 2)
+      while (n > 1 && n * Math.max(...perRow(n, r0)) > ATT_ROWS_BYTES) n = Math.ceil(n / 2)
       const L0 = L + r0,
-        Lm = L0 + n - 1
-      const need = n * H * Lm * 4
-      if (!attScores || attScores.size < need) {
-        attScores?.destroy()
-        attScores = env.device.createBuffer({ size: Math.max(H * 1024 * 4, 1 << (32 - Math.clz32(need - 1))), usage: GPUBufferUsage.STORAGE })
+        Lm = L0 + n - 1,
+        chunks = Math.ceil(Lm / ATT_P)
+      const [bs, bp] = perRow(n, r0)
+      attScores = grow(attScores, n * bs, H * 1024 * 4)
+      attPart = grow(attPart, n * bp, 8 * ATT_LN * H * Dh * 4)
+      attSum = grow(attSum, n * H * 4, 256 * H * 4)
+      const sc = attScores,
+        pt = attPart,
+        sm = attSum
+      const fS: Field[] = [['u', H], ['u', KV], ['u', Dh], ['u', L0], ['f', 1 / Math.sqrt(Dh)], ['u', n], ['u', r0], ['u', 0]]
+      const fM: Field[] = [['u', H], ['u', KV], ['u', Dh], ['u', L0], ['u', n], ['u', r0], ['u', 0], ['u', 0]]
+      const go = (name: string, wg: number): void => {
+        const [x, y] = rt.grid2d(wg)
+        const f = isFull(name)
+        pass.dispatchWorkgroups(f ? x : 1, f ? y : 1, 1)
       }
-      const sc = attScores
-      setup(pass, `attn1_scores${sfx}`, [['u', H], ['u', KV], ['u', Dh], ['u', L0], ['f', 1 / Math.sqrt(Dh)], ['u', n], ['u', r0], ['u', 0]], kv8 ? [qr, Kc[li], Ksc[li], ...tabs] : [qr, Kc[li], ...tabs], [sc])
-      const [sx, sy] = rt.grid2d(Math.ceil((n * H * Lm) / 64))
-      pass.dispatchWorkgroups(fullS ? sx : 1, fullS ? sy : 1, 1)
-      setup(pass, `attn1_mix${sfx}`, [['u', H], ['u', KV], ['u', Dh], ['u', L0], ['u', n], ['u', r0], ['u', 0], ['u', 0]], kv8 ? [sc, Vc[li], Vsc[li]] : [sc, Vc[li]], [att])
-      const [mx, my] = rt.grid2d((n * H * Dh) / 4)
-      pass.dispatchWorkgroups(fullM ? mx : 1, fullM ? my : 1, 1)
+      if (attSG) {
+        setup(pass, kS, fS, kv8 ? [qr, Kc[li], Ksc[li]] : [qr, Kc[li]], [sc])
+        go(kS, n * Math.ceil(Lm / ATT_PC) * KV)
+      } else {
+        setup(pass, kS, fS, kv8 ? [qr, Kc[li], Ksc[li], ...tabs] : [qr, Kc[li], ...tabs], [sc])
+        go(kS, Math.ceil((n * Lm * KV) / 64))
+      }
+      setup(pass, 'attn1_soft', fM, [], [sc, sm])
+      go('attn1_soft', n * H)
+      setup(pass, kM, fM, kv8 ? [sc, Vc[li], Vsc[li]] : [sc, Vc[li]], [pt])
+      go(kM, n * chunks * KV)
+      setup(pass, 'attn1_reduce', fM, [pt, sm], [att])
+      go('attn1_reduce', Math.ceil((n * H * Dh) / 4 / 64))
       r0 += n
     }
   }
