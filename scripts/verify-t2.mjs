@@ -111,6 +111,31 @@ const pageRun = async ({ base, tag, ids, nGen, extra, question }) => {
     engine.resetCache()
     out.long16 = (await engine.generate(long.slice(0, 200), { maxTokens: 8 })).tokens
     delete globalThis.__SEG
+    // sampled decode with the draw on the GPU: deterministic, equal to one batch at a time and to
+    // the CPU draw, and a stop-cut turn leaves the state the one-batch-at-a-time route reaches
+    {
+      const SO = { temperature: 0.8, topK: 20, topP: 0.9, minP: 0.02, repetitionPenalty: 1.1, seed: 5 }
+      const eq = (a, b) => JSON.stringify(a) === JSON.stringify(b)
+      const runS = async (o = {}, hook = {}) => { Object.assign(globalThis, hook); engine.resetCache(); try { return (await engine.generate(ids, { ...SO, maxTokens: 16, ...o })).tokens } finally { for (const k of Object.keys(hook)) delete globalThis[k] } }
+      const freeS = await runS()
+      const d2 = ids.slice(0, 3)
+      const s = { det: eq(freeS, await runS()) && !eq(freeS, await runS({ seed: 6 })), pipe: eq(freeS, await runS({}, { __DECODE_PIPE: 1 })), cpu: eq(freeS, await runS({}, { __GPU_SAMPLE: false })), stops: [], tried: [] }
+      for (let pos = 0; pos < 16 && s.tried.length < 4; pos++) {
+        if (freeS.indexOf(freeS[pos]) !== pos) continue
+        s.tried.push(pos)
+        const g = await runS({ stopTokens: [freeS[pos]] })
+        const c = (await engine.generate(d2, { ...SO, maxTokens: 6, reuseCache: true })).tokens
+        // the reference: the same tokens decoded one batch at a time, then the same reuse turn
+        globalThis.__DECODE_PIPE = 1
+        engine.resetCache()
+        const g1 = (await engine.generate(ids, { ...SO, maxTokens: pos })).tokens
+        delete globalThis.__DECODE_PIPE
+        const c1 = (await engine.generate(d2, { ...SO, maxTokens: 6, reuseCache: true })).tokens
+        if (!eq(g, freeS.slice(0, pos)) || !eq(g, g1) || !eq(c, c1)) s.stops.push(pos)
+      }
+      out.sampledGpu = s
+      engine.resetCache()
+    }
     // snapshot: save after a turn, restore into a fresh engine, continue with reuse
     engine.resetCache()
     const g1 = (await engine.generate(ids, { maxTokens: 6 })).tokens
@@ -235,6 +260,13 @@ try {
     check('snapshot restore + continue == cold prefill', JSON.stringify(t.snapRestored) === JSON.stringify(t.snapFull), `${JSON.stringify(t.snapRestored)} (${t.snapBytes} B)`)
     // q8 rounds K/V to 8 bits: the tokens follow the reference until the first near-tie
     check(`q8 KV cache engaged, greedy tokens follow the reference`, t.q8mode === 'q8' && lead(t.q8Gen) >= 16, `${lead(t.q8Gen)}/${KG.length}`)
+    {
+      const s = t.sampledGpu
+      check('sampled, GPU draw: same seed same tokens, another seed other tokens', s.det)
+      check('sampled, GPU draw: pipelined batches == one batch at a time', s.pipe)
+      check('sampled, GPU draw (f32) == CPU draw (f64), same seed', s.cpu)
+      check(`sampled, GPU draw: stop token at positions ${s.tried.join(',')}, then a sampled reuse turn == the unpipelined route`, s.stops.length === 0 && s.tried.length >= 3, `failed at ${s.stops.join(',') || '-'}`)
+    }
     check('fromGguf(staged .gguf) == committed manifest and aux', t.ggufManifestEq && t.ggufAuxEq)
     check('engine from fromGguf: same tokens', JSON.stringify(t.ggufGen) === JSON.stringify(t.gen.slice(0, 16)))
     if (t.chat) {

@@ -486,21 +486,61 @@ try {
         }
         checks.push(['greedy: maxTokens 1..10, then reuse == cold', bad.length === 0, bad.join(',')])
         // a stop token at every position where the free run's token is new (0 = the very first token)
-        for (const [label, opts] of [['greedy', {}], ['greedy, one batch at a time', { pipe1: true }], ['sampled path', { temperature: 0.01, topK: 1, seed: 1 }]]) {
+        for (const [label, opts] of [['greedy', {}], ['greedy, one batch at a time', { pipe1: true }], ['sampled, GPU draw (top-1)', { temperature: 0.01, topK: 1, seed: 1 }], ['sampled, CPU draw (top-1)', { temperature: 0.01, topK: 1, seed: 1, cpu: true }]]) {
           bad = []
           const tried = []
           for (let pos = 0; pos <= 10; pos++) {
             if (free.indexOf(free[pos]) !== pos) continue
             tried.push(pos)
-            const { pipe1, ...go } = opts
+            const { pipe1, cpu, ...go } = opts
             if (pipe1) globalThis.__DECODE_PIPE = 1
+            if (cpu) globalThis.__GPU_SAMPLE = false
             e.resetCache()
             const g = (await e.generate(prompt, { maxTokens: N, stopTokens: [free[pos]], ...go })).tokens
+            delete globalThis.__GPU_SAMPLE
             const c = await cont()
             delete globalThis.__DECODE_PIPE
             if (!eq(g, free.slice(0, pos)) || !eq(c, await cold([...prompt, ...g]))) bad.push(pos)
           }
           checks.push([`${label}: stop token at positions ${tried.join(',')}, then reuse == cold`, bad.length === 0 && tried.length >= 4, `failed at ${bad.join(',') || '-'}`])
+        }
+        // Real sampling with the draw on the GPU (sampler_draw), which runs the pipelined loop:
+        // deterministic, equal to one batch at a time, and a turn cut by maxTokens or by a stop
+        // token leaves the state (recurrent state, K/V, the penalty set of the next turn) that
+        // the reference route reaches. The follow-up turn samples with the same options.
+        {
+          const SO = { temperature: 1, topK: 8, topP: 0.9, repetitionPenalty: 1.1, presencePenalty: 0.2, seed: 11 }
+          const runS = async (o = {}) => { e.resetCache(); return (await e.generate(prompt, { ...SO, maxTokens: N, ...o })).tokens }
+          const freeS = await runS()
+          globalThis.__DECODE_PIPE = 1
+          const oneS = await runS()
+          delete globalThis.__DECODE_PIPE
+          checks.push(['sampled, GPU draw: deterministic, pipelined batches == one batch at a time', eq(freeS, await runS()) && eq(freeS, oneS) && !eq(freeS, await runS({ seed: 12 })), JSON.stringify([freeS, oneS])])
+          const contS = async () => (await e.generate(delta, { ...SO, maxTokens: 6, reuseCache: true })).tokens
+          const coldS = async (hist) => {
+            e.resetCache()
+            if (!int8) return (await e.generate([...hist, ...delta], { ...SO, maxTokens: 6 })).tokens
+            globalThis.__DECODE_PIPE = 1
+            await e.generate(prompt, { ...SO, maxTokens: hist.length - prompt.length })
+            delete globalThis.__DECODE_PIPE
+            return (await e.generate(delta, { ...SO, maxTokens: 6, reuseCache: true })).tokens
+          }
+          let badS = []
+          for (let n = 1; n <= 9; n++) {
+            const g = await runS({ maxTokens: n })
+            if (!eq(g, freeS.slice(0, n)) || !eq(await contS(), await coldS([...prompt, ...g]))) badS.push(n)
+          }
+          checks.push(['sampled, GPU draw: maxTokens 1..9, then a sampled reuse turn == cold', badS.length === 0, badS.join(',')])
+          badS = []
+          const triedS = []
+          for (let pos = 0; pos <= 10; pos++) {
+            if (freeS.indexOf(freeS[pos]) !== pos) continue
+            triedS.push(pos)
+            const g = await runS({ stopTokens: [freeS[pos]] })
+            const c = await contS()
+            if (!eq(g, freeS.slice(0, pos)) || !eq(c, await coldS([...prompt, ...g]))) badS.push(pos)
+          }
+          checks.push([`sampled, GPU draw: stop token at positions ${triedS.join(',')}, then a sampled reuse turn == cold`, badS.length === 0 && triedS.length >= 4, `failed at ${badS.join(',') || '-'}`])
         }
         // a stop on the first token of a REUSE turn (the state rebuild), then another turn
         {

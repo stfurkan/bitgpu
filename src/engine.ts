@@ -108,6 +108,36 @@ const TOPK_CHUNK = 128 // logits per thread in the top-K scans (topk_scan): shor
 // (the gates use it to run the WebKit sizing in Chrome).
 const submitBudgetMs = (): number => (globalThis as { __SEG_BUDGET_MS?: number }).__SEG_BUDGET_MS ?? (isWebKit() ? WEBKIT_SEG_BUDGET_MS : 0)
 
+/** What the GPU draw needs (sampler_draw): see generateImpl. */
+interface GpuSample {
+  K: number
+  temperature: number
+  topP: number
+  minP: number
+  /** no draw: the best candidate after the penalties */
+  greedy: boolean
+  penalty: number
+  presence: number
+  seed: number | undefined
+  /** the whole conversation up to this turn's prompt (the penalty set's seed) */
+  history: number[]
+}
+/** Whether a sampled (or penalized greedy) turn can take the GPU draw: only when every option
+ *  it sets is implemented there identically. Anything else - a full-vocabulary draw (topK
+ *  outside 1..256), a penalty window (penaltyLastN), no-repeat n-grams, DRY, top-n-sigma - keeps
+ *  the per-step CPU path; candidateFilter and logprobs are ruled out by the caller.
+ *  globalThis.__GPU_SAMPLE = false: the CPU path always. */
+function gpuSampleOk(o: GenerateOptions): boolean {
+  if ((globalThis as { __GPU_SAMPLE?: boolean }).__GPU_SAMPLE === false) return false
+  const k = o.topK
+  if (k !== undefined && !(Number.isInteger(k) && k >= 1 && k <= 256)) return false
+  if ((o.noRepeatNgramSize ?? 0) > 0 || (o.dryMultiplier ?? 0) > 0 || (o.topNSigma ?? 0) > 0) return false
+  if (Math.floor(o.penaltyLastN ?? 0) > 0) return false
+  const t = o.temperature
+  if (t != null && t > 0 && !Number.isFinite(1 / t)) return false
+  for (const v of [o.topP ?? 1, o.minP ?? 0, o.repetitionPenalty ?? 1, o.presencePenalty ?? 0]) if (!Number.isFinite(v)) return false
+  return true
+}
 /** Load a 1-bit model and return an {@link Engine}. Pass a model URL string for defaults. */
 export async function createEngine(options: EngineOptions | string): Promise<Engine> {
   // Any load failure after the device exists (WGSL compile error, manifest validation, truncated
@@ -892,10 +922,56 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
 
   // GPU-resident decode: argmax + embedding gather run on the GPU so the token id never leaves it;
   // chain syncN steps per CPU sync (deferred readback). Bit-exact: only the readback timing changes.
-  async function generateImpl(ids: number[], posBase: number, nTokens: number, full: Set<string> | null = null, syncN: number = SYNC_N, ctl?: { stopTokens?: number[]; onToken?: (id: number) => void; signal?: AbortSignal }): Promise<RawGenResult> {
+  async function generateImpl(ids: number[], posBase: number, nTokens: number, full: Set<string> | null = null, syncN: number = SYNC_N, ctl?: { stopTokens?: number[]; onToken?: (id: number) => void; signal?: AbortSignal; sample?: GpuSample }): Promise<RawGenResult> {
     await ensureKvCapacity(posBase + ids.length + nTokens)
     rt.FULL = full
     const vocab = W.lm_head.N!
+    // GPU draw (ctl.sample): the step's token is chosen on the GPU from the top-K (sampler_draw)
+    // instead of by argmax, so sampled decode runs this same chained, pipelined loop - stop
+    // tokens, aborts, cache reuse and the hybrid state rewind are the greedy loop's. The
+    // randomness is one uniform number per decode position from the seeded stream, uploaded up
+    // front (a replayed step draws its number again). The repetition / presence set is a bit
+    // per vocabulary entry on the GPU, seeded from the whole conversation and extended by each
+    // draw; after a cut that keeps decoding it is rebuilt from the tokens kept.
+    const sm = ctl?.sample ?? null
+    const smBufs: GPUBuffer[] = []
+    let pickTo = (pass: GPUComputePassEncoder, idx: number): void => argmaxTo(pass, lg, tokBuf, idx, maxBuf)
+    let syncSeen = (_kept: number[]): void => {}
+    if (sm) {
+      const mkB = (n: number, extra = 0): GPUBuffer => {
+        const b = device.createBuffer({ size: Math.max(4, n * 4), usage: S_ | CS | extra })
+        smBufs.push(b)
+        return b
+      }
+      const candIds = mkB(sm.K),
+        candVals = mkB(sm.K),
+        rndBuf = mkB(Math.max(1, nTokens), CD),
+        seenBuf = mkB(Math.ceil(vocab / 32), CD)
+      const topk = makeTopK(sm.K, vocab)
+      smBufs.push(...topk.bufs)
+      if (!sm.greedy) {
+        const rng = new MT19937(sm.seed)
+        const u = new Float32Array(Math.max(1, nTokens))
+        for (let i = 0; i < u.length; i++) u[i] = Math.min(rng.random(), 0.99999994) // f32 below 1
+        device.queue.writeBuffer(rndBuf, 0, u)
+      }
+      const pen = sm.penalty !== 1 || sm.presence !== 0
+      syncSeen = (kept: number[]): void => {
+        if (!pen) return
+        const bits = new Uint32Array(Math.ceil(vocab / 32))
+        for (const t of sm.history) bits[t >>> 5] |= 1 << (t & 31)
+        for (const t of kept) bits[t >>> 5] |= 1 << (t & 31)
+        device.queue.writeBuffer(seenBuf, 0, bits)
+      }
+      syncSeen([])
+      const flags = (sm.greedy ? 1 : 0) | (pen ? 2 : 0)
+      pickTo = (pass, idx) => {
+        if (pen) run(pass, 'sampler_penalty_set', [['u', vocab], ['u', 0], ['f', sm.penalty], ['f', sm.presence]], [seenBuf], lg, vocab)
+        topk.run(pass, lg, candIds, candVals)
+        setup(pass, 'sampler_draw', [['u', sm.K], ['u', idx], ['f', 1 / sm.temperature], ['f', sm.topP], ['f', sm.minP], ['u', flags], ['u', 0], ['u', 0]], [candIds, candVals, rndBuf], [tokBuf, maxBuf, seenBuf])
+        pass.dispatchWorkgroups(1)
+      }
+    }
     const tokBuf = device.createBuffer({ size: Math.max(1, nTokens) * 4, usage: S_ | CS }) // GPU-resident token ids
     const maxBuf = device.createBuffer({ size: Math.max(1, nTokens) * 4, usage: S_ | CS }) // each token's logit (the step's sanity check)
     const embG = device.createBuffer({ size: Hd * 4, usage: S_ | CS | CD }) // GPU embedding of the current token (lives across the whole call)
@@ -916,7 +992,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
         lmHead(pp, lastP, 1, lg)
         pp.end()
         pp = encP.beginComputePass()
-        argmaxTo(pp, lg, tokBuf, 0, maxBuf)
+        pickTo(pp, 0)
         pp.end()
         device.queue.submit([encP.finish()])
         await device.queue.onSubmittedWorkDone()
@@ -925,6 +1001,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
       let firstTok = await headFirst(true)
       if (popLive() && !logitOk((await readback(maxBuf, 1))[0])) {
         popOff('an out-of-range logit')
+        syncSeen([]) // the rejected pick is not part of the conversation
         firstTok = await headFirst(false) // the head again, float (the prefill itself is float)
       }
       flushTransients() // the last segment's scratch is dead now
@@ -987,7 +1064,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
         enc.copyBufferToBuffer(r.fn, 0, last, 0, Hd * 4)
         pass = enc.beginComputePass(tsLast ? { timestampWrites: { querySet: tsQ(), endOfPassWriteIndex: 1 } } : undefined)
         lmHead(pass, last, 1, lg)
-        argmaxTo(pass, lg, tokBuf, idxOut, maxBuf)
+        pickTo(pass, idxOut)
         pass.end()
       }
       const submitBatch = (): void => {
@@ -1087,6 +1164,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
           // before j are replayed (float) from the batch's starting state, then decoding resumes.
           popOff('an out-of-range logit')
           await truncate(f, j, flights.splice(0))
+          syncSeen(gen) // the discarded steps' picks are not part of the conversation
           sched = total
           schedSlot = slot
           continue
@@ -1115,6 +1193,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
       embG.destroy()
       lg.destroy()
       for (const b of rbAll) b.destroy()
+      for (const b of smBufs) b.destroy()
     }
   }
 
@@ -2077,6 +2156,21 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
         }
       } else if (!hasFilter && !A.hybrid && (genOpts.dryMultiplier ?? 0) === 0 && (genOpts.topNSigma ?? 0) === 0 && pld) {
         r = await generatePldImpl(prefillTokens, posBase, maxTokens, genOpts, hist) // pushes generated tokens onto hist
+      } else if ((sampled || hasProcessors) && !hasFilter && gpuSampleOk(genOpts)) {
+        // the draw on the GPU: the pipelined loop, with the pick sampled instead of argmax
+        const sample: GpuSample = {
+          K: Math.max(1, Math.min(genOpts.topK ?? 20, A.vocab)),
+          temperature: sampled ? genOpts.temperature! : 1,
+          topP: genOpts.topP ?? 1,
+          minP: genOpts.minP ?? 0,
+          greedy: !sampled,
+          penalty: genOpts.repetitionPenalty ?? 1,
+          presence: genOpts.presencePenalty ?? 0,
+          seed: genOpts.seed,
+          history: [...hist],
+        }
+        r = await generateImpl(prefillTokens, posBase, maxTokens, null, SYNC_N, { stopTokens: genOpts.stopTokens, onToken: genOpts.onToken, signal: genOpts.signal, sample })
+        hist.push(...r.tokens)
       } else if (sampled || hasProcessors || hasFilter) {
         r = await generateSampledImpl(prefillTokens, posBase, maxTokens, genOpts, hist) // pushes generated tokens onto hist
       } else {

@@ -323,6 +323,46 @@
       log(`  ${gpPldOk ? '[PASS]' : '[FAIL]'} pld greedy+penalties == greedy+penalties (bit-exact)`);
       engine.resetCache();
 
+      // Sampled decode with the draw on the GPU (sampler_draw): the pipelined loop with the pick
+      // sampled. Deterministic per seed, equal to one batch at a time, token for token the CPU
+      // draw's (f64) tokens for the same seed, and a turn cut by maxTokens or a stop token leaves
+      // the state a reuse turn continues from exactly (the penalty set is rebuilt per turn).
+      {
+        log('\nGPU draw checks (sampled decode, pipelined)...');
+        const GS = { temperature: 0.8, topK: 20, topP: 0.9, minP: 0.02, repetitionPenalty: 1.1, presencePenalty: 0.3, seed: 7 };
+        const sameT = (x, y) => x.length === y.length && x.every((t, i) => t === y[i]);
+        const NS = 20;
+        const run1 = async (o = {}, hook = {}) => { Object.assign(globalThis, hook); engine.resetCache(); try { return (await engine.generate(ids, { ...GS, maxTokens: NS, ...o })).tokens; } finally { for (const k of Object.keys(hook)) delete globalThis[k]; } };
+        const freeS = await run1();
+        const detS = sameT(freeS, await run1()) && !sameT(freeS, await run1({ seed: 8 }));
+        const pipeS = sameT(freeS, await run1({}, { __DECODE_PIPE: 1 }));
+        const cpuS = sameT(freeS, await run1({}, { __GPU_SAMPLE: false }));
+        ok = ok && detS && pipeS && cpuS;
+        log(`  ${detS ? '[PASS]' : '[FAIL]'} GPU draw: same seed, same tokens; another seed, other tokens`);
+        log(`  ${pipeS ? '[PASS]' : '[FAIL]'} GPU draw: pipelined batches == one batch at a time`);
+        log(`  ${cpuS ? '[PASS]' : '[FAIL]'} GPU draw (f32) == CPU draw (f64), same seed, ${NS} tokens (temperature, top-K, top-p, min-p, repetition and presence penalties)`);
+        const contS = async () => (await engine.generate(delta, { ...GS, maxTokens: 8, reuseCache: true })).tokens;
+        const coldS = async (hist) => { engine.resetCache(); return (await engine.generate([...hist, ...delta], { ...GS, maxTokens: 8 })).tokens; };
+        let badCut = [], badStop = [], tried = [];
+        for (const n of [1, 2, 3, 5, 6, 9]) {
+          const g = await run1({ maxTokens: n });
+          const c = await contS();
+          if (!sameT(g, freeS.slice(0, n)) || !reuseEq(`GPU draw maxTokens ${n}`, sameT(c, await coldS([...ids, ...g])))) badCut.push(n);
+        }
+        for (let pos = 0; pos < NS && tried.length < 6; pos++) {
+          if (freeS.indexOf(freeS[pos]) !== pos) continue;
+          tried.push(pos);
+          const g = await run1({ stopTokens: [freeS[pos]] });
+          const c = await contS();
+          if (!sameT(g, freeS.slice(0, pos)) || !reuseEq(`GPU draw stop at ${pos}`, sameT(c, await coldS([...ids, ...g])))) badStop.push(pos);
+        }
+        const cutOk = badCut.length === 0, stopOk = badStop.length === 0 && tried.length >= 4;
+        ok = ok && cutOk && stopOk;
+        log(`  ${cutOk ? '[PASS]' : '[FAIL]'} GPU draw: maxTokens 1,2,3,5,6,9, then a sampled reuse turn == cold${cutOk ? '' : ' (failed at ' + badCut.join(',') + ')'}`);
+        log(`  ${stopOk ? '[PASS]' : '[FAIL]'} GPU draw: stop token at positions ${tried.join(',')}, then a sampled reuse turn == cold${stopOk ? '' : ' (failed at ' + badStop.join(',') + ')'}`);
+        engine.resetCache();
+      }
+
       // maxTokens: 0 = prefill-only turn: emits nothing, and a reuse turn continues from it
       // exactly as if the whole sequence had been prefilled cold.
       const z = await engine.generate(ids, { maxTokens: 0 });
