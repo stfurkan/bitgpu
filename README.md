@@ -15,11 +15,11 @@ bitgpu runs PrismML's Bonsai models from their published GGUF files.
 | Bonsai 1.7B, 4B, 8B | 1-bit | 0.24 / 0.57 / 1.2 GB | Qwen3 architecture |
 | Bonsai 27B | 1-bit | 3.8 GB | Qwen3.5 hybrid (DeltaNet + attention); wants 16 GB of memory |
 | Ternary-Bonsai-2 2B, 4B, 9B | ternary | 0.43 / 0.95 / 2.0 GB | Qwen3.5 hybrid, Hadamard-rotated weights; the 9B wants 16 GB |
-| Ternary-Bonsai-2 27B, 2.5 27B | ternary | 5.9 / 6.0 GB | experimental: the manifests and kernels are checked, but the models have not been run on a real GPU yet; plan for 24 GB of memory |
+| Ternary-Bonsai-2 27B, 2.5 27B | ternary | 5.9 / 6.0 GB | same architecture at 27B; checked against llama.cpp on an NVIDIA T4 (15 tok/s there), not yet run on Apple silicon; plan for 24 GB of memory |
 
 The forward pass of every dense model is checked bit for bit against a reference
 implementation, and the hybrid models against reference tokens (transformers for the 1-bit
-27B, llama.cpp for Ternary-Bonsai-2 2B, 4B and 9B). The checks run on real GPUs before each release; see
+27B, llama.cpp for the Ternary-Bonsai-2 family). The checks run on real GPUs before each release; see
 [development](docs/development.md).
 
 ## Install
