@@ -163,7 +163,7 @@
       <button id="load" class="primary">Load model</button>
       <label class="chk"><input type="checkbox" id="jsonMode" /> JSON mode</label>
       <label class="chk" title="Let the model reason before it answers (Ternary Bonsai 2 models). Slower: the reasoning is generated first, capped at 1,500 tokens here."><input type="checkbox" id="thinkMode" disabled /> Thinking</label>
-      <label class="chk" title="The model can call a calculator and a clock that run inside this page - the call format is grammar-enforced, so it can never be malformed."><input type="checkbox" id="toolMode" /> Tools</label>
+      <label class="chk" title="The model can call two tools that run inside this page: a calculator and a clock (nothing else - no web search). The call format is grammar-enforced, so it can never be malformed."><input type="checkbox" id="toolMode" /> Tools</label>
       <div class="right">
         <button id="clear" disabled>Clear chat</button>
       </div>
@@ -213,9 +213,14 @@
 
   <script type="module">
     // Pinned published package from a CDN: this single file runs on GitHub Pages, any static
-    // host, or saved locally. For development against a checkout use examples/verify.html.
+    // host, or saved locally.
+    // The manifests come from the same release tag as the package, so the two always match.
     const BITGPU = 'https://esm.sh/bitgpu@0.22.0';
-    const REPO = 'https://cdn.jsdelivr.net/gh/stfurkan/bitgpu@main/models';
+    // ?dev runs the page against a checkout instead: the local build (npm run build) and the
+    // manifests in ../models. Weights and tokenizers still come from the Hub.
+    const DEV = new URLSearchParams(location.search).has('dev');
+    const ENTRY = DEV ? ['../dist/index.js', '../dist/chat.js'] : [BITGPU, `${BITGPU}/chat`];
+    const REPO = DEV ? '../models' : `https://cdn.jsdelivr.net/gh/stfurkan/bitgpu@v${BITGPU.split('@').pop()}/models`;
     const HF = (r) => `https://huggingface.co/onnx-community/${r}/resolve/main`;
     const PRISM = (r) => `https://huggingface.co/prism-ml/${r}/resolve/main`;
     // Weights are the PrismML GGUF files. The GGUF repos don't host tokenizer.json, so the
@@ -241,6 +246,7 @@
     };
     const $ = (id) => document.getElementById(id);
     const status = (html) => { $('status').innerHTML = html; };
+    const escHtml = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
     // ── theme: LIGHT by default (deliberate, not OS-inferred); the toggle flips to dark and the
     // choice is persisted across visits ──
@@ -281,7 +287,8 @@
     $('wipe').onclick = async () => {
       await caches.delete(CACHE);
       await refreshStorage();
-      status('downloaded models removed - the next load streams from the network again.');
+      await markCached();
+      status(`downloaded models removed - the next load streams from the network again.${engine ? ' The model that is loaded stays in memory until you switch or close the page.' : ''}`);
     };
     refreshStorage();
 
@@ -315,8 +322,9 @@
     const gpuLost = () => {
       deviceLost = true;
       abort?.abort();
-      chat = null; engine = null;
-      $('prompt').disabled = true; $('send').disabled = true; $('clear').disabled = true;
+      chat = null; engine = null; loadedKey = null; loading = false;
+      setReady(false);
+      $('load').disabled = true; $('model').disabled = true;
       $('prog').hidden = true;
       status('<span class="err">The browser took the GPU away from this page, so the model stopped. Reload the page to continue.</span>');
     };
@@ -324,7 +332,32 @@
 
     // ── load ──
     let engine = null, chat = null, busy = false, abort = null, bonsai2Sampling = null;
+    let loadedKey = null; // the model in memory
+    let loading = false;
+    let turn = null; //      the reply being generated, as a promise that never rejects
     const messages = [];
+    // Load is offered whenever the selection is not the model in memory, so another model can be
+    // picked at any time; loading it unloads the current one first.
+    const syncLoad = () => {
+      const same = loadedKey !== null && $('model').value === loadedKey;
+      $('load').disabled = loading || deviceLost || same;
+      $('load').textContent = loadedKey === null ? 'Load model' : same ? 'Loaded' : 'Switch model';
+      $('model').disabled = loading || deviceLost;
+    };
+    const setReady = (on) => { $('prompt').disabled = !on; $('send').disabled = !on; $('clear').disabled = !on; };
+    // Stop the reply in flight, free the model's GPU memory and empty the page's conversation.
+    // The saved session of that model stays in IndexedDB: loading it again restores the chat.
+    async function unload() {
+      if (busy) { abort?.abort(); await turn; }
+      setReady(false);
+      const old = engine;
+      chat = null; engine = null; loadedKey = null; sessKey = null;
+      messages.length = 0;
+      $('log').replaceChildren();
+      $('thinkMode').checked = false; $('thinkMode').disabled = true;
+      try { old?.dispose(); } catch { /* already gone */ }
+    }
+    $('model').onchange = syncLoad;
 
     async function markCached() {
       const c = await caches.open(CACHE);
@@ -339,18 +372,21 @@
 
     $('load').onclick = async () => {
       const key = $('model').value, m = MODELS[key];
-      $('load').disabled = true; $('model').disabled = true;
+      if (loading || deviceLost || key === loadedKey) return;
+      loading = true; syncLoad();
+      if (engine) await unload();
+      let made = null; // an engine created by this attempt, released if the attempt fails
       // Ask for durable storage so the browser will not silently evict multi-GB model weights
       // under storage pressure (best-effort; browsers may grant automatically or prompt).
       navigator.storage?.persist?.().catch(() => {});
       try {
         status('loading bitgpu...');
-        const [{ createEngine, WebGPUUnavailableError }, { createChat, BONSAI2_SAMPLING }] = await Promise.all([import(BITGPU), import(`${BITGPU}/chat`)]);
+        const [{ createEngine, WebGPUUnavailableError }, { createChat, BONSAI2_SAMPLING }] = await Promise.all(ENTRY.map((u) => import(u)));
         bonsai2Sampling = BONSAI2_SAMPLING;
         status(`loading <b>${key}</b> - first time streams from the Hugging Face Hub, afterwards it comes from your browser's cache...`);
         $('prog').hidden = false;
         try {
-          engine = await createEngine({
+          made = engine = await createEngine({
             manifestUrl: `${REPO}/${key}/manifest.json`,
             auxUrl: `${REPO}/${key}/${m.aux}`,
             dataUrl: m.data,
@@ -369,7 +405,8 @@
         } catch (e) {
           if (e instanceof WebGPUUnavailableError) {
             status('<span class="err">WebGPU is not available here. Try Chrome or Edge on desktop, or Safari 26+.</span>');
-            $('load').disabled = false; $('model').disabled = false; $('prog').hidden = true;
+            $('prog').hidden = true;
+            loading = false; syncLoad();
             return;
           }
           throw e;
@@ -408,15 +445,18 @@
           }
         } catch { if (!deviceLost) dropSession(); } // stale/mismatched snapshot (e.g. new engine version): start fresh
         if (deviceLost) return; // lost during restore: the saved session is fine, keep it for the reload
-        $('prompt').disabled = false; $('send').disabled = false; $('clear').disabled = false;
+        loadedKey = key;
+        setReady(true);
         setPlaceholder(); $('prompt').focus();
         markCached(); refreshStorage();
       } catch (e) {
         if (deviceLost || GPU_LOST_ERR.test(e?.message ?? String(e))) { gpuLost(); return; }
         $('prog').hidden = true;
-        status(`<span class="err">load failed: ${e.message}</span>`);
-        $('load').disabled = false; $('model').disabled = false;
+        chat = null; engine = null; sessKey = null;
+        try { made?.dispose(); } catch { /* never came up */ }
+        status(`<span class="err">load failed: ${escHtml(e?.message ?? e)}</span>`);
       }
+      loading = false; syncLoad();
     };
 
     // ── demo tools: executed by THIS PAGE (the engine only returns a validated call) ──
@@ -425,7 +465,7 @@
         name: 'calculate',
         description: 'Evaluate a pure arithmetic expression using only numbers and + - * / ( ). Example: for 12.5% of 4832 pass "4832 * 0.125".',
         parameters: { type: 'object', required: ['expression'], additionalProperties: false,
-                      properties: { expression: { type: 'string', minLength: 1, maxLength: 80 } } },
+                      properties: { expression: { type: 'string' } } },
       } },
       { type: 'function', function: {
         name: 'get_time',
@@ -436,7 +476,8 @@
     function runDemoTool(call) {
       if (call.name === 'get_time') return new Date().toString();
       if (call.name === 'calculate') {
-        let ex = String(call.arguments.expression ?? '').replace(/,/g, '');
+        let ex = String(call.arguments.expression ?? '').replace(/,/g, '').trim();
+        if (!ex || ex.length > 200) return 'error: give one arithmetic expression of at most 200 characters';
         // accept the common "X% of Y" phrasing, then require pure arithmetic
         ex = ex.replace(/([\d.]+)\s*%\s*(?:of\s*)?/gi, '($1/100)*').replace(/\*\s*$/, '');
         if (!/^[\d\s+\-*/().]+$/.test(ex)) return 'error: only numbers, + - * / and parentheses are allowed';
@@ -543,9 +584,11 @@
       return d;
     };
 
-    $('clear').onclick = () => {
+    $('clear').onclick = async () => {
       if (deviceLost) return;
-      if (busy) abort?.abort();
+      // let the reply in flight unwind first: it edits `messages` and the log as it stops
+      if (busy) { abort?.abort(); await turn; }
+      if (deviceLost || !chat) return;
       messages.length = 0;
       chat?.reset();
       dropSession();
@@ -557,13 +600,16 @@
     // model", straight from its own distribution (100% = every token was the obvious choice)
     const confidenceOf = (r) => (r.logprobs?.length ? Math.exp(r.logprobs.reduce((s, e) => s + e.logprob, 0) / r.logprobs.length) : null);
 
-    $('form').onsubmit = async (ev) => {
+    $('form').onsubmit = (ev) => {
       ev.preventDefault();
       if (!chat) return;
       if (busy) { abort?.abort(); return; } // Send doubles as Stop while generating
       const q = $('prompt').value.trim();
       if (!q) return;
       $('prompt').value = '';
+      turn = runTurn(q).catch(() => {});
+    };
+    async function runTurn(q) {
       busy = true; $('send').textContent = 'Stop';
       abort = new AbortController();
       bubble('user', q);
@@ -588,7 +634,7 @@
         // minP prunes candidates below 5% of the top token's probability - without it, a bare "hello"
         // (no language anchor) can sample a Spanish/Russian opening from the top-K tail, and the first
         // token locks the reply's language.
-        const model = MODELS[$('model').value];
+        const model = MODELS[loadedKey]; // the model in memory, not the selection (which may be the next one)
         // Thinking (Ternary Bonsai 2): off for JSON mode (a think block cannot be valid JSON)
         const think = !!model?.bonsai2 && $('thinkMode').checked && !json;
         const gen = model?.bonsai2 ? (think ? bonsai2Sampling.thinking : bonsai2Sampling.nonThinking)
@@ -666,6 +712,7 @@
             + (r.reusedCache ? ' · cache reused' : '')
             + (conf !== null ? ` · confidence ${(conf * 100).toFixed(0)}%` : '')
             + (calls ? ` · ${calls} tool round${calls > 1 ? 's' : ''}` : '')
+            + (toolsOn && r.finishReason === 'tool_calls' ? ' · stopped at the tool-call limit' : '')
             + (json ? ` · ${r.finishReason === 'stop' ? 'valid JSON' : 'cut by maxTokens'}` : '')
             + (!json && r.finishReason === 'length' ? ' · length-capped' : '');
           out.appendChild(meta);
@@ -682,8 +729,8 @@
       out.classList.remove('pending');
       busy = false; abort = null;
       $('send').textContent = 'Send';
-      if (!deviceLost) $('prompt').focus();
-    };
+      if (!deviceLost && chat) $('prompt').focus();
+    }
   </script>
 </body>
 </html>
