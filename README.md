@@ -468,8 +468,9 @@ models) and the Qwen3.5 XML shape (`<tool_call><function=…><parameter=…>` - 
 Bonsai-27B), so the same `tools` array works across all of them. In the XML format each
 parameter's VALUE is constrained by its own schema: a `number`/`integer`/`boolean`/`array`/
 `object` parameter is forced to be exactly that (JSON grammar, including integer bounds and
-array item schemas), a string `enum` is forced onto one of its literals, and plain strings stay
-free text - the model cannot hand your tool `abc` where a number belongs.
+array item schemas), a string `enum` is forced onto one of its literals, and a plain string is
+free text held to its `minLength` / `maxLength` - the model cannot hand your tool `abc` where a
+number belongs.
 
 ```ts
 const tools = [{

@@ -1316,10 +1316,29 @@ await (async () => {
     for (const id of [105, 100, 101, 102]) { check(`close-in-value: token ${id} legal en route`, f.filter([id, 104]).includes(id)); f.advance(id) }
     const last = f.filter([103, 104])
     check("close-in-value: the '>' completing </tool_call> as TEXT is rejected", !last.includes(103) && last.includes(104))
-    const badLen: ChatTool = { type: 'function', function: { name: 'g', parameters: { type: 'object', properties: { s: { type: 'string', minLength: 2 } } } } }
+    // string minLength / maxLength in the XML format: enforced on the raw value (code points,
+    // scaffold newlines not counted), where setup used to refuse the tool
+    const lenTool: ChatTool = { type: 'function', function: { name: 'g', parameters: { type: 'object', properties: { s: { type: 'string', minLength: 2, maxLength: 4 } } } } }
     let threw = false
-    try { makeToolFilter(tbl, { ...prep, tools: [badLen] }) } catch { threw = true }
-    check('xml setup: minLength string param fails loudly', threw)
+    try { makeToolFilter(tbl, { ...prep, tools: [lenTool] }) } catch { threw = true }
+    check('xml setup: a string param with minLength/maxLength is accepted', !threw)
+    {
+      const lp = new Map([[bo('g'), { keys: [bo('s')], required: [], schemas: new Map([[bo('s'), { type: 'string', minLength: 2, maxLength: 4 } as JsonSchema]]) }]])
+      const mk = (s: string): ToolBodyMachineXml => { const m = new ToolBodyMachineXml([bo('g')], lp); m.feed(enc.encode('<function=g>\n<parameter=s>\n')); return Object.assign(m, { ok: m.feed(enc.encode(s)) }) }
+      const ok = (s: string): boolean => (mk(s) as unknown as { ok: boolean }).ok
+      check('xml length: a value inside the bounds closes', ok('abc\n</parameter>\n</function>'))
+      check('xml length: exactly maxLength closes', ok('abcd\n</parameter>'))
+      check('xml length: one past maxLength is rejected', !ok('abcde'))
+      check('xml length: at maxLength only the scaffold newline is next', mk('abcd').forcedNext() === 0x0a && mk('abc').forcedNext() === -1)
+      check('xml length: below minLength cannot close', !ok('a\n</parameter>'))
+      check('xml length: exactly minLength closes', ok('ab\n</parameter>'))
+      check('xml length: code points, not bytes', ok('çğşı\n</parameter>') && !ok('çğşıö'))
+      check('xml length: a closer look-alike inside the value still counts', ok('a<b\n</parameter>') && !ok('a</pa!'))
+      check('xml length: a value closed without the newline', ok('abcd</parameter>') && !ok('a</parameter>'))
+      const un = new Map([[bo('g'), { keys: [bo('s')], required: [], schemas: new Map([[bo('s'), { type: 'string' } as JsonSchema]]) }]])
+      const mu = new ToolBodyMachineXml([bo('g')], un)
+      check('xml length: an unbounded string is unchanged', mu.feed(enc.encode('<function=g>\n<parameter=s>\n' + 'x'.repeat(500) + '\n</parameter>\n</function>')) && mu.complete)
+    }
     const badEnum: ChatTool = { type: 'function', function: { name: 'h', parameters: { type: 'object', properties: { s: { enum: ['ok', ''] } } } } }
     threw = false
     try { makeToolFilter(tbl, { ...prep, tools: [badEnum] }) } catch { threw = true }

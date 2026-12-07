@@ -202,6 +202,16 @@ const X_FUNC = utf8.encode('<function=')
 const X_PARAM = utf8.encode('<parameter=')
 const X_FCLOSE = utf8.encode('</function>')
 const X_PCLOSE = utf8.encode('</parameter>')
+const X_NLPCLOSE = utf8.encode('\n</parameter>') // a raw value's canonical ending: the scaffold newline, then the closer
+/** Length of the longest suffix of `buf` that is a prefix of `lit`. */
+const suffixPrefix = (buf: readonly number[], lit: Uint8Array): number => {
+  for (let k = Math.min(buf.length, lit.length); k > 0; k--) {
+    let ok = true
+    for (let i = 0; i < k && ok; i++) ok = buf[buf.length - k + i] === lit[i]
+    if (ok) return k
+  }
+  return 0
+}
 const litPrefix = (buf: readonly number[], lit: Uint8Array): boolean => {
   if (buf.length > lit.length) return false
   for (let i = 0; i < buf.length; i++) if (buf[i] !== lit[i]) return false
@@ -251,6 +261,12 @@ export class ToolBodyMachineXml implements ToolBody {
   private valBuf = '' //           enum mode: the literal so far (byte space)
   private valEnum: string[] = [] //  enum mode: byte-space literals
   private valJson: JsonMachine | null = null // json mode
+  // raw mode with minLength / maxLength: code points fed so far (the closer included while it
+  // is being written), how many of the last bytes may be the closer, and the bounds
+  private valChars = 0
+  private valClosing = 0
+  private valMin = 0
+  private valMax = Infinity
   private closeLit = 0 //          VCLOSE: position inside </parameter>
   complete = false
   name = ''
@@ -264,6 +280,7 @@ export class ToolBodyMachineXml implements ToolBody {
     m.elem = [...this.elem]; m.keyBuf = this.keyBuf; m.keyCands = [...this.keyCands]; m.reqLeft = [...this.reqLeft]; m.valTail = [...this.valTail]; m.declared = this.declared; m.valWs = this.valWs
     m.valStarted = this.valStarted; m.complete = this.complete; m.name = this.name
     m.valMode = this.valMode; m.valBuf = this.valBuf; m.valEnum = [...this.valEnum]; m.valJson = this.valJson ? this.valJson.clone() : null; m.closeLit = this.closeLit
+    m.valChars = this.valChars; m.valClosing = this.valClosing; m.valMin = this.valMin; m.valMax = this.valMax
     return m
   }
 
@@ -285,6 +302,8 @@ export class ToolBodyMachineXml implements ToolBody {
         // enum value fully matched and no other literal extends it: the post-literal '\n' is
         // deterministic scaffold (the closer follows), so pin it like the others
         if (this.valMode === 'enum' && this.valEnum.includes(this.valBuf) && !this.valEnum.some((c) => c !== this.valBuf && c.startsWith(this.valBuf))) return 0x0a
+        // a raw string at its maxLength: only the scaffold newline before the closer can follow
+        if (this.valMode === 'raw' && this.valClosing === 0 && this.valChars >= this.valMax) return 0x0a
         return -1
       default:
         return -1
@@ -359,7 +378,12 @@ export class ToolBodyMachineXml implements ToolBody {
           } else if (sch?.enum?.length) {
             this.valMode = 'enum'; this.valBuf = ''; this.valEnum = sch.enum.map(ToolBodyMachine.bytesOf)
           } else {
+            // free raw text, held to the schema's minLength / maxLength (code points of the
+            // value as parseToolCallXml returns it: without the scaffold newlines)
             this.valMode = 'raw'
+            this.valChars = 0; this.valClosing = 0
+            this.valMin = sch?.minLength ?? 0
+            this.valMax = sch?.maxLength ?? Infinity
           }
           return true
         }
@@ -410,8 +434,18 @@ export class ToolBodyMachineXml implements ToolBody {
           return false
         }
         this.valTail.push(b)
-        if (this.valTail.length > X_PCLOSE.length) this.valTail.shift()
-        if (litEq(this.valTail, X_PCLOSE)) { this.phase = X.ELEM; this.elem = []; this.wsRun = 0 }
+        if (this.valTail.length > X_NLPCLOSE.length) this.valTail.shift()
+        if ((b & 0xc0) !== 0x80) this.valChars++ // a code point starts at every byte that is not a UTF-8 continuation
+        // The trailing bytes that may turn out to be the closer do not count as value yet; what
+        // is certainly value may not pass maxLength (the value only grows from here).
+        const viaNl = suffixPrefix(this.valTail, X_NLPCLOSE)
+        const direct = suffixPrefix(this.valTail, X_PCLOSE)
+        this.valClosing = Math.max(viaNl, direct)
+        if (this.valChars - this.valClosing > this.valMax) return false
+        if (viaNl === X_NLPCLOSE.length || direct === X_PCLOSE.length) {
+          if (this.valChars - this.valClosing < this.valMin) return false // too short to close
+          this.phase = X.ELEM; this.elem = []; this.wsRun = 0
+        }
         return true
       }
       case X.VCLOSE: // the '</parameter>' literal after a grammar-terminated (json/enum) value
@@ -469,9 +503,6 @@ export function makeToolFilter(table: TokenByteTable, prep: PreparedTools, start
     for (const t of prep.tools)
       for (const [k, s] of Object.entries(t.function.parameters?.properties ?? {})) {
         const sch = s as JsonSchema
-        const isRawText = sch.oneOf === undefined && (sch.type === undefined || sch.type === 'string') && !sch.enum?.length
-        if (isRawText && (sch.minLength !== undefined || sch.maxLength !== undefined))
-          throw new Error(`bitgpu/chat: minLength/maxLength on string parameter '${t.function.name}.${k}' cannot be enforced with the XML tool protocol (values are raw text); use an enum or drop the constraint`)
         if (sch.enum?.some((v) => v === ''))
           throw new Error(`bitgpu/chat: enum on parameter '${t.function.name}.${k}' contains an empty string, which the XML tool protocol cannot represent (the value scaffold newline would be ambiguous)`)
       }
