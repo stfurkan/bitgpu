@@ -159,8 +159,8 @@
         <option value="ternary-bonsai-2-2b-ptq1_0-gguf">Ternary Bonsai 2 2B · ~430 MB</option>
         <option value="ternary-bonsai-2-4b-ptq1_0-gguf">Ternary Bonsai 2 4B · ~950 MB</option>
         <option value="ternary-bonsai-2-9b-ptq1_0-gguf">Ternary Bonsai 2 9B · ~2.0 GB · 16 GB+</option>
-        <option value="ternary-bonsai-2-27b-ptq1_0-gguf" disabled>Ternary Bonsai 2 27B · ~5.9 GB · 24 GB+, experimental · needs bitgpu 0.22.1</option>
-        <option value="ternary-bonsai-2.5-27b-ptq1_0-gguf" disabled>Ternary Bonsai 2.5 27B · ~6.0 GB · 24 GB+, experimental · needs bitgpu 0.22.1</option>
+        <option value="ternary-bonsai-2-27b-ptq1_0-gguf">Ternary Bonsai 2 27B · ~5.9 GB · 24 GB+, experimental</option>
+        <option value="ternary-bonsai-2.5-27b-ptq1_0-gguf">Ternary Bonsai 2.5 27B · ~6.0 GB · 24 GB+, experimental</option>
       </select>
       <button id="load" class="primary">Load model</button>
       <label class="chk"><input type="checkbox" id="jsonMode" /> JSON mode</label>
@@ -217,7 +217,7 @@
     // Pinned published package from a CDN: this single file runs on GitHub Pages, any static
     // host, or saved locally.
     // The manifests come from the same release tag as the package, so the two always match.
-    const BITGPU = 'https://esm.sh/bitgpu@0.22.0';
+    const BITGPU = 'https://esm.sh/bitgpu@0.22.1';
     // ?dev runs the page against a checkout instead: the local build (npm run build) and the
     // manifests in ../models. Weights and tokenizers still come from the Hub.
     const DEV = new URLSearchParams(location.search).has('dev');
