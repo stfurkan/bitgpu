@@ -159,6 +159,8 @@
         <option value="ternary-bonsai-2-2b-ptq1_0-gguf">Ternary Bonsai 2 2B · ~430 MB</option>
         <option value="ternary-bonsai-2-4b-ptq1_0-gguf">Ternary Bonsai 2 4B · ~950 MB</option>
         <option value="ternary-bonsai-2-9b-ptq1_0-gguf">Ternary Bonsai 2 9B · ~2.0 GB · 16 GB+</option>
+        <option value="ternary-bonsai-2-27b-ptq1_0-gguf" disabled>Ternary Bonsai 2 27B · ~5.9 GB · 24 GB+, experimental · needs bitgpu 0.22.1</option>
+        <option value="ternary-bonsai-2.5-27b-ptq1_0-gguf" disabled>Ternary Bonsai 2.5 27B · ~6.0 GB · 24 GB+, experimental · needs bitgpu 0.22.1</option>
       </select>
       <button id="load" class="primary">Load model</button>
       <label class="chk"><input type="checkbox" id="jsonMode" /> JSON mode</label>
@@ -243,6 +245,15 @@
       'ternary-bonsai-2-2b-ptq1_0-gguf': { data: `${PRISM('Ternary-Bonsai-2-2B-gguf')}/Ternary-Bonsai-2-2B-PTQ1_0.gguf`, tok: BONSAI2_TOK, aux: 'Ternary-Bonsai-2-2B-PTQ1_0.aux.bin', bonsai2: true },
       'ternary-bonsai-2-4b-ptq1_0-gguf': { data: `${PRISM('Ternary-Bonsai-2-4B-gguf')}/Ternary-Bonsai-2-4B-PTQ1_0.gguf`, tok: BONSAI2_TOK, aux: 'Ternary-Bonsai-2-4B-PTQ1_0.aux.bin', bonsai2: true },
       'ternary-bonsai-2-9b-ptq1_0-gguf': { data: `${PRISM('Ternary-Bonsai-2-9B-gguf')}/Ternary-Bonsai-2-9B-PTQ1_0.gguf`, tok: BONSAI2_TOK, aux: 'Ternary-Bonsai-2-9B-PTQ1_0.aux.bin', bonsai2: true },
+      // The 27B members (Qwen3.8-27B base, Hadamard block 1024). EXPERIMENTAL: bitgpu has not run
+      // them on a real GPU - the manifests, the tokenizer and template, and the kernels at their
+      // sizes are checked, the full model is not. About 6.7 GB of GPU memory for the weights.
+      // Their own tokenizer files (seven more added tokens than the smaller models) and their
+      // own card sampling (`sampling`, per thinking mode; the two cards differ in min_p).
+      'ternary-bonsai-2-27b-ptq1_0-gguf': { data: `${PRISM('Ternary-Bonsai-2-27B-gguf')}/Ternary-Bonsai-2-27B-PTQ1_0.gguf`, tok: PRISM('Ternary-Bonsai-2-27B-mlx-2bit'), aux: 'Ternary-Bonsai-2-27B-PTQ1_0.aux.bin', bonsai2: true,
+        sampling: { thinking: { temperature: 1, topP: 0.95, topK: 20, minP: 0.05 }, nonThinking: { temperature: 0.7, topP: 0.8, topK: 20, presencePenalty: 1.5, penaltyLastN: 64 } } },
+      'ternary-bonsai-2.5-27b-ptq1_0-gguf': { data: `${PRISM('Ternary-Bonsai-2.5-27B-GGUF')}/Ternary-Bonsai-2.5-27B-PTQ1_0.gguf`, tok: PRISM('Ternary-Bonsai-2.5-27B-mlx-2bit'), aux: 'Ternary-Bonsai-2.5-27B-PTQ1_0.aux.bin', bonsai2: true,
+        sampling: { thinking: { temperature: 1, topP: 0.95, topK: 20 }, nonThinking: { temperature: 0.7, topP: 0.8, topK: 20, presencePenalty: 1.5, penaltyLastN: 64 } } },
     };
     const $ = (id) => document.getElementById(id);
     const status = (html) => { $('status').innerHTML = html; };
@@ -637,7 +648,7 @@
         const model = MODELS[loadedKey]; // the model in memory, not the selection (which may be the next one)
         // Thinking (Ternary Bonsai 2): off for JSON mode (a think block cannot be valid JSON)
         const think = !!model?.bonsai2 && $('thinkMode').checked && !json;
-        const gen = model?.bonsai2 ? (think ? bonsai2Sampling.thinking : bonsai2Sampling.nonThinking)
+        const gen = model?.bonsai2 ? (think ? (model.sampling ?? bonsai2Sampling).thinking : (model.sampling ?? bonsai2Sampling).nonThinking)
           : (model?.gen ?? { temperature: 0.5, topK: 20, minP: 0.05, repetitionPenalty: 1.1 });
         let thinkEl = null, thinkRaw = '';
         const sendOnce = () => chat.send(messages, {
