@@ -45,12 +45,15 @@ try {
   const page = await browser.newPage()
   const errors = []
   page.on('pageerror', (e) => errors.push(e.message))
-  await page.route('https://huggingface.co/**', (route) => {
+  // A deployed (https) copy cannot be redirected to this http server, so it downloads for real.
+  if (!process.env.DEMO_URL) await page.route('https://huggingface.co/**', (route) => {
     const u = route.request().url()
     for (const [re, sub] of LOCAL) { const m = re.exec(u); if (m && existsSync(join(dir, sub, m[2]))) return route.fulfill({ status: 302, headers: { location: `${base}/__hub/${sub}/${m[2]}`, 'access-control-allow-origin': '*' } }) }
     return route.abort()
   })
-  await page.goto(`${base}/examples/chat.html?dev`, { waitUntil: 'load' })
+  // DEMO_URL=<url> checks a deployed copy (the published package, weights from the Hub: about
+  // 700 MB of downloads) instead of this checkout
+  await page.goto(process.env.DEMO_URL || `${base}/examples/chat.html?dev`, { waitUntil: 'load' })
   const state = () => page.evaluate(() => ({
     status: document.getElementById('status').textContent,
     load: document.getElementById('load').textContent, loadOff: document.getElementById('load').disabled,
@@ -59,7 +62,10 @@ try {
     bubbles: [...document.querySelectorAll('#log .msg')].map((b) => [b.className.replace('msg ', ''), b.textContent.slice(0, 160)]),
     options: [...document.getElementById('model').options].map((o) => o.textContent),
   }))
-  const waitReady = () => page.waitForFunction(() => /ready|session restored|load failed|not available|took the GPU/.test(document.getElementById('status').textContent) && !document.getElementById('prompt').disabled, null, { timeout: 300000 })
+  const waitReady = async () => {
+    // done when the chat is usable, or when the page reports a failure (which the next check prints)
+    await page.waitForFunction(() => { const t = document.getElementById('status').textContent; return /load failed|not available|took the GPU/.test(t) || (/ready|session restored/.test(t) && !document.getElementById('prompt').disabled) }, null, { timeout: 300000 })
+  }
   const ask = async (q) => {
     await page.fill('#prompt', q)
     await page.click('#send')
