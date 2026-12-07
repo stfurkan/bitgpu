@@ -87,19 +87,22 @@ const runKernel = async ({ src, pbytes, inputs, outLen, outLen2, outs, sg, dispa
       // int8 bit planes -> the float values they stand for, plus what the kernel must guarantee:
       // per 32-element unit the scale is max|v| / QM, so some element has |q| = QM (or all are 0)
       const u = new Uint32Array(bytes), f = new Float32Array(bytes)
-      const STR = quant.mb + 2, QM = (1 << quant.mb) - 1
-      let peak = true
+      const STR = quant.mb + 2 + (quant.magp ?? 0), QM = (1 << quant.mb) - 1
+      let peak = true, sums = true
       for (let unit = 0; unit < (lens[i] / (STR * 4)) * 4; unit++) {
         const o = (unit >> 2) * STR * 4 + (unit & 3)
-        let top = 0
+        let top = 0, sum = 0
         for (let e = 0; e < 32; e++) {
           let q = 0
           for (let m = 0; m < quant.mb; m++) q = q * 2 + ((u[o + (m + 1) * 4] >>> e) & 1)
           top = Math.max(top, q)
+          sum += q
           out.push(((u[o] >>> e) & 1 ? -q : q) * f[o + (quant.mb + 1) * 4])
         }
         if (top !== QM && top !== 0) peak = false
+        if (quant.magp && u[o + (quant.mb + 2) * 4] !== sum) sums = false
       }
+      if (!sums) return { err: 'a stored unit sum of |q| does not match its planes' }
       if (!peak) return { err: 'a quantized unit does not use its full range (scale is not max|v| / QM)' }
       continue
     }
@@ -125,6 +128,7 @@ const browser = await chromium.launch({
 let fails = 0
 const outByName = new Map() // sameAs: outputs that must be bit-identical between two cases
 const sameAs = []
+let rowsChecked = 0
 try {
   const page = await browser.newPage()
   page.on('console', (m) => { if (m.type() === 'error') console.log('  [page error]', m.text()) })
@@ -140,6 +144,17 @@ try {
     if (err || !out) { console.log(`  [FAIL] ${c.name}: ${err}`); fails++; continue }
     if (c.shader === 'matmul_pop.wgsl') outByName.set(c.name, new Float32Array(out))
     if (c.sameAs) sameAs.push([c.name, c.sameAs])
+    if (c.rowsSame) {
+      // matmul_pop_rows: a row of its first output = matmul_pop on that row alone, bit for bit
+      const o32 = new Float32Array(out)
+      for (const [m, ref] of Object.entries(c.rowsSame.rows)) {
+        const r = outByName.get(ref)
+        let bad = !r
+        for (let i = 0; r && i < c.rowsSame.n; i++) if (!Object.is(o32[m * c.rowsSame.n + i], r[i])) bad = true
+        rowsChecked++
+        if (bad) { console.log(`  [FAIL] ${c.name}: row ${m} differs from ${ref}`); fails++ }
+      }
+    }
     let mad = 0, dot = 0, na = 0, nb = 0
     for (let i = 0; i < c.expected.length; i++) {
       mad = Math.max(mad, Math.abs(out[i] - c.expected[i]))
@@ -166,6 +181,7 @@ try {
     const ua = new Uint32Array(a.buffer), ub = new Uint32Array(b.buffer)
     if (!a || !b || ua.length !== ub.length || ua.some((v, i) => v !== ub[i])) { console.log(`  [FAIL] ${name}: not bit-identical to ${ref}`); sameBad++ }
   }
+  if (rowsChecked) console.log(`  [INFO] matmul_pop_rows: ${rowsChecked} rows compared bit for bit with matmul_pop on the row alone`)
   if (sameAs.length) console.log(`  [${sameBad ? 'FAIL' : 'PASS'}] matmul_pop: ${sameAs.length} shape cases bit-identical to the first shape of their inputs`)
   fails += sameBad
 } catch (e) {

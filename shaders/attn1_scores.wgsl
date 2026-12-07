@@ -14,9 +14,13 @@
 // rotated at read by its cache position, k * cos + rot * sin with rot = (-second half, first
 // half) - the arithmetic of attention_sg_roll.wgsl. cosT / sinT are the RoPE tables
 // [positions, D/2]; with ROLL = 0 they are bound to any buffer and not read.
+//
+// Rows (integer prefill): S > 1 queries in one dispatch, query s being row R0 + s of q and
+// seeing the first L + s cached positions. scores is then [S, H, L + S - 1]. A query's values
+// do not depend on S: a prefilled row is computed exactly as the decode step computes it.
 override ROLL: u32 = 0u;
 alias kv_t = f32; // K/V cache storage type; the _kv16 variant (scripts/gen-shaders.ts) stores f16
-struct Params { H: u32, KV: u32, D: u32, L: u32, scale: f32, _0: u32, _1: u32, _2: u32 };
+struct Params { H: u32, KV: u32, D: u32, L: u32, scale: f32, S: u32, R0: u32, _2: u32 };
 @group(0) @binding(0) var<uniform> p: Params;
 @group(0) @binding(1) var<storage, read> q: array<vec4<f32>>;    // [H, D/4]
 @group(0) @binding(2) var<storage, read> kc: array<vec4<kv_t>>;  // cache [cap*KV, D/4]
@@ -27,11 +31,15 @@ struct Params { H: u32, KV: u32, D: u32, L: u32, scale: f32, _0: u32, _1: u32, _
 @compute @workgroup_size(64)
 fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
   let t = (wid.y * nwg.x + wid.x) * 64u + lid.x;
-  if (t >= p.H * p.L) { return; }
-  let h = t / p.L;
-  let j = t % p.L;
+  let S = max(p.S, 1u);
+  let Lm = p.L + S - 1u;                  // positions the last query sees: the row length of scores
+  if (t >= S * p.H * Lm) { return; }
+  let s = t / (p.H * Lm);
+  let h = (t / Lm) % p.H;
+  let j = t % Lm;
+  if (j >= p.L + s) { return; }           // causal: not visible to this query
   let D4 = p.D / 4u;
-  let qb = h * D4;
+  let qb = ((p.R0 + s) * p.H + h) * D4;
   let kb = (j * p.KV + h / (p.H / p.KV)) * D4;
   var acc = 0.0;
   if (ROLL == 0u) {

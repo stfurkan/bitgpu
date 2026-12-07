@@ -20,7 +20,8 @@
 // kernel binds, read here as a vec4 of words per 128 weights. With P = weight bit XOR sign of q
 // (the products that are positive) and |q| the magnitude,
 //   sum over the unit of w[j] q[j] = 2 * sum over planes b of 2^b popcount(P & m_b) - sum |q|
-// and the unit's sum |q| comes from the same planes, once per block for all rows.
+// and the unit's sum |q| comes from the same planes, once per block for all rows - or, with
+// MAGP = 1, is read from one more vec4 per block that the quantizer wrote after the scales.
 //
 // Shape. A workgroup is 64 threads in groups of KS: a group owns ROWS outputs, and its threads
 // split the 128-element blocks of the input between them (thread ks takes blocks ks, ks + KS,
@@ -44,6 +45,7 @@ override MB: u32 = 7u;        // magnitude bit planes of the activation
 override MODE: u32 = 0u;
 override WBITS: u32 = 2u;     // 2: ternary +1 / -1 planes; 1: one sign bit per weight
 override ROWS: u32 = 2u;      // outputs per thread group: at most 8, at most 4 in MODE 2
+override MAGP: u32 = 0u;      // 1 (WBITS = 1): the unit sums of |q| are stored, a vec4 after the unit scales
 override KS: u32 = 1u;        // threads per group (input slices): 1, 2, 4, 8 or 16, and NR <= 4 * KS
 const WG: u32 = 64u;
 override NR: u32 = ROWS * (1u + MODE / 2u);   // weight rows per thread (derived: do not set)
@@ -52,7 +54,7 @@ override LPT: u32 = LANES / KS;               // lanes per thread (derived: do n
 struct Params { K: u32, nb: u32, N0: u32, N1: u32, N2: u32, gridX: u32, _0: u32, _1: u32 };
 
 @group(0) @binding(0) var<uniform> p: Params;
-@group(0) @binding(1) var<storage, read> xq: array<vec4<u32>>;     // [K/128, MB + 2] activation planes
+@group(0) @binding(1) var<storage, read> xq: array<vec4<u32>>;     // [K/128, MB + 2 + MAGP] activation planes
 @group(0) @binding(2) var<storage, read> codes: array<vec4<u32>>;  // [rows, K/128, WBITS] weight planes (WBITS = 1: sign bits)
 @group(0) @binding(3) var<storage, read> scales: array<u32>;    // [rows, nb] packed f16
 @group(0) @binding(4) var<storage, read> resid: array<f32>;        // [N0] (mode 1)
@@ -78,7 +80,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
   var row: array<u32, 8>;
   for (var r = 0u; r < NR; r = r + 1u) { row[r] = min(slot * ROWS + (r % ROWS) + (r / ROWS) * p.N0, last); }
   let wStride = (p.K / 128u) * WBITS;   // vec4 words per weight row
-  let STR = MB + 2u;
+  let STR = MB + 2u + MAGP;
   let nblk = p.K / 128u;
   var P: array<vec4<u32>, 8>;
   var Q: array<vec4<u32>, 8>;
@@ -121,9 +123,10 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
         var mag = vec4<i32>(0);                       // sum |q| per unit
         for (var m = 1u; m <= MB; m = m + 1u) {
           let pl = xq[o + m];
-          mag = mag * 2 + vec4<i32>(countOneBits(pl));
+          if (MAGP == 0u) { mag = mag * 2 + vec4<i32>(countOneBits(pl)); }
           for (var r = 0u; r < NR; r = r + 1u) { s[r] = s[r] * 2 + vec4<i32>(countOneBits(P[r] & pl)); }
         }
+        if (MAGP == 1u) { mag = vec4<i32>(xq[o + MB + 2u]); }
         for (var r = 0u; r < NR; r = r + 1u) { s[r] = s[r] * 2 - mag; }
       }
       let xs = bitcast<vec4<f32>>(xq[o + MB + 1u]);

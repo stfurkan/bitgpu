@@ -176,7 +176,7 @@ export interface EngineOptions {
   noSubgroupWorkgroupSize?: number
   /** Decode steps chained per CPU sync (deferred readback). Higher hides latency; default `4`. */
   syncSteps?: number
-  /** Prefill GEMM tiling: `'auto'` tiles the whole 64-row tiles of a prompt segment and runs the rows left over (and segments under 64 rows) on the multi-row scalar kernels, except on WebKit, where the tiled kernel is slower and is not used; `'always'`/`'never'` force it. Default `'auto'`. */
+  /** Prefill GEMM tiling: `'auto'` tiles the whole 64-row tiles of a prompt segment and runs the rows left over (and segments under 64 rows) on the multi-row scalar kernels, except on WebKit, where the 1-bit tiled kernel is slower and is not used (the ternary one is, from 64 rows); `'always'`/`'never'` force it. Default `'auto'`. */
   prefillTiling?: 'auto' | 'always' | 'never'
   /** Max KV-cache length (prompt + generated positions). Caps VRAM (~`maxSeqLen` x 224 KB at f32,
    *  half that with `kvCache: 'f16'`, ~a quarter with `'q8'`). Default `2048`. Capped by the
@@ -194,8 +194,7 @@ export interface EngineOptions {
    *  seed -> same tokens; cache reuse == full prefill). See `capabilities.kvCache` for what's
    *  active. Default `'f32'`. */
   kvCache?: 'f32' | 'f16' | 'q8'
-  /** Activation precision of the decode matmuls (the weight-heavy GEMVs that dominate decode).
-   *  Prefill always runs f32.
+  /** Activation precision of the matmuls (the weight-heavy GEMVs that dominate decode).
    *
    *  `'int8'` (the default on the Ternary-Bonsai-2 and the 1-bit dense Bonsai models): the input
    *  of every decode projection is quantized to int8 per 32 values (by the Hadamard rotation a
@@ -208,10 +207,14 @@ export interface EngineOptions {
    *  perplexity over 20k tokens, task checks: see docs/engine.md). The engine verifies the path
    *  against its float kernels once at load and checks every decoded token's logit, and falls
    *  back to f32 for good if either check fails; `capabilities.activation` then reads `'f32'`.
-   *  Within the mode decoding is deterministic (same seed -> same tokens), but a `reuseCache`
-   *  turn is not guaranteed token-identical to a cold prefill of the same conversation: prefill
-   *  is float, so a decoded token leaves a slightly different state than the same token
-   *  prefilled. Ignored (f32) on the 1-bit hybrid 27B.
+   *  Prefill runs the same integer arithmetic, batched, except on WebKit (Safari, and every
+   *  browser on iOS), where the float prefill kernels are faster and stay in use. On the dense
+   *  1-bit models a prefilled token then leaves exactly the values the decode step leaves, so a
+   *  `reuseCache` turn equals a cold prefill of the same conversation and `promptLookup` works.
+   *  On WebKit and on the hybrid (Ternary-Bonsai-2) models that is not guaranteed: within the
+   *  mode decoding is deterministic (same seed -> same tokens), but a decoded token can leave a
+   *  slightly different state than the same token prefilled. Ignored (f32) on the 1-bit hybrid
+   *  27B.
    *
    *  `'f16'` (1-bit models): reads activations as f16 and runs the per-block dot in f16 (2x ALU
    *  rate on Apple/AMD/recent NVIDIA) with f32 accumulation; the residual stream and weights
@@ -355,9 +358,10 @@ export interface GenerateOptions {
    *  the probation. INCOMPATIBLE with `noRepeatNgramSize`: a prompt-lookup draft is the
    *  continuation of a repeated n-gram, which is exactly what the ngram ban forbids, so
    *  acceptance is ~zero when both are on (measured 0/320). No draft model, no extra VRAM.
-   *  `true`/`'auto'` = `{ ngramSize: 3, maxDraft: 8 }`. Default `false`. Float decode only:
-   *  ignored while integer decode (`activation: 'int8'`, the default on most models) is active,
-   *  since a draft is verified in a float batch. */
+   *  `true`/`'auto'` = `{ ngramSize: 3, maxDraft: 8 }`. Default `false`. A draft is verified in
+   *  a batch of prefill rows, so prefill and decode must be the same arithmetic: it runs with
+   *  float decode and with integer decode over integer prefill (the dense 1-bit models outside
+   *  WebKit), and is ignored with integer decode over a float prefill (WebKit). */
   promptLookup?: boolean | 'auto' | { ngramSize?: number; maxDraft?: number }
   /** Per-token TRUE logprobs (log-softmax over the full vocabulary, after penalties): set to N
    *  (1..32) to receive the emitted token's logprob plus the top-N alternatives each step in

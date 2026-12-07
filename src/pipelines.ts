@@ -45,7 +45,16 @@ export interface PopCfg {
   shapes: Record<string, [number, number]>
   /** shapes to compile for every mode besides the ones in use: the micro-tuner's candidates */
   tune?: Array<[number, number]>
+  /** integer prefill: also compile the batched kernels (matmul_pop_rows) */
+  rows?: boolean
 }
+/** vec4 words per 128 activation elements: sign, magnitude planes, unit scales and, for 1-bit
+ *  weights, the unit sums of |q| (MAGP). */
+export const popStride = (pop: PopCfg): number => pop.mb + 2 + (pop.wbits === 1 ? 1 : 0)
+/** Activation rows per thread of the batched integer kernel for an S-row pass. */
+export const popRowsX = (S: number): number => (S <= 2 ? 2 : 4)
+/** The compiled name of matmul_pop_rows for a mode and its activation rows per thread. */
+export const popRowsKernel = (mode: number, xr: number): string => `matmul_pop_rows_m${mode}x${xr}`
 /** The compiled name of matmul_pop for a mode and shape. */
 export const popKernel = (mode: number, [rows, ks]: [number, number]): string => `matmul_pop_m${mode}r${rows}k${ks}`
 /** A shape as the kernel accepts it for a mode: threads per group 1, 2, 4, 8 or 16, and weight
@@ -156,15 +165,20 @@ export function planKernels(cfg: KernelCfg) {
     // integer decode: one matmul_pop pipeline per (mode, shape) in use; the 1-bit models also
     // need the quantizer (the ternary ones quantize in their rotation)
     const want = new Map<string, KernelSpec>()
+    const magp = pop.wbits === 1 ? 1 : 0
     const add = (mode: number, sh: [number, number]): void => {
       const shape = popNorm(mode, sh)
-      want.set(popKernel(mode, shape), ['matmul_pop', { GROUP: group, WBITS: pop.wbits, MB: pop.mb, MODE: mode, ROWS: shape[0], KS: shape[1] }, popKernel(mode, shape)])
+      want.set(popKernel(mode, shape), ['matmul_pop', { GROUP: group, WBITS: pop.wbits, MB: pop.mb, MAGP: magp, MODE: mode, ROWS: shape[0], KS: shape[1] }, popKernel(mode, shape)])
     }
     for (const mode of [0, 1, 2]) add(mode, pop.def)
     for (const [key, sh] of Object.entries(pop.shapes)) add(key === 'head' ? 0 : Number(key.split(':')[0]), sh)
     for (const sh of pop.tune ?? []) for (const mode of [0, 1, 2]) add(mode, sh)
     specs.push(...want.values())
-    if (pop.wbits === 1) specs.push(['quant_planes', { MB: pop.mb, TPU: (globalThis as { __QUANT_TPU?: number }).__QUANT_TPU ?? 4 }])
+    // Integer prefill: a thread takes 4 activation rows x 2 outputs (one SwiGLU feature, which
+    // is two weight rows), the fastest shape measured on an M1 for 1-bit and ternary weights;
+    // 2 activation rows for a two-row pass.
+    if (pop.rows) for (const mode of [0, 1, 2]) for (const xr of [2, 4]) specs.push(['matmul_pop_rows', { GROUP: group, WBITS: pop.wbits, MB: pop.mb, MAGP: magp, MODE: mode, ROWS: mode === 2 ? 1 : 2, XR: xr }, popRowsKernel(mode, xr)])
+    if (pop.wbits === 1) specs.push(['quant_planes', { MB: pop.mb, MAGP: magp, TPU: (globalThis as { __QUANT_TPU?: number }).__QUANT_TPU ?? 4 }])
   }
   return { specs, ROWS_MR, ATT, ROPE_K, COPY_KV }
 }

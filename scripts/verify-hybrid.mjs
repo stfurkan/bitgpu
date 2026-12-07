@@ -350,6 +350,8 @@ try {
         // the tokens before it stand, and from that step on the run is what the float kernels
         // give for the same history - through the greedy loop (pipelined and one batch at a
         // time, so a fault lands at every place in a batch) and through the sampled path.
+        // These engines prefill in float (__POP_PREFILL = false): only then is the history's
+        // state the float kernels' own, which is what the reference run starts from.
         {
           const eF = await createEngine({ modelUrl: url, activation: 'f32' })
           const P = ids.slice(0, K), M = 10
@@ -360,18 +362,25 @@ try {
           out.faultLoad = [eL.capabilities.activation, (await eL.generate(P, { maxTokens: M })).tokens]
           out.faultLoadWant = ['f32', await floatFrom(P, M)]
           eL.dispose()
+          globalThis.__POP_PREFILL = false
+          const eIF = await createEngine({ modelUrl: url, tune: false })
+          delete globalThis.__POP_PREFILL
+          const intF = (await eIF.generate(P, { maxTokens: M })).tokens // integer decode over a float prefill
+          eIF.dispose()
           out.faults = []
           for (const [label, go, pipe1] of [['greedy', {}, false], ['greedy, one batch at a time', {}, true], ['sampled path', { temperature: 0.01, topK: 1, seed: 1 }, false]]) {
             for (const n of [1, 2, 3, 5, 6, 8]) {
               globalThis.__POP_FAULT = n
+              globalThis.__POP_PREFILL = false
               const e = await createEngine({ modelUrl: url, tune: false })
               delete globalThis.__POP_FAULT
+              delete globalThis.__POP_PREFILL
               if (pipe1) globalThis.__DECODE_PIPE = 1
               const before = e.capabilities.activation
               const g = (await e.generate(P, { maxTokens: M, ...go })).tokens
               delete globalThis.__DECODE_PIPE
               // check n guards token n-1: tokens 0 .. n-2 are integer decode's, the rest float's
-              const want = [...out.intGen10.slice(0, n - 1), ...(await floatFrom([...P, ...out.intGen10.slice(0, n - 1)], M - (n - 1)))]
+              const want = [...intF.slice(0, n - 1), ...(await floatFrom([...P, ...intF.slice(0, n - 1)], M - (n - 1)))]
               const ok = before === 'int8' && e.capabilities.activation === 'f32' && JSON.stringify(g) === JSON.stringify(want)
               if (!ok) out.faults.push(`${label} @${n}: ${before}->${e.capabilities.activation} ${JSON.stringify(g)} want ${JSON.stringify(want)}`)
               e.dispose()
@@ -506,9 +515,9 @@ try {
           let want
           if (!int8) want = (await e.generate([...prompt, ...g1, ...delta, ...delta], { maxTokens: 6 })).tokens
           else {
-            // the same three turns with the middle one prefill-only
-            await e.generate(prompt, { maxTokens: 5 })
-            await e.generate(delta, { maxTokens: 0, reuseCache: true })
+            // the rebuild prefills the whole conversation, the first turn's decoded tokens
+            // included: the same conversation as one prefill-only turn, then the last turn
+            await e.generate([...prompt, ...g1, ...delta], { maxTokens: 0 })
             want = (await e.generate(delta, { maxTokens: 6, reuseCache: true })).tokens
           }
           checks.push(['a reuse turn that stops on its first token, then reuse == cold', g2.length === 0 && eq(c, want), JSON.stringify([c, want])])

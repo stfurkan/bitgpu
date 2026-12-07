@@ -11,7 +11,7 @@
 // (window and worker) under a key made of the adapter, the browser version and the matrix
 // dimensions. Later loads read them back and compile only those. Timing is wall-clock around
 // onSubmittedWorkDone, so it needs no adapter feature.
-import { popKernel, popNorm, type PopCfg } from './pipelines'
+import { popKernel, popNorm, popStride, type PopCfg } from './pipelines'
 import type { GpuWeight } from './loader'
 
 /** Candidate shapes [outputs per thread group, threads per group], the default first. */
@@ -52,6 +52,8 @@ function open(): Promise<IDBDatabase | null> {
 export interface TuneRecord {
   shapes: Record<string, [number, number]>
   checked: boolean
+  /** integer prefill passed its check too (absent in records written before it existed: treated as failed, so the check runs again only when the record is rewritten) */
+  rows?: boolean
 }
 /** A stored tuning record, or null. Never throws. */
 export async function tuneGet(key: string): Promise<TuneRecord | null> {
@@ -96,7 +98,7 @@ export function tuneKey(adapter: GPUAdapter, model: string): string {
   const i = adapter.info ?? ({} as GPUAdapterInfo)
   const ua = typeof navigator !== 'undefined' ? navigator.userAgent : ''
   const browser = /(Edg|OPR|Firefox|Chrome|Version)\/(\d+)/.exec(ua)
-  return ['pop1', i.vendor, i.architecture, i.device, i.description, browser ? browser[0] : '?', /Safari/.test(ua) && !/Chrome/.test(ua) ? 'webkit' : '', model].join('|')
+  return ['pop2', i.vendor, i.architecture, i.device, i.description, browser ? browser[0] : '?', /Safari/.test(ua) && !/Chrome/.test(ua) ? 'webkit' : '', model].join('|')
 }
 
 /** Time every candidate shape of every use and return the fastest per key. The pipelines for
@@ -115,7 +117,7 @@ export async function tunePop(device: GPUDevice, pipelines: Record<string, GPUCo
       const K = u.w.K!
       const rows = u.mode === 2 ? u.n[0] : u.n[0] + u.n[1] + u.n[2]
       // activation planes: any bits will do for timing; a zeroed buffer has zero scales (finite results)
-      const xq = buf((K / 128) * (pop.mb + 2) * 16)
+      const xq = buf((K / 128) * popStride(pop) * 16)
       const resid = buf(rows * 4)
       const outs = [buf(rows * 4), buf(16), buf(16)]
       let best: [number, number] = candidates[0]

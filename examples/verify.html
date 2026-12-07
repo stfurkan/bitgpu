@@ -30,10 +30,11 @@
     const ACT = new URLSearchParams(location.search).get('act');
     const mkEngine = (o) => createEngine(ACT ? { activation: ACT, ...o } : o);
     // A reuse turn against a cold prefill of the same tokens: equal by construction with float
-    // decode, and gated. Under integer decode it is not a guarantee (prefill is float, so a
-    // decoded token leaves a slightly different state than the same token prefilled): there a
-    // difference is reported, not failed.
-    let INTDEC = false; // the page's engines decode in integer arithmetic (set once the first is up)
+    // decode, and with integer decode where prefill is integer too (a prefilled row is then
+    // computed exactly as the decode step computes it) - gated in both. With integer decode
+    // over a float prefill (WebKit) it is not a guarantee: there a difference is reported, not
+    // failed.
+    let INTDEC = false; // the page's engines decode in integer arithmetic over a float prefill (set once the first is up)
     const reuseEq = (label, same) => {
       if (same || !INTDEC) return same;
       log(`  [NOTE] ${label}: differs from the cold prefill (not guaranteed under integer decode)`);
@@ -69,7 +70,7 @@
         // ?nosg=1 forces the no-subgroup fallback path (fallback perf/correctness on SG hardware).
         const nosg = new URLSearchParams(location.search).get('nosg') === '1';
         engine = await mkEngine({ modelUrl: MODEL_DIR, forceNoSubgroups: nosg, onProgress: (p) => log(`  [load] ${p.phase}`) });
-        INTDEC = engine.capabilities.activation === 'int8';
+        INTDEC = engine.capabilities.activation === 'int8' && !engine.popPrefill;
       } catch (e) {
         if (e instanceof WebGPUUnavailableError) { log('WebGPU not available: ' + e.message); return; }
         throw e;
@@ -636,7 +637,7 @@
       } else if (!FAST) log('\nf16 activation-compute checks SKIPPED (' + (nosgA ? 'nosg fallback' : 'no shader-f16') + ')');
 
       // 8c) Integer decode (activation: 'int8', the default on the 1-bit dense models): activations
-      // as bit planes, AND + popcount matmuls. Decode only - prefill and forward() stay float. It
+      // as bit planes, AND + popcount matmuls, for decode and (not on WebKit) prefill; forward() stays float. It
       // needs no adapter feature, so it runs on the nosg fallback too. Checked: it engages, is
       // deterministic, agrees between the greedy and the sampled loop, stays close to the float
       // kernels (every projection's signal-to-noise on the same input, the logits, the known-good
@@ -675,7 +676,32 @@
         const snrOk = snrMin >= 38 && cosI >= 0.999;
         ok = ok && snrOk;
         log(`  ${snrOk ? '[PASS]' : '[FAIL]'} int8 vs float kernels: worst projection ${snrMin.toFixed(1)} dB (${snrName}; gate 38), logits cosine ${cosI.toFixed(6)}`);
+        // integer prefill (not on WebKit): every row of a prefilled segment has the logits of
+        // the decode step at that position, bit for bit - what makes a reuse turn equal a cold one
+        if (eI.popPrefill) {
+          const NP = Math.min(21, ids.length), V = ql.length;
+          const pre = await eI.debugPrefill(ids.slice(0, NP));
+          let rowsEq = 0;
+          for (let i = 0; i < NP; i++) {
+            const st = (await eI.debugStep(ids[i], i)).logits;
+            let eq = true;
+            for (let j = 0; j < V && eq; j++) eq = Object.is(pre[i * V + j], st[j]);
+            if (eq) rowsEq++;
+          }
+          const rowsOk = rowsEq === NP; ok = ok && rowsOk;
+          log(`  ${rowsOk ? '[PASS]' : '[FAIL]'} int8 prefill rows == decode steps, logits bit for bit: ${rowsEq}/${NP} rows`);
+        } else log('  [NOTE] integer prefill is off here (float prefill, integer decode)');
         eI.dispose();
+        // a failed prefill check at load: float prefill, integer decode
+        globalThis.__POP_FAULT_ROWS = true;
+        const eR = await mkEngine({ ...I8, tune: false });
+        delete globalThis.__POP_FAULT_ROWS;
+        const gR = (await eR.generate(ids, { maxTokens: 32 })).tokens;
+        let nR = 0; while (nR < 32 && gR[nR] === KNOWN_GOOD[nR]) nR++;
+        const rowsFb = eR.capabilities.activation === 'int8' && !eR.popPrefill && nR >= 24;
+        ok = ok && rowsFb;
+        log(`  ${rowsFb ? '[PASS]' : '[FAIL]'} int8 failed prefill check at load -> float prefill, integer decode (${nR}/32 known-good prefix)`);
+        eR.dispose();
         const eU = await mkEngine({ ...I8, tune: false });
         const untuned = same((await eU.generate(ids, { maxTokens: 32 })).tokens, i1);
         ok = ok && untuned;

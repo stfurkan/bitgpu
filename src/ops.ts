@@ -1,7 +1,7 @@
 // Model ops on top of the dispatch runtime: the kernel choice for each matmul / norm / cache
 // write by row count and device path. Shared by both layer runners and the engine's lm_head.
 import type { GpuWeight } from './loader'
-import { popKernel, popShape, type PopCfg } from './pipelines'
+import { popKernel, popRowsKernel, popRowsX, popShape, popStride, type PopCfg } from './pipelines'
 import { isWebKit, type Field, type Runtime } from './runtime'
 import type { EngineOptions, ManifestArch } from './types'
 
@@ -68,6 +68,10 @@ export function createOps(env: OpsEnv) {
   // keeps WebKit on the multi-row kernels at every segment size.
   const NOTILE_AUTO = isWebKit()
   const tiledPrefill = (S: number): boolean => FORCETILE || (!NOTILE && !NOTILE_AUTO && S >= 64)
+  // The ternary tiled GEMM does win on WebKit once it fills its tiles: one layer's four matmuls
+  // of the 2B at 256 rows, Safari 27.2 / M1, 52 ms tiled against 80 multi-row. Under 64 rows
+  // the multi-row kernels stay ahead there too. globalThis.__T2_TILE_WEBKIT = false: as before.
+  const tiledT2 = (S: number): boolean => FORCETILE || (!NOTILE && S >= 64 && (!NOTILE_AUTO || (globalThis as { __T2_TILE_WEBKIT?: boolean }).__T2_TILE_WEBKIT !== false))
   // Segments too short for the tiled GEMM use the multi-row scalar kernels: rows per thread for
   // an S-row pass, 0 = the one-row scalar kernel. Measured on Apple silicon (1.7B and 4B, with
   // and without subgroups): 8 rows wins from S=8, 4 rows for S=4..7, and below 4 the padded
@@ -92,21 +96,25 @@ export function createOps(env: OpsEnv) {
         ? runN(pass, 'rmsnorm_sg', [['u', R], ['u', Dn], ['f', A.rms_eps], ['u', 0]], [x, W[g].buf!], out, R)
         : runN(pass, 'rmsnorm_wg', [['u', R], ['u', Dn], ['f', A.rms_eps], ['u', 0]], [x, W[g].buf!], out, R)
   // ── Ternary weights (Ternary-Bonsai-2): the matmul_t2 kernel family ──
-  // Integer decode: a one-row pass whose input comes from the rotation is fed int8 bit planes
-  // (rotate writes them) and runs matmul_pop: decode steps only. rt.POP turns it off for good
-  // (the float fallback) and rt.FLOAT for a pass - prefill and forward() are float whatever
-  // their row count, so a one-token prompt or a one-row prefill segment is not a special case;
-  // the differential check (FORCE_SLOW) and the older rotation kernel are float too.
+  // Integer arithmetic: a pass whose input comes from the rotation is fed int8 bit planes
+  // (rotate writes them) and runs matmul_pop (one row: a decode step) or matmul_pop_rows
+  // (several: prefill, where POP.rows says the batched kernels exist). rt.POP turns it off for
+  // good (the float fallback) and rt.FLOAT for a pass - forward() is float whatever its row
+  // count, and so is prefill without the batched kernels, so a one-token prompt or a one-row
+  // prefill segment is not a special case; the differential check (FORCE_SLOW) and the older
+  // rotation kernel are float too.
   const POP = env.pop
-  const popRow = (S: number): boolean => POP !== null && rt.POP && !rt.FLOAT && S === 1 && !rt.FORCE_SLOW && (globalThis as { __HADAMARD2?: boolean }).__HADAMARD2 !== true
+  const STR = POP ? popStride(POP) : 0 // vec4 words per 128 activation elements
+  const popRow = (S: number): boolean => POP !== null && rt.POP && !rt.FLOAT && (S === 1 || POP.rows === true) && !rt.FORCE_SLOW && (globalThis as { __HADAMARD2?: boolean }).__HADAMARD2 !== true
   const popW = (w: GpuWeight, S: number): boolean => popRow(S) && w.rot === true && w.K! % 128 === 0
   // The 1-bit models (no rotation to quantize in): one activation row to int8 bit planes with
   // quant_planes, `norm` = the gamma tensor of an RMSNorm done in the same dispatch. Their
   // layer runner calls this and popMM itself where popRow says so.
-  function quantize(pass: GPUComputePassEncoder, x: GPUBuffer, n: number, norm?: string): GPUBuffer {
-    const out = actBuf((n / 128) * (POP!.mb + 2) * 4)
-    setup(pass, 'quant_planes', [['u', n], ['u', norm ? 1 : 0], ['f', A.rms_eps], ['u', 0]], [x, norm ? W[norm].buf! : x], [out])
-    pass.dispatchWorkgroups(isFull('quant_planes') ? Math.ceil(n / 32 / (256 / QTPU)) : 1)
+  function quantize(pass: GPUComputePassEncoder, x: GPUBuffer, n: number, norm?: string, rows = 1): GPUBuffer {
+    const out = actBuf(rows * (n / 128) * STR * 4)
+    setup(pass, 'quant_planes', [['u', n], ['u', norm ? 1 : 0], ['f', A.rms_eps], ['u', rows]], [x, norm ? W[norm].buf! : x], [out])
+    if (isFull('quant_planes')) pass.dispatchWorkgroups(Math.ceil(n / 32 / (256 / QTPU)), rows)
+    else pass.dispatchWorkgroups(1)
     if (rt.SNR) {
       let xf = x // the unquantized activation, for the float kernels of the check
       if (norm) {
@@ -121,8 +129,15 @@ export function createOps(env: OpsEnv) {
   // rt.SNR (the quality check): the float form of each quantized activation, so the float kernel
   // can run beside the integer one on the same input
   const floatOf = new WeakMap<GPUBuffer, GPUBuffer>()
-  /** matmul_pop: mode 0 split, 1 residual, 2 SwiGLU (n[0] = features); `head`: the LM head's shape */
-  function popMM(pass: GPUComputePassEncoder, w: GpuWeight, xq: GPUBuffer, mode: number, n: [number, number, number], resid: GPUBuffer | null, outs: GPUBuffer[], head = false): void {
+  /** matmul_pop: mode 0 split, 1 residual, 2 SwiGLU (n[0] = features); `head`: the LM head's
+   *  shape. S > 1 rows run matmul_pop_rows, which gives every row matmul_pop's values. */
+  function popMM(pass: GPUComputePassEncoder, w: GpuWeight, xq: GPUBuffer, mode: number, n: [number, number, number], resid: GPUBuffer | null, outs: GPUBuffer[], head = false, S = 1): void {
+    if (S > 1) {
+      const xr = rt.SMALLM ? 4 : popRowsX(S) // a pooled verify pass (2..9 rows) keeps one pipeline for every row count
+      const items = mode === 2 ? n[0] : n[0] + n[1] + n[2]
+      runIO(pass, popRowsKernel(mode, xr), [['u', S], ['u', w.K!], ['u', w.nb!], ['u', n[0]], ['u', n[1]], ['u', n[2]], ['u', 0], ['u', 0]], [xq, w.sign!, w.scales!, resid ?? w.scales!], outs, Math.ceil(items / (mode === 2 ? 1 : 2)) * Math.ceil(S / xr))
+      return
+    }
     const shape = popShape(POP!, mode, w.K!, head)
     const groups = Math.ceil((mode === 2 ? n[0] : n[0] + n[1] + n[2]) / shape[0])
     const nwg = Math.ceil(groups / (64 / shape[1]))
@@ -135,7 +150,7 @@ export function createOps(env: OpsEnv) {
     const Ntot = w.N0! + w.N1! + w.N2!
     const ins = [inBuf, w.sign!, w.scales!]
     if (!float && popW(w, S)) {
-      popMM(pass, w, inBuf, 0, [w.N0!, w.N1!, w.N2!], null, outs, head)
+      popMM(pass, w, inBuf, 0, [w.N0!, w.N1!, w.N2!], null, outs, head, S)
       if (rt.SNR) {
         const ref = [actBuf(w.N0!), w.N1 ? actBuf(w.N1) : env.dummy, w.N2 ? actBuf(w.N2) : env.dummy2]
         fusedT2(pass, w, floatOf.get(inBuf)!, S, ref, true)
@@ -144,8 +159,8 @@ export function createOps(env: OpsEnv) {
     } else if (S === 1) {
       const gx = Math.min(Ntot, 65535) // decode GEMV: one workgroup per output column
       runWG(pass, useSG ? 'matmul_t2_split_sg' : 'matmul_t2_split_wg', [['u', w.K!], ['u', w.nb!], ['u', w.N0!], ['u', w.N1!], ['u', w.N2!], ['u', gx]], ins, outs, gx, Math.ceil(Ntot / gx))
-    } else if (tiledPrefill(S)) {
-      // long segments (not on WebKit): the tiled GEMM over the full 64-row tiles, the multi-row
+    } else if (tiledT2(S)) {
+      // long segments: the tiled GEMM over the full 64-row tiles, the multi-row
       // kernel for the leftover rows - the same split as the 1-bit path (see fusedMM)
       const [full, rest, rows] = tileSplit(S, TILE_PAD_T2)
       if (full) runWG(pass, 'matmul_t2_split_tiled', [['u', full], ['u', w.K!], ['u', w.nb!], ['u', w.N0!], ['u', w.N1!], ['u', w.N2!]], ins, outs, Math.ceil(Ntot / 32), Math.ceil(full / 64))
@@ -160,7 +175,7 @@ export function createOps(env: OpsEnv) {
   function residT2(pass: GPUComputePassEncoder, w: GpuWeight, inBuf: GPUBuffer, resid: GPUBuffer, S: number, out: GPUBuffer, float = false): void {
     const ins = [inBuf, w.sign!, w.scales!, resid]
     if (!float && popW(w, S)) {
-      popMM(pass, w, inBuf, 1, [w.N!, 0, 0], resid, [out, env.dummy, env.dummy2])
+      popMM(pass, w, inBuf, 1, [w.N!, 0, 0], resid, [out, env.dummy, env.dummy2], false, S)
       if (rt.SNR) {
         // the projection alone on both sides (split kernels), so the ratio is not flattered by the residual
         const a = actBuf(w.N!), b = actBuf(w.N!)
@@ -175,7 +190,7 @@ export function createOps(env: OpsEnv) {
     } else if (S === 1) {
       const gx = Math.min(w.N!, 65535)
       runWG(pass, 'matmul_t2_resid_wg', [['u', w.N!], ['u', w.K!], ['u', w.nb!], ['u', gx], ['u', 0], ['u', 0]], ins, [out], gx, Math.ceil(w.N! / gx))
-    } else if (tiledPrefill(S)) {
+    } else if (tiledT2(S)) {
       const [full, rest, rows] = tileSplit(S, TILE_PAD_T2) // full tiles tiled, leftover rows multi-row
       if (full) runWG(pass, 'matmul_t2_resid_tiled', [['u', full], ['u', w.N!], ['u', w.K!], ['u', w.nb!], ['u', 0], ['u', 0]], ins, [out], Math.ceil(w.N! / 32), Math.ceil(full / 64))
       if (rest) runIO(pass, `matmul_t2_resid_mr${rows}`, [['u', S], ['u', w.N!], ['u', w.K!], ['u', w.nb!], ['u', full], ['u', 0]], ins, [out], Math.ceil(rest / rows) * w.N!)
@@ -204,9 +219,9 @@ export function createOps(env: OpsEnv) {
     const inverse = o.inverse ?? false
     const scale = 1 / Math.sqrt(HB)
     if ((globalThis as { __HADAMARD2?: boolean }).__HADAMARD2 !== true) {
-      // integer decode: the forward rotation of one row writes int8 bit planes for matmul_pop
+      // integer arithmetic: the forward rotation writes int8 bit planes for matmul_pop
       const q = popRow(rows) && !inverse && width % 128 === 0
-      const out = q ? actBuf((width / 128) * (POP!.mb + 2) * 4) : (o.dst ?? actBuf(n))
+      const out = q ? actBuf(rows * (width / 128) * STR * 4) : (o.dst ?? actBuf(n))
       const flags = (inverse ? 2 : 1) | (o.norm ? 4 : 0) | (o.plain ? 8 : 0) | (o.regroup ? 16 : 0) | (o.gate ? 32 : 0) | (q ? 64 : 0)
       const [hd, nk, rep] = o.regroup ?? [o.gate ? o.gate[1] : 1, 1, 1]
       const fields: Field[] = [['u', rows], ['u', width], ['u', flags], ['f', A.rms_eps], ['f', scale], ['u', hd], ['u', nk], ['u', rep]]
@@ -353,29 +368,44 @@ export function createOps(env: OpsEnv) {
   // doubling as the context grows: the decode pool rebuilds a bind group when a bound buffer
   // changes, and a destroyed buffer lives on until the submitted work that uses it is done.
   let attScores: GPUBuffer | null = null
-  function attn1(pass: GPUComputePassEncoder, qr: GPUBuffer, li: number, L: number, att: GPUBuffer): void {
+  //
+  // S > 1 (integer prefill): the S queries of a segment, query s seeing L + s positions, in
+  // chunks of rows whose scores fit ATT_ROWS_BYTES. Each query gets the decode step's values
+  // bit for bit, which the serial prefill kernels do not give (they sum in another order, and
+  // int8 rounding turns a last-bit difference into a different token now and then).
+  const ATT_ROWS_BYTES = 32 << 20
+  function attn1(pass: GPUComputePassEncoder, qr: GPUBuffer, li: number, L: number, att: GPUBuffer, S = 1): void {
     const H = A.heads,
       KV = A.kv_heads
-    const need = H * L * 4
-    if (!attScores || attScores.size < need) {
-      attScores?.destroy()
-      attScores = env.device.createBuffer({ size: Math.max(H * 1024 * 4, 1 << (32 - Math.clz32(need - 1))), usage: GPUBufferUsage.STORAGE })
-    }
-    const sc = attScores
     const sfx = kv8 ? '_kv8' : COPY_KV === 'copy_kv16' ? '_kv16' : ''
     const tabs = roll ? [env.rollCosT!, env.rollSinT!] : [qr, qr] // read only when rolling
-    setup(pass, `attn1_scores${sfx}`, [['u', H], ['u', KV], ['u', Dh], ['u', L], ['f', 1 / Math.sqrt(Dh)], ['u', 0], ['u', 0], ['u', 0]], kv8 ? [qr, Kc[li], Ksc[li], ...tabs] : [qr, Kc[li], ...tabs], [sc])
-    const [sx, sy] = rt.grid2d(Math.ceil((H * L) / 64))
-    pass.dispatchWorkgroups(isFull(`attn1_scores${sfx}`) ? sx : 1, isFull(`attn1_scores${sfx}`) ? sy : 1, 1)
-    setup(pass, `attn1_mix${sfx}`, [['u', H], ['u', KV], ['u', Dh], ['u', L], ['u', 0], ['u', 0], ['u', 0], ['u', 0]], kv8 ? [sc, Vc[li], Vsc[li]] : [sc, Vc[li]], [att])
-    const [mx, my] = rt.grid2d((H * Dh) / 4)
-    pass.dispatchWorkgroups(isFull(`attn1_mix${sfx}`) ? mx : 1, isFull(`attn1_mix${sfx}`) ? my : 1, 1)
+    const full = isFull(`attn1_scores${sfx}`) && isFull(`attn1_mix${sfx}`)
+    for (let r0 = 0; r0 < S; ) {
+      // rows in this chunk: as many as keep [rows, H, positions of the last row] under the cap
+      let n = S - r0
+      while (n > 1 && n * H * (L + r0 + n - 1) * 4 > ATT_ROWS_BYTES) n = Math.ceil(n / 2)
+      const L0 = L + r0,
+        Lm = L0 + n - 1
+      const need = n * H * Lm * 4
+      if (!attScores || attScores.size < need) {
+        attScores?.destroy()
+        attScores = env.device.createBuffer({ size: Math.max(H * 1024 * 4, 1 << (32 - Math.clz32(need - 1))), usage: GPUBufferUsage.STORAGE })
+      }
+      const sc = attScores
+      setup(pass, `attn1_scores${sfx}`, [['u', H], ['u', KV], ['u', Dh], ['u', L0], ['f', 1 / Math.sqrt(Dh)], ['u', n], ['u', r0], ['u', 0]], kv8 ? [qr, Kc[li], Ksc[li], ...tabs] : [qr, Kc[li], ...tabs], [sc])
+      const [sx, sy] = rt.grid2d(Math.ceil((n * H * Lm) / 64))
+      pass.dispatchWorkgroups(full ? sx : 1, full ? sy : 1, 1)
+      setup(pass, `attn1_mix${sfx}`, [['u', H], ['u', KV], ['u', Dh], ['u', L0], ['u', n], ['u', r0], ['u', 0], ['u', 0]], kv8 ? [sc, Vc[li], Vsc[li]] : [sc, Vc[li]], [att])
+      const [mx, my] = rt.grid2d((n * H * Dh) / 4)
+      pass.dispatchWorkgroups(full ? mx : 1, full ? my : 1, 1)
+      r0 += n
+    }
   }
   function lmHead(pass: GPUComputePassEncoder, fn: GPUBuffer, M: number, out: GPUBuffer, float = false): void {
     const lm = W.lm_head
     if (!float && !lm.ternary && POP !== null && popRow(M) && lm.K! % 128 === 0 && lm.lo === -1 && lm.hi === 1) {
       // 1-bit head, integer decode: the final hidden state quantized, then the popcount GEMV
-      popMM(pass, lm, quantize(pass, fn, lm.K!), 0, [lm.N!, 0, 0], null, [out, env.dummy, env.dummy2], true)
+      popMM(pass, lm, quantize(pass, fn, lm.K!, undefined, M), 0, [lm.N!, 0, 0], null, [out, env.dummy, env.dummy2], true, M)
       if (rt.SNR) {
         const ref = actBuf(lm.N!)
         lmHead(pass, fn, M, ref, true)

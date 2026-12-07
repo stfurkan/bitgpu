@@ -76,6 +76,10 @@ interface EngineInternal extends Engine {
   debugPop(on: boolean): void
   /** Debug: the integer decode kernel's shape per kind of matrix (see PopCfg), null on the float path. */
   popShapes: Record<string, [number, number]> | null
+  /** Debug: integer prefill is live (the prompt rows run matmul_pop_rows). */
+  popPrefill: boolean
+  /** Debug: `ids` prefilled from an empty cache as ONE segment, in prefill's arithmetic; the logits of every row. */
+  debugPrefill(ids: number[]): Promise<Float32Array>
   /** Debug: one teacher-forced decode step and its logits (the integer-decode quality check). */
   debugStep(tok: number, pos: number, o?: { pop?: boolean; snr?: boolean; sim?: boolean }): Promise<{ logits: Float32Array; snr: Array<[string, number]> }>
 }
@@ -96,6 +100,7 @@ const SEG_PROBE = 4 // first segment under a time budget: small, so even a slow 
 // of 32 is less evenly filled; with 7 planes the worst projection measured 37.7 dB on the 1.7B
 // gate prompt, under the 38 dB bar. A plane costs no measurable time (the matmul is memory-bound).
 const POP_MB_B1 = 8
+const POP_SELFCHECK_ROWS_COS = 0.9999 // integer prefill vs integer decode steps on the same tokens: the same arithmetic, so 1 up to float summation order
 const POP_SELFCHECK_COS = 0.995 // integer vs float logits at load: 20 dB; measured values are far above, broken kernels far below
 const TOPK_CHUNK = 128 // logits per thread in the top-K scans (topk_scan): short loops, a GPU thread is slow in series
 // Target GPU time for ONE submission, 0 = no limit. Prefill segments, chained decode steps and
@@ -321,13 +326,18 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   // The 1-bit dense models have the same kernels (their weights are one sign bit, their
   // activations quantized by quant_planes). Their widths must
   // be multiples of 128 (a head that is not a plain -1 / +1 table stays on its float kernel).
+  // Integer prefill: the prompt rows through the same arithmetic as the decode steps
+  // (matmul_pop_rows), so a prefilled token and a decoded one leave the same values. Not on
+  // WebKit, where the batched integer kernel is slower than the float prefill kernels (M1,
+  // Safari 27.2: 0.58x on the 1.7B, 0.9x on the 2B). globalThis.__POP_PREFILL forces it.
+  const popPrefill = (globalThis as { __POP_PREFILL?: boolean }).__POP_PREFILL ?? !isWebKit()
   const popT2 = fmt.ternary && !!A.hadamard && A.hadamard.block_size % 32 === 0 && (opts.activation ?? 'int8') === 'int8'
   const popB1 =
     !fmt.ternary && !A.hybrid && (opts.activation ?? 'int8') === 'int8' && fmt.group === 128 &&
     [A.hidden, A.intermediate, A.heads * A.head_dim].every((n) => n % 128 === 0)
   const pop: PopCfg | null =
     (popT2 || popB1) && popHook !== false
-      ? { wbits: popT2 ? 2 : 1, mb: popO.mb ?? (popT2 ? 7 : POP_MB_B1), def: popO.def ?? POP_CANDIDATES[0], shapes: popO.shapes ?? {} }
+      ? { wbits: popT2 ? 2 : 1, mb: popO.mb ?? (popT2 ? 7 : POP_MB_B1), def: popO.def ?? POP_CANDIDATES[0], shapes: popO.shapes ?? {}, rows: popPrefill }
       : null
   // The kernel shape per kind of matrix: a stored tuning result for this adapter + browser +
   // model, else every candidate is compiled and timed once the weights are in (see src/tune.ts).
@@ -341,8 +351,9 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
     const stored = await tuneGet(popKey)
     if (stored) {
       pop.shapes = stored.shapes
-      popChecked = true
+      popChecked = stored.rows !== undefined || !pop.rows // a record from before integer prefill: check again
       popFailed = stored.checked === false
+      if (stored.rows === false) pop.rows = false
     } else {
       pop.tune = POP_CANDIDATES
       popTune = true
@@ -813,9 +824,10 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   // blocks the GPU for whole seconds. Returns the LAST segment's final-norm buffer + the final
   // token's row within it, or null when aborted (fullHistory is cleared: K/V is only partially
   // written, so nothing may reuse the sequence).
-  // Prefill always runs the float kernels (rt.FLOAT), whatever its segment sizes.
+  // Prefill runs the float kernels (rt.FLOAT), whatever its segment sizes, unless the batched
+  // integer kernels are compiled (pop.rows).
   async function runPrefill(ids: number[], posBase: number, signal?: AbortSignal): Promise<{ fn: GPUBuffer; lastRow: number } | null> {
-    rt.FLOAT = true
+    rt.FLOAT = !pop?.rows
     try {
       return await runPrefillSegments(ids, posBase, signal)
     } finally {
@@ -1780,6 +1792,28 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   // decode matmul input to int8 per 32 values in float instead. `snr: true` also runs, beside
   // every integer matmul, the float kernel on the same unquantized input, and returns each
   // pair's signal-to-noise ratio in dB.
+  async function debugPrefill(ids: number[]): Promise<Float32Array> {
+    fullHistory = []
+    cacheLen = 0
+    await ensureKvCapacity(ids.length)
+    rt.transients = []
+    rt.FLOAT = !pop?.rows
+    try {
+      const enc = device.createCommandEncoder()
+      const r = stack(enc, embedBatch(enc, ids), ids.length, 0)
+      const lg = device.createBuffer({ size: ids.length * W.lm_head.N! * 4, usage: S_ | CS })
+      rt.transients?.push(lg)
+      const pass = enc.beginComputePass()
+      lmHead(pass, r.fn, ids.length, lg)
+      pass.end()
+      device.queue.submit([enc.finish()])
+      return await readback(lg, ids.length * W.lm_head.N!)
+    } finally {
+      rt.FLOAT = false
+      flushTransients()
+      rt.transients = null
+    }
+  }
   async function debugStep(tok: number, pos: number, o: { pop?: boolean; snr?: boolean; sim?: boolean } = {}): Promise<{ logits: Float32Array; snr: Array<[string, number]> }> {
     if (pos === 0) {
       fullHistory = []
@@ -1988,10 +2022,12 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
       // forces that path and disables promptLookup, as documented on the option. logprobs need
       // the same per-step candidate readback, so they route identically.
       const hasFilter = !!genOpts.candidateFilter || (genOpts.logprobs ?? 0) > 0
-      // Prompt lookup verifies its drafts in one batched forward, which is float: under integer
-      // decode its tokens would come from two different arithmetics (and a float batch is slower
-      // than the integer steps it replaces), so lookup stays off while integer decode is live.
-      const pld = popLive() ? false : genOpts.promptLookup
+      // Prompt lookup verifies its drafts in one batched forward. With integer prefill that
+      // batch runs the decode steps' arithmetic (matmul_pop_rows), so lookup works as it does
+      // in float. Without it (WebKit, or a failed prefill check) the batch would be float: its
+      // tokens would come from two different arithmetics (and a float batch is slower than the
+      // integer steps it replaces), so lookup stays off there while integer decode is live.
+      const pld = popLive() && !pop!.rows ? false : genOpts.promptLookup
       let r: RawGenResult
       if (!hasFilter && !A.hybrid && (genOpts.dryMultiplier ?? 0) === 0 && (genOpts.topNSigma ?? 0) === 0 && pld === 'auto' && maxTokens > PLD_PROBATION) {
         // Probation: speculate for the first PLD_PROBATION tokens, then keep PLD only if the
@@ -2320,6 +2356,10 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
     debugDecode: serialize(debugDecode),
     debugSampler: serialize(debugSampler),
     debugStep: serialize(debugStep),
+    debugPrefill: serialize(debugPrefill),
+    get popPrefill(): boolean {
+      return popLive() && pop!.rows === true
+    },
     get popShapes(): Record<string, [number, number]> | null {
       return pop ? pop.shapes : null
     },
@@ -2352,7 +2392,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   // tuning record, so the check runs once per adapter + browser version + model.
   if (pop && popFailed) popOff('logits that did not match the float kernels when this device was first checked')
   if (pop && !popChecked) {
-    const toks = [A.eos % A.vocab, 100 % A.vocab]
+    const toks = [A.eos % A.vocab, 100 % A.vocab, 1000 % A.vocab, 100 % A.vocab, 10 % A.vocab]
     let f: Float32Array = new Float32Array(0),
       q: Float32Array = f
     for (let i = 0; i < toks.length; i++) f = (await debugStep(toks[i], i, { pop: false })).logits
@@ -2367,10 +2407,28 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
     }
     const cos = dot / Math.sqrt(nf * nq)
     if (!(cos >= POP_SELFCHECK_COS) || (globalThis as { __POP_FAULT_LOAD?: boolean }).__POP_FAULT_LOAD === true) popOff(`logits that do not match the float kernels at load (cosine ${cos.toFixed(4)})`)
+    // Integer prefill: the same tokens as one prefill segment must give the decode steps' last
+    // logits (on the devices measured they are equal bit for bit). Failing it, prefill stays on
+    // the float kernels and decode keeps the integer ones.
+    let cosRows = 1
+    if (popLive() && pop.rows) {
+      const r = (await debugPrefill(toks)).subarray((toks.length - 1) * q.length)
+      let d = 0,
+        nr = 0
+      for (let i = 0; i < q.length; i++) {
+        d += r[i] * q[i]
+        nr += r[i] * r[i]
+      }
+      cosRows = d / Math.sqrt(nr * nq)
+      if (!(cosRows >= POP_SELFCHECK_ROWS_COS) || (globalThis as { __POP_FAULT_ROWS?: boolean }).__POP_FAULT_ROWS === true) {
+        pop.rows = false
+        console.warn(`bitgpu: integer prefill gave logits that do not match the decode steps at load (cosine ${cosRows.toFixed(4)}); prefill runs the float kernels`)
+      }
+    }
     fullHistory = []
     cacheLen = 0
-    if (popStore) void tuneSet(popKey, { shapes: pop.shapes, checked: popLive() })
-    if ((globalThis as { __POP_LOG?: boolean }).__POP_LOG) console.log(`bitgpu: integer decode self-check cosine ${cos.toFixed(6)}`)
+    if (popStore) void tuneSet(popKey, { shapes: pop.shapes, checked: popLive(), rows: popLive() && pop.rows === true })
+    if ((globalThis as { __POP_LOG?: boolean }).__POP_LOG) console.log(`bitgpu: integer decode self-check cosine ${cos.toFixed(6)}, prefill rows ${cosRows.toFixed(6)}`)
   }
   return api
 }

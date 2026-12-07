@@ -282,7 +282,7 @@ export function createHybridLayer(env: LayerEnv) {
     }
     const sw = actBuf(S * F)
     if (fusedW && env.ops.popW(wg, S)) {
-      env.ops.popMM(pass, wg, n2r, 2, [F, 0, 0], null, [sw, dummy, dummy2]) // integer decode: gate, up and SwiGLU
+      env.ops.popMM(pass, wg, n2r, 2, [F, 0, 0], null, [sw, dummy, dummy2], false, S) // integer arithmetic: gate, up and SwiGLU
       if (rt.SNR) {
         const ref = actBuf(F)
         const gx = Math.min(F, 65535)
