@@ -94,7 +94,7 @@ On NVIDIA (headless Chrome 158 on Linux / Vulkan, greedy, tok/s; integer decode 
 
 Decode uses integer arithmetic by default on every model except the 1-bit Bonsai 27B. It is about twice as
 fast as float decode and is measured against it per model
-([numbers](docs/engine.md#integer-decode)), but it has three consequences:
+([numbers](docs/engine.md#integer-decode-activation-int8-the-default)), but it has three consequences:
 
 - Output can differ from float decode at near ties. `activation: 'f32'` selects float decode.
 - A turn that reuses the KV cache is not guaranteed to produce the same tokens as prefilling
