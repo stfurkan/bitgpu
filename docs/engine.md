@@ -89,11 +89,12 @@ GPUs); keep the default `'f32'` when bit-exact reproducibility is the point.
 <a id="integer-decode"></a>
 ### Integer decode (`activation: 'int8'`, the default)
 
-Every model except the 1-bit hybrid Bonsai-27B decodes with integer arithmetic by default. Two
-things to know before the details: a `reuseCache` turn is no longer guaranteed token-identical
-to a cold prefill of the same conversation, and the first load on a device takes one to two
-seconds longer (later loads do not). `activation: 'f32'` gives float decode, which keeps
-reuse == cold prefill and loads without the extra step.
+Every model except the 1-bit hybrid Bonsai-27B decodes with integer arithmetic by default, and
+outside WebKit prefills with it too ([integer prefill](#integer-prefill)). Two things to know
+before the details: a `reuseCache` turn is guaranteed token-identical to a cold prefill of the
+same conversation only on the dense 1-bit models with integer prefill, and the first load on a
+device takes one to two seconds longer (later loads do not). `activation: 'f32'` gives float
+arithmetic, which keeps reuse == cold prefill everywhere and loads without the extra step.
 
 Ternary-Bonsai-2 models decode with **integer arithmetic**. The input of every decode projection
 is rounded to int8 (one scale per 32 values) by the pass that produces it - the Hadamard rotation
@@ -172,11 +173,13 @@ and nothing of it is kept.
 
 What to know:
 
-- Prefill is float, as before: only the decode steps are integer. Within the mode decoding is
-  exact and deterministic (same seed, same tokens), but a token that was *decoded* leaves a
-  state that differs from the same token *prefilled* by the int8 rounding - so a `reuseCache`
-  turn is no longer guaranteed token-identical to a cold prefill of the same conversation
-  (float decode keeps that guarantee; in practice the two agree, as the table says).
+- Within the mode decoding is exact and deterministic (same seed, same tokens). A token that
+  was *decoded* does not leave bit for bit the state of the same token *prefilled* on these
+  hybrid models (their recurrence kernels differ between the two), and int8 rounding can turn
+  a last-bit difference into a different token - so a `reuseCache` turn is not guaranteed
+  token-identical to a cold prefill of the same conversation (float decode keeps that
+  guarantee; in practice the two agree). On the dense 1-bit models with
+  [integer prefill](#integer-prefill) the guarantee holds.
 - `activation: 'f32'` turns it off.
 
 #### On the 1-bit models
@@ -227,8 +230,52 @@ Greedy decode reproduces the float kernels' known-good tokens on the gate prompt
 all three models, in Chrome with and without subgroups, in Safari 27.2 (1.7B) and on the hosted
 gate's GPU. As with the ternary models that is a measurement, not a guarantee.
 
-The same two run-time checks guard it, and the same `reuseCache` note applies. The 1-bit hybrid
-Bonsai-27B stays on the float kernels.
+The same two run-time checks guard it. With [integer prefill](#integer-prefill) a `reuseCache`
+turn equals a cold prefill on these models; with float prefill (WebKit) the note above applies.
+The 1-bit hybrid Bonsai-27B stays on the float kernels.
+
+<a id="integer-prefill"></a>
+#### Integer prefill
+
+Outside WebKit the prompt rows run the same arithmetic as the decode steps: a batched form of
+the kernel (`matmul_pop_rows`: a thread takes four activation rows and two outputs and reads
+each weight word once for all four), fed by the same quantizers. On the 1-bit models the
+quantizer also stores each unit's sum of magnitudes, which the 1-bit product needs once per
+block instead of recounting it per row.
+
+Prefill time in milliseconds, MacBook Air M1, Chrome 158, float prefill -> integer prefill:
+
+| prompt tokens | Bonsai 1.7B | Bonsai 8B | Ternary-Bonsai-2 2B |
+| --- | --- | --- | --- |
+| 16 | 90 -> **62** | 429 -> **276** | 161 -> **82** |
+| 64 | 306 -> **210** | 2166 -> **1049** | 579 -> **280** |
+| 156 | 851 -> **496** | 4327 -> **2692** | 925 -> **660** |
+| 512 | 3053 -> **1891** | | 2752 -> **2425** |
+
+The ternary gain shrinks from 64 rows on because the float path switches to its tiled kernel
+there, which is nearly as fast.
+
+On the dense 1-bit models every row of a prefilled segment gets the values the decode step
+at that position computes, bit for bit: a row of `matmul_pop_rows` sums in `matmul_pop`'s
+order, and the rows go through the decode step's attention kernels instead of the serial
+prefill ones (those sum in another order, and int8 rounding turns a last-bit difference into a
+different token now and then; this adds about 12 % to the prefill time). Two things follow:
+a `reuseCache` turn equals a cold prefill of the same conversation, as with float decode, and
+`promptLookup` works under integer decode. The gate checks the logits of prefilled rows
+against the decode steps', and because they are equal, the quality table above covers
+prefilled prompt tokens too. On the hybrid Ternary-Bonsai-2 models the rows are not bit for
+bit the decode steps' (the DeltaNet layers use different kernels for a segment and for a
+step), so there the reuse guarantee does not hold.
+
+At load, next to the decode self-check, a five-token prefill must give the decode steps'
+logits; failing that, prefill stays on the float kernels (`globalThis.__POP_PREFILL = false`
+forces the same).
+
+WebKit keeps the float prefill kernels: the batched integer kernel is slower there (Safari
+27.2, M1: 0.58x on the 1.7B, 0.9x on the 2B). What WebKit does gain is the ternary tiled
+kernel from 64 rows, which it did not use before: a 600-token prefill of the 2B takes 4.9 s
+instead of 6.5 s, with every segment still sized to about one second (WebKit ends a GPU job
+at three).
 
 #### On NVIDIA
 
@@ -297,9 +344,11 @@ mode saves version-2 snapshots (restore requires sink mode with the same `sinkTo
 The engine speculates out of the box where it pays: `promptLookup` drafts from n-gram matches
 in the prompt and verifies them in one batched pass, with auto-probation that measures the
 break-even and bails when speculation does not help (output is bit-identical either way).
-It belongs to float decode: a draft is verified in a float batch, so while integer decode is
-active (the default on most models) `promptLookup` is ignored and every token comes from the
-integer kernels - which are faster than a float speculation batch at its measured ceiling.
+A draft is verified in a batch of prefill rows, so it needs prefill and decode to be the same
+arithmetic: float decode, or integer decode with [integer prefill](#integer-prefill) (the
+dense 1-bit models outside WebKit: 109 -> 155 tok/s on a repetitive prompt, 1.7B, M1, same
+tokens). With integer decode over a float prefill (WebKit) `promptLookup` is ignored and every
+token comes from the integer kernels. It is not available on the hybrid models.
 
 There is deliberately no draft-model / two-model mode, and the reason is measured, not
 guessed: speculative decoding pays only when verifying k tokens in one batched pass costs

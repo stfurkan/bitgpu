@@ -92,13 +92,16 @@ On NVIDIA (headless Chrome 158 on Linux / Vulkan, greedy, tok/s; integer decode 
 
 ## Things to know
 
-Decode uses integer arithmetic by default on every model except the 1-bit Bonsai 27B. It is about twice as
-fast as float decode and is measured against it per model
+Decode uses integer arithmetic by default on every model except the 1-bit Bonsai 27B, and
+outside Safari prefill does too. It is about twice as fast as float decode and is measured
+against it per model
 ([numbers](docs/engine.md#integer-decode-activation-int8-the-default)), but it has three consequences:
 
 - Output can differ from float decode at near ties. `activation: 'f32'` selects float decode.
-- A turn that reuses the KV cache is not guaranteed to produce the same tokens as prefilling
-  the whole conversation again. With float decode it is.
+- A turn that reuses the KV cache gives the same tokens as prefilling the whole conversation
+  again on the dense 1-bit models in Chrome and Edge, where prefill is integer too. In Safari
+  (float prefill) and on the Ternary-Bonsai-2 models that is not guaranteed. With float decode
+  it always is.
 - The first load on a device takes one to two seconds longer, because the kernel is timed
   and self-checked once. The result is stored in IndexedDB.
 
