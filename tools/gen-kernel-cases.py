@@ -416,6 +416,16 @@ hadamard_wg_case("q512gate", 1, 2048, 512, gate=256, quant=7)
 hadamard_wg_case("q4096", 1, 12288, 4096, quant=7)
 hadamard_wg_case("q64", 1, 256, 64, quant=7)
 hadamard_wg_case("q512mb6", 1, 6144, 512, quant=6)
+# the 27B members of the Ternary-Bonsai-2 family: block 1024 over widths 5120 / 6144 / 17408
+hadamard_wg_case("b1024plain", 3, 5120, 1024)
+hadamard_wg_case("b1024inv", 2, 5120, 1024, inverse=True)
+hadamard_wg_case("b1024norm", 2, 5120, 1024, norm=True, plain=True)
+hadamard_wg_case("b1024regroup", 2, 6144, 1024, regroup=(128, 16, 3))
+hadamard_wg_case("b1024gate", 1, 6144, 1024, gate=256)
+hadamard_wg_case("q1024norm", 1, 5120, 1024, norm=True, quant=7)
+hadamard_wg_case("q1024regroup", 1, 6144, 1024, regroup=(128, 16, 3), quant=7)
+hadamard_wg_case("q1024gate", 1, 6144, 1024, gate=256, quant=7)
+hadamard_wg_case("q1024wide", 1, 17408, 1024, quant=7)
 
 # Integer decode GEMV (matmul_pop): int8 activation bit planes x ternary weight planes.
 # "int" cases have every scale 1, so the expected values are exact integers and the kernel must
@@ -487,6 +497,10 @@ for group in (128, 64):
     pop_case(f"g{group}_swiglu", 2, group, 512, (301, 0, 0), ((1, 1), (2, 1), (1, 2), (4, 2), (2, 4), (4, 4), (1, 8), (4, 16)))
     pop_case(f"g{group}_split_mb6_int", 0, group, 512, (130, 0, 0), ((4, 1),), MB=6, ints=True)
     pop_case(f"g{group}_split_mb5", 0, group, 1024, (64, 64, 0), ((2, 2),), MB=5)
+# 27B widths: the down projection reads 17408 inputs (136 blocks of 128), gate|up 5120
+pop_case("w17408_resid", 1, 128, 17408, (70, 0, 0), ((1, 4), (1, 1), (2, 16)))
+pop_case("w5120_swiglu", 2, 128, 5120, (90, 0, 0), ((1, 4), (2, 4)))
+pop_case("w5120_split_int", 0, 128, 5120, (100, 30, 30), ((1, 4), (1, 8)), ints=True)
 
 # the same kernel on 1-bit weights (the Bonsai models' integer decode)
 SH1 = ((1, 1), (4, 1), (1, 2), (1, 4), (2, 4), (4, 4), (1, 8), (2, 16))

@@ -15,6 +15,8 @@ convert.
 | `ternary-bonsai-2-2b-gguf` | 2048 / 24 | 517 MB | [prism-ml/Ternary-Bonsai-2-2B-gguf](https://huggingface.co/prism-ml/Ternary-Bonsai-2-2B-gguf) (`Ternary-Bonsai-2-2B-PQ2_0.gguf`; ternary, Hadamard basis, Qwen3.5 hybrid) |
 | `ternary-bonsai-2-4b-gguf` | 2560 / 32 | 1.15 GB | [prism-ml/Ternary-Bonsai-2-4B-gguf](https://huggingface.co/prism-ml/Ternary-Bonsai-2-4B-gguf) (`Ternary-Bonsai-2-4B-PQ2_0.gguf`) |
 | `ternary-bonsai-2-9b-gguf` | 4096 / 32 | 2.42 GB | [prism-ml/Ternary-Bonsai-2-9B-gguf](https://huggingface.co/prism-ml/Ternary-Bonsai-2-9B-gguf) (`Ternary-Bonsai-2-9B-PQ2_0.gguf`) |
+| `ternary-bonsai-2-27b-ptq1_0-gguf` | 5120 / 64 | 5.95 GB | [prism-ml/Ternary-Bonsai-2-27B-gguf](https://huggingface.co/prism-ml/Ternary-Bonsai-2-27B-gguf) (`Ternary-Bonsai-2-27B-PTQ1_0.gguf`; **experimental**: not yet run on a real GPU, about 6.7 GB of GPU memory) |
+| `ternary-bonsai-2.5-27b-ptq1_0-gguf` | 5120 / 64 | 5.99 GB | [prism-ml/Ternary-Bonsai-2.5-27B-GGUF](https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF) (`Ternary-Bonsai-2.5-27B-PTQ1_0.gguf`; **experimental**, same architecture as the 2 27B) |
 | `ternary-bonsai-2-{2b,4b,9b}-ptq1_0-gguf` | same | 429 MB / 950 MB / 2.0 GB | the same repos' `...-PTQ1_0.gguf`: the same weights in 17% fewer bytes, about 1-2 s more load time (see the [README](../docs/models.md#any-supported-gguf-zero-steps-bitgpugguf)) |
 
 GGUF is the only weight container (format: [docs/FORMAT.md](../docs/FORMAT.md)). The
@@ -23,7 +25,9 @@ ONNX-derived directories (`bonsai-1.7b`, `bonsai-4b`, `bonsai-8b`) were removed 
 
 The Ternary-Bonsai-2 tokenizer files are in
 [prism-ml/Ternary-Bonsai-2-4B-mlx-2bit](https://huggingface.co/prism-ml/Ternary-Bonsai-2-4B-mlx-2bit)
-(one tokenizer for all three sizes).
+(one tokenizer for the 2B, 4B and 9B). The two 27B models have their own, in
+[prism-ml/Ternary-Bonsai-2-27B-mlx-2bit](https://huggingface.co/prism-ml/Ternary-Bonsai-2-27B-mlx-2bit) and
+[prism-ml/Ternary-Bonsai-2.5-27B-mlx-2bit](https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-mlx-2bit).
 
 Use them from any static host or a CDN over this repo (pin a tag for immutable caching):
 
