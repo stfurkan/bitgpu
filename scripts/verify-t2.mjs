@@ -68,12 +68,14 @@ const base = `http://127.0.0.1:${server.address().port}`
 // Runs in the page. One engine alive at a time (the gate also runs on 7 GB hosted runners).
 const pageRun = async ({ base, tag, ids, nGen, extra, question }) => {
   const errors = []
+  let stage = 'load' // what the run is doing, for the failure message
   try {
     const { createEngine } = await import(`${base}/dist/index.js`)
     const { fromGguf } = await import(`${base}/dist/gguf.js`)
     const url = `${base}/examples/model-${tag}`
     const out = { errors }
-    const watch = (e) => e.device?.addEventListener?.('uncapturederror', (ev) => errors.push(String(ev.error?.message ?? ev)))
+    // a lost GPU device says why (and what the run was doing) instead of a bare mapAsync failure
+    const watch = (e) => { e.device?.addEventListener?.('uncapturederror', (ev) => errors.push(String(ev.error?.message ?? ev))); e.lost?.then((info) => errors.push(`DEVICE LOST during "${stage}": ${info.reason || '?'} - ${info.message}`)) }
     const bits = (f) => { const u = new Uint32Array(f.buffer, f.byteOffset, f.length); let h = 2166136261; for (let i = 0; i < u.length; i++) h = Math.imul(h ^ u[i], 16777619); return (h >>> 0).toString(16) }
     const greedyRef = async (e, prompt, n) => { // teacher-forced greedy through forward()
       const seq = prompt.slice(), ref = []
@@ -91,17 +93,21 @@ const pageRun = async ({ base, tag, ids, nGen, extra, question }) => {
     out.loadMs = performance.now() - t0
     out.sg = engine.capabilities.useSubgroups
     out.act = engine.capabilities.activation
+    stage = 'forward'
     const r = await engine.forward(ids)
     const V = r.vocab
     out.embed = [...r.embed]; out.layer0 = [...r.layer0]; out.finalnorm = [...r.finalnorm]
     out.logitsLast2 = [...r.logits.subarray((ids.length - 2) * V)]
     out.logitsHash = bits(r.logits)
     engine.resetCache()
+    stage = 'greedy decode'
     const g = await engine.generate(ids, { maxTokens: nGen })
     out.gen = g.tokens; out.tps = g.tokensPerSecond; out.prefillMs = g.prefillMs
+    stage = 'teacher-forced reference'
     out.ref6 = await greedyRef(engine, ids, 6)
     engine.resetCache()
     out.samp = (await engine.generate(ids, { maxTokens: 12, temperature: 0.01, topK: 1, seed: 1 })).tokens
+    stage = 'long prompt'
     // long prompt (the reply fed back as context): default segments vs pinned 16-token segments
     const long = []
     while (long.length < 200) long.push(...ids, ...g.tokens)
@@ -111,6 +117,7 @@ const pageRun = async ({ base, tag, ids, nGen, extra, question }) => {
     engine.resetCache()
     out.long16 = (await engine.generate(long.slice(0, 200), { maxTokens: 8 })).tokens
     delete globalThis.__SEG
+    stage = 'sampled decode, GPU draw'
     // sampled decode with the draw on the GPU: deterministic, equal to one batch at a time and to
     // the CPU draw, and a stop-cut turn leaves the state the one-batch-at-a-time route reaches
     {
@@ -136,6 +143,7 @@ const pageRun = async ({ base, tag, ids, nGen, extra, question }) => {
       out.sampledGpu = s
       engine.resetCache()
     }
+    stage = 'snapshot'
     // snapshot: save after a turn, restore into a fresh engine, continue with reuse
     engine.resetCache()
     const g1 = (await engine.generate(ids, { maxTokens: 6 })).tokens
@@ -150,6 +158,7 @@ const pageRun = async ({ base, tag, ids, nGen, extra, question }) => {
     await eR.restoreCache(snap)
     out.snapRestored = (await eR.generate(delta, { maxTokens: 6, reuseCache: true })).tokens
     eR.dispose()
+    stage = 'float engine'
     // the float decode kernels (activation 'f32'): what the integer path falls back to
     const eF = await createEngine({ modelUrl: url, activation: 'f32' })
     watch(eF)
@@ -157,6 +166,7 @@ const pageRun = async ({ base, tag, ids, nGen, extra, question }) => {
     const gF = await eF.generate(ids, { maxTokens: nGen })
     out.f32Gen = gF.tokens; out.f32Tps = gF.tokensPerSecond
     eF.dispose()
+    stage = 'integer vs float per matmul'
     // integer decode against the float kernels on the same inputs: every matmul's signal-to-noise
     // over the prompt's first positions
     const eS = await createEngine({ modelUrl: url })
@@ -164,18 +174,21 @@ const pageRun = async ({ base, tag, ids, nGen, extra, question }) => {
     out.snr = Infinity
     for (let i = 0; i < Math.min(8, ids.length); i++) for (const [, db] of (await eS.debugStep(ids[i], i, { snr: i % 2 === 1 })).snr) out.snr = Math.min(out.snr, db)
     eS.dispose()
+    stage = 'no-subgroup engine'
     // no-subgroup path
     const eN = await createEngine({ modelUrl: url, forceNoSubgroups: true })
     watch(eN)
     const gN = await eN.generate(ids, { maxTokens: nGen })
     out.nosgGen = gN.tokens; out.nosgTps = gN.tokensPerSecond
     eN.dispose()
+    stage = 'q8 engine'
     // q8 KV cache
     const e8 = await createEngine({ modelUrl: url, kvCache: 'q8' })
     watch(e8)
     out.q8mode = e8.capabilities.kvCache
     out.q8Gen = (await e8.generate(ids, { maxTokens: nGen })).tokens
     e8.dispose()
+    stage = 'fromGguf engine'
     // the same file through fromGguf (header parse in the page): manifest + aux, and an engine
     const m = await (await fetch(`${url}/manifest.json`)).json()
     const parsed = await fromGguf(`${url}/${m.data_file}`)
@@ -185,6 +198,7 @@ const pageRun = async ({ base, tag, ids, nGen, extra, question }) => {
     const eG = await createEngine({ ...parsed })
     watch(eG)
     out.ggufGen = (await eG.generate(ids, { maxTokens: 16 })).tokens
+    stage = 'chat'
     // the chat layer end to end (tokenizer files + the model's template + this engine)
     if (question !== null) {
       const { createChat, BONSAI2_SAMPLING } = await import(`${base}/dist/chat.js`)
@@ -202,6 +216,7 @@ const pageRun = async ({ base, tag, ids, nGen, extra, question }) => {
         sampling: eG.capabilities.sampling ?? null }
     }
     eG.dispose()
+    stage = 'other packings'
     // other packings of the same weights
     out.extra = []
     for (const f of extra) {
@@ -216,7 +231,7 @@ const pageRun = async ({ base, tag, ids, nGen, extra, question }) => {
       eX.dispose()
     }
     return { ok: true, ...out }
-  } catch (e) { return { ok: false, error: String(e && e.stack || e), errors } }
+  } catch (e) { await new Promise((r) => setTimeout(r, 200)); return { ok: false, error: `during "${stage}": ${String(e && e.stack || e)}`, errors } }
 }
 
 const browser = await chromium.launch({
@@ -235,6 +250,7 @@ try {
   console.log(`===== ${tag}: ${manifest.data_file} (${manifest.tensors.embed_tokens.container}, ${A.layers} layers, hidden ${A.hidden}, Hadamard v${A.hadamard?.version} block ${A.hadamard?.block_size}) =====`)
   if (!t.ok) {
     console.log(`  [FAIL] the run threw: ${t.error}`)
+    for (const m of t.errors ?? []) console.log(`    ${m}`)
     fail++
   } else {
     console.log(`  load ${(t.loadMs / 1000).toFixed(1)} s, subgroups=${t.sg}, prefill ${t.prefillMs.toFixed(0)} ms (${params.ids.length} tokens), decode ${t.tps.toFixed(1)} tok/s integer (no-subgroup ${t.nosgTps.toFixed(1)}), ${t.f32Tps.toFixed(1)} float`)
