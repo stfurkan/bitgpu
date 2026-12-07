@@ -39,7 +39,7 @@ stream from the Hugging Face Hub, so there is nothing to convert or host:
 import { createEngine } from 'bitgpu'
 import { createChat } from 'bitgpu/chat'
 
-const REPO = 'https://cdn.jsdelivr.net/gh/stfurkan/bitgpu@v0.23.0/models/bonsai-1.7b-gguf'
+const REPO = 'https://cdn.jsdelivr.net/gh/stfurkan/bitgpu@v0.24.0/models/bonsai-1.7b-gguf'
 const TOK = 'https://huggingface.co/onnx-community/Bonsai-1.7B-ONNX/resolve/main'
 const engine = await createEngine({
   manifestUrl: `${REPO}/manifest.json`,
@@ -61,7 +61,7 @@ not in `models/` needs no extra files. See [models](docs/models.md).
 Against transformers.js on the same Bonsai 1.7B weights, same GPU and prompt, in one page
 (`npm run bench`, on a MacBook Air M1 with 8 GB of RAM):
 
-| | transformers.js 4.3.2 (`dtype: 'q1'`) | bitgpu 0.23 |
+| | transformers.js 4.3.2 (`dtype: 'q1'`) | bitgpu 0.24 |
 | --- | --- | --- |
 | decode | 19.1 tok/s | 115 tok/s |
 | prefill, 156 tokens | 4.6 s | 0.49 s |
