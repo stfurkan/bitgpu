@@ -80,8 +80,8 @@ see [integer decode](#integer-decode) for its note on reuse turns), but f16/q8 o
 **not guaranteed bit-identical to f32** - they are measured instead: the GPU gate compares
 greedy continuations against f32 on every Bonsai size and both kernel paths, and q8 currently
 agrees on the 32 gated tokens (67 to 96 of 96 over three short runs, by decode mode), 24/24 after a 400-token prompt and 48/48 after a
-1500-token prompt (logits cosine >= 0.99997). Decode speed is close to f32 at any depth
-(1.7B, float decode, 1500 tokens deep: 25 against 27 tok/s on an M1).
+1500-token prompt (logits cosine >= 0.99997). Deep into a conversation `'q8'` and `'f16'`
+decode faster than `'f32'`, because attention reads fewer bytes ([numbers](#deep-context)).
 Reach for `'q8'` to run a 4x longer window in the same VRAM (or the same window on smaller
 GPUs); keep the default `'f32'` when bit-exact reproducibility is the point.
 `engine.capabilities.kvCache` reports what is actually active.
@@ -212,6 +212,47 @@ slowed down deep into a conversation: 20 tok/s on the 1.7B and 13 on the 4B afte
 429-token prompt, 5.6 on the 1.7B at 1500 tokens of depth. Since 0.22 every decode step, float
 or integer, in every KV mode, gives each cached position its own thread - the kernels the
 hybrid models use - and the float 1.7B holds 27 tok/s at that depth, the integer one 52.)
+
+<a id="deep-context"></a>
+#### Deep into a conversation
+
+A decode step's attention is the only part of it that grows with the context. Since 0.24 it
+reads every cached key and value row once for all the query heads that share it (the models
+use grouped-query attention: 2 to 4 query heads per stored head), along `head_dim` so that
+neighbouring threads read neighbouring bytes, computes the softmax once per head, and sums
+the values in chunks of 128 positions. With `'q8'` a block of 32 key values takes one multiply
+by its scale. Integer decode, M1, Chrome 158, tokens per second (0.23 -> 0.24):
+
+| tokens of context | 1.7B, `kvCache: 'f16'` | 1.7B, `'q8'` | Ternary-Bonsai-2 2B, `'q8'` |
+| --- | --- | --- | --- |
+| 40 | 115 -> 116 | 112 -> 116 | 74 -> 72 |
+| 1000 | 78 -> 96 | 58 -> 99 | 61 -> 71 |
+| 2000 | 57 -> 77 | 38 -> 84 | 53 -> 73 |
+| 4000 | 37 -> 57 | 22 -> 62 | 42 -> 64 |
+
+With the default `'f32'` cache the 1.7B runs at 67 tok/s 1500 tokens in (82 with `'f16'`, 95
+with `'q8'`). `'q8'` used to be the slowest of the three at depth and is now the fastest: it
+reads the fewest bytes. Prefill gains with it, since prefill rows go through the same kernels:
+a 4000-token prompt on the 1.7B takes 23 s instead of 46 s with `'f16'` and 20 s instead of
+80 s with `'q8'`.
+
+#### Sampled decode
+
+Up to 0.23 a sampled step cost 2.5 to 3.5 ms more than a greedy one in Chrome, whatever the
+options: the candidates were read back, the draw was made on the CPU and the token written
+back before the next step could start. Since 0.24 the draw is a kernel (temperature, top-k,
+top-p, min-p; repetition and presence penalties from a set of the conversation that stays on
+the GPU), so sampled steps are chained and pipelined like greedy ones and run at greedy speed:
+116 tok/s against 118 on the 1.7B (85-90 before), 75 against 77 on the Ternary-Bonsai-2 2B
+(55-61 before).
+
+The random numbers still come from the seeded generator, one per token, so a seed, the same
+options and the same conversation give the same tokens. The draw is f32 where the CPU's is
+f64: on the 1.7B it picked the CPU draw's tokens in 48 of 48 seeded runs over twelve option
+sets, but a number that lands exactly between two candidates can pick the neighbour. Turns
+that use `noRepeatNgramSize`, `penaltyLastN`, DRY, `topNSigma`, `logprobs` or a
+`candidateFilter` (JSON, tools, thinking budgets in `bitgpu/chat`), or a `topK` outside
+1..256, keep the per-step CPU draw.
 
 The same quality gate, on the real integer kernels (20,440 teacher-forced positions, then tasks):
 

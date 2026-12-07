@@ -186,8 +186,9 @@ export interface EngineOptions {
    *  K/V value is rounded once at cache-write); it falls back to `'f32'` silently when the
    *  adapter lacks `shader-f16`. `'q8'` QUARTERS KV memory vs f32 (packed 8-bit values with one
    *  f32 scale per 32-element block, llama.cpp q8_0-style, ~1.125 bytes/value) and needs no
-   *  adapter feature, so it works even where f16 does not (and at long context it decodes FASTER
-   *  than f32 - attention there is memory-bound and reads a quarter of the bytes). Outputs under
+   *  adapter feature, so it works even where f16 does not. Deep into a conversation it decodes
+   *  about as fast as f16 or faster (attention reads half the bytes; Bonsai 1.7B on an M1 at
+   *  4000 tokens of context: 62 tok/s against 57). Outputs under
    *  f16/q8 are no longer
    *  guaranteed bit-identical to f32 mode - q8 is the first knowingly-lossy tier, measured per
    *  model by the GPU gate - though WITHIN a mode decoding stays exact and deterministic (same
@@ -336,7 +337,13 @@ export interface GenerateOptions {
   /** Block any n-gram of this size from repeating. Default `0` (off). Applied under greedy decoding
    *  too, matching transformers.js. */
   noRepeatNgramSize?: number
-  /** Seed for the sampler RNG. Omit to seed from entropy (non-deterministic, like production). */
+  /** Seed for the sampler RNG. Omit to seed from entropy (non-deterministic, like production).
+   *  The same seed, options and conversation give the same tokens. The draw itself runs on the
+   *  GPU in f32 for the common options (temperature, `topK` 1..256, `topP`, `minP`,
+   *  `repetitionPenalty` and `presencePenalty` without `penaltyLastN`) and on the CPU in f64 for
+   *  the rest (`noRepeatNgramSize`, `penaltyLastN`, DRY, `topNSigma`, `logprobs`,
+   *  `candidateFilter`); the two agree except when a random number lands on a boundary between
+   *  two candidates, so a seed is not guaranteed to give one path's tokens on the other. */
   seed?: number
   /** EXPERIMENTAL. Per-step constrained-decoding hook: receives the top-K candidate token ids
    *  (rank order, penalized logits alongside) and returns the PERMITTED subset (any order).

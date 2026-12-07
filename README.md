@@ -70,17 +70,17 @@ Decode speed per model, in tokens per second:
 
 | MacBook Air M1, 8 GB RAM | Chrome, greedy | Chrome, sampled chat | Safari 27.2, greedy |
 | --- | --- | --- | --- |
-| Bonsai 1.7B | 118 | 85-90 | 39.5 |
-| Bonsai 4B | 57 | 47 | |
-| Bonsai 8B | 37 | 31.5 | |
-| Ternary-Bonsai-2 2B | 74 | 61 | 31 |
-| Ternary-Bonsai-2 4B | 37 | 32 | |
+| Bonsai 1.7B | 118 | 116 | 39.5 |
+| Bonsai 4B | 61 | 60 | |
+| Bonsai 8B | 36 | 36 | |
+| Ternary-Bonsai-2 2B | 77 | 75 | 31 |
+| Ternary-Bonsai-2 4B | 36 | 36 | |
 
 These are measurements on one machine (a MacBook Air M1 with 8 GB of RAM, Chrome 158,
 December 2026), not a leaderboard. The 27B models and the 9B need more memory than that
 machine has, so they are not in the table. Deep
 into a conversation decode is slower but stays usable: 1500 tokens in, the 1.7B still runs at
-about 50 tok/s.
+67 tok/s, and at 95 with `kvCache: 'q8'` ([by depth](docs/engine.md#deep-context)).
 
 On NVIDIA (headless Chrome 158 on Linux / Vulkan, greedy, tok/s; integer decode is the default):
 
