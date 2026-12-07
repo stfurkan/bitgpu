@@ -66,11 +66,22 @@ export const ATT_PC = 8
 export const attLanes = (headDim: number): number => Math.max(1, Math.floor(256 / headDim))
 /** Whether the scores stage runs its subgroup form (attn1_scores_sg): the columns of a key row
  *  must fill whole subgroups, a thread holds at most 16 vec4 of the query heads, and the
- *  rolling window (keys rotated at read) has only the thread-per-row form. */
-export const attScoresSG = (A: { heads: number; kv_heads: number; head_dim: number; hybrid?: unknown }, useSG: boolean, sgMax: number, roll: boolean): boolean => {
+ *  rolling window (keys rotated at read) has only the thread-per-row form.
+ *
+ *  Not with a q8 cache when a thread would own more than one column (head_dim 256 at subgroup
+ *  size 32: the hybrid models). That combination killed the GPU process on GitHub's hosted Mac
+ *  runners (a virtualized Apple GPU) once the context passed a few dozen positions, on the 4B
+ *  and the 9B, every time; the same kernel with one column per thread (the dense models), the
+ *  f32 / f16 form with two columns, and the thread-per-row q8 kernel all run there. It runs on
+ *  an M1, so this is a driver fault we cannot see from inside the page - and a crash is not
+ *  something the load-time self-check can catch. The hybrids have few attention layers, so the
+ *  thread-per-row kernel costs them little (2B, 4000 positions: 0.9 against 0.6 ms per token). */
+export const attScoresSG = (A: { heads: number; kv_heads: number; head_dim: number; hybrid?: unknown }, useSG: boolean, sgMax: number, roll: boolean, kv8: boolean): boolean => {
   const D4 = A.head_dim / 4
   if ((globalThis as { __ATT_SG?: boolean }).__ATT_SG === false) return false
-  return useSG && !(roll && !A.hybrid) && sgMax > 0 && D4 % sgMax === 0 && (A.heads / A.kv_heads) * (D4 / sgMax) <= 16
+  if (!(useSG && !(roll && !A.hybrid) && sgMax > 0 && D4 % sgMax === 0)) return false
+  const cpt = D4 / sgMax
+  return (A.heads / A.kv_heads) * cpt <= 16 && !(kv8 && cpt > 1)
 }
 /** The compiled name of matmul_pop for a mode and shape. */
 export const popKernel = (mode: number, [rows, ks]: [number, number]): string => `matmul_pop_m${mode}r${rows}k${ks}`
@@ -162,7 +173,7 @@ export function planKernels(cfg: KernelCfg) {
     const G = A.heads / A.kv_heads,
       D4 = A.head_dim / 4,
       LN = attLanes(A.head_dim)
-    if (attScoresSG(A, useSG, sgMax, roll)) specs.push([`attn1_scores_sg${sfx}`, { SG: sgMax, G, PC: ATT_PC, CPT: D4 / sgMax }])
+    if (attScoresSG(A, useSG, sgMax, roll, kv8)) specs.push([`attn1_scores_sg${sfx}`, { SG: sgMax, G, PC: ATT_PC, CPT: D4 / sgMax }])
     else specs.push([`attn1_scores${sfx}`, { ROLL: roll && !A.hybrid ? 1 : 0, G }])
     specs.push(['attn1_soft'], [`attn1_mix${sfx}`, { G, P: ATT_P, D4, LN }], ['attn1_reduce', { P: ATT_P, LN }])
   }

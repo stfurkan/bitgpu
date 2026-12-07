@@ -383,7 +383,7 @@ export function createOps(env: OpsEnv) {
   // difference into a different token now and then.
   const ATT_ROWS_BYTES = Math.min(32 << 20, env.device.limits.maxStorageBufferBindingSize)
   const ATT_LN = attLanes(Dh)
-  const attSG = attScoresSG(A, useSG, env.sgMax, roll)
+  const attSG = attScoresSG(A, useSG, env.sgMax, roll, kv8)
   let attScores: GPUBuffer | null = null
   let attPart: GPUBuffer | null = null
   let attSum: GPUBuffer | null = null
