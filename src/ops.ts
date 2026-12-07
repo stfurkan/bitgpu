@@ -379,7 +379,8 @@ export function createOps(env: OpsEnv) {
       KV = A.kv_heads
     const sfx = kv8 ? '_kv8' : COPY_KV === 'copy_kv16' ? '_kv16' : ''
     const tabs = roll ? [env.rollCosT!, env.rollSinT!] : [qr, qr] // read only when rolling
-    const full = isFull(`attn1_scores${sfx}`) && isFull(`attn1_mix${sfx}`)
+    const fullS = isFull(`attn1_scores${sfx}`),
+      fullM = isFull(`attn1_mix${sfx}`) // each on its own, so a profile can leave one out
     for (let r0 = 0; r0 < S; ) {
       // rows in this chunk: as many as keep [rows, H, positions of the last row] under the cap
       let n = S - r0
@@ -394,10 +395,10 @@ export function createOps(env: OpsEnv) {
       const sc = attScores
       setup(pass, `attn1_scores${sfx}`, [['u', H], ['u', KV], ['u', Dh], ['u', L0], ['f', 1 / Math.sqrt(Dh)], ['u', n], ['u', r0], ['u', 0]], kv8 ? [qr, Kc[li], Ksc[li], ...tabs] : [qr, Kc[li], ...tabs], [sc])
       const [sx, sy] = rt.grid2d(Math.ceil((n * H * Lm) / 64))
-      pass.dispatchWorkgroups(full ? sx : 1, full ? sy : 1, 1)
+      pass.dispatchWorkgroups(fullS ? sx : 1, fullS ? sy : 1, 1)
       setup(pass, `attn1_mix${sfx}`, [['u', H], ['u', KV], ['u', Dh], ['u', L0], ['u', n], ['u', r0], ['u', 0], ['u', 0]], kv8 ? [sc, Vc[li], Vsc[li]] : [sc, Vc[li]], [att])
       const [mx, my] = rt.grid2d((n * H * Dh) / 4)
-      pass.dispatchWorkgroups(full ? mx : 1, full ? my : 1, 1)
+      pass.dispatchWorkgroups(fullM ? mx : 1, fullM ? my : 1, 1)
       r0 += n
     }
   }
