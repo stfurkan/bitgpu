@@ -91,14 +91,12 @@ if (process.argv[2]) {
       urls.push(`t2:${m[1]}`)
       continue
     }
-    // every dense model twice: the default (integer decode) and the float kernels (?act=f32)
-    urls.push(`${BASE}?model=${encodeURIComponent(m[1])}`)
-    urls.push(`${BASE}?model=${encodeURIComponent(m[1])}&act=f32`)
+    // every dense model twice: the default (integer decode) and the float kernels (?act=f32).
+    // GATE_ACT=int8 or f32 runs one of the two (the model-gate workflow gives each its own job).
+    const acts = [['int8', ''], ['f32', '&act=f32']].filter(([a]) => !process.env.GATE_ACT || process.env.GATE_ACT === a)
+    for (const [, q] of acts) urls.push(`${BASE}?model=${encodeURIComponent(m[1])}${q}`)
     // release-gate the no-subgroup fallback path on the baseline model (all models with NOSG=all)
-    if (m[1] === BASELINE || nosgAll) {
-      urls.push(`${BASE}?model=${encodeURIComponent(m[1])}&nosg=1`)
-      urls.push(`${BASE}?model=${encodeURIComponent(m[1])}&nosg=1&act=f32`)
-    }
+    if (m[1] === BASELINE || nosgAll) for (const [, q] of acts) urls.push(`${BASE}?model=${encodeURIComponent(m[1])}&nosg=1${q}`)
   }
   if (only) {
     // An explicit list must run in full: a tag that is not staged is an error, not a skip.

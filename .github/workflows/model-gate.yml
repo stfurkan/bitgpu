@@ -45,7 +45,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
-      tags: ${{ steps.plan.outputs.tags }}
+      jobs: ${{ steps.plan.outputs.jobs }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -55,28 +55,34 @@ jobs:
           node-version-file: .node-version
       # The job list is the staging script's model table, so a model added there is gated here
       # with no workflow edit. An unknown tag fails the run instead of silently gating nothing.
+      # A dense model gets two jobs, one per decode arithmetic (the page runs once on integer
+      # decode and once on the float kernels): in one job the 8B took over an hour.
       - id: plan
         env:
           MODELS_INPUT: ${{ inputs.models }}
         run: |
-          node -e '
-            const known = require("node:child_process").execFileSync("node", ["scripts/stage-model.mjs", "--list"], { encoding: "utf8" }).trim().split("\n")
+          node --input-type=module -e '
+            const { MODELS } = await import("./scripts/stage-model.mjs")
+            const known = Object.keys(MODELS)
             const want = (process.env.MODELS_INPUT || "all").split(",").map((t) => t.trim()).filter(Boolean)
             const tags = want.includes("all") ? known : want
             const bad = tags.filter((t) => !known.includes(t))
             if (bad.length || tags.length === 0) { console.error(`unknown model tag(s): ${bad.join(", ")} (known: ${known.join(", ")})`); process.exit(1) }
-            console.log(`tags=${JSON.stringify(tags)}`)
+            const jobs = tags.flatMap((tag) => MODELS[tag].gate === "ternary"
+              ? [{ tag, act: "", name: tag }]
+              : [{ tag, act: "int8", name: `${tag}, integer decode` }, { tag, act: "f32", name: `${tag}, float decode` }])
+            console.log(`jobs=${JSON.stringify(jobs)}`)
           ' | tee -a "$GITHUB_OUTPUT"
 
   gate:
     needs: plan
-    name: gate (${{ matrix.tag }})
+    name: gate (${{ matrix.job.name }})
     runs-on: macos-latest
     timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
-        tag: ${{ fromJSON(needs.plan.outputs.tags) }}
+        job: ${{ fromJSON(needs.plan.outputs.jobs) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -97,27 +103,28 @@ jobs:
       - name: Cache key
         id: key
         env:
-          TAG: ${{ matrix.tag }}
+          TAG: ${{ matrix.job.tag }}
         run: echo "key=model-$TAG-$(node scripts/stage-model.mjs --key "$TAG")" >> "$GITHUB_OUTPUT"
       - name: Restore the cached weights
         id: weights
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: examples/model-${{ matrix.tag }}
+          path: examples/model-${{ matrix.job.tag }}
           key: ${{ steps.key.outputs.key }}
       - name: Stage the model
         env:
-          TAG: ${{ matrix.tag }}
+          TAG: ${{ matrix.job.tag }}
         run: node scripts/stage-model.mjs "$TAG"
       - name: Save the weights to the cache
         if: steps.weights.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: examples/model-${{ matrix.tag }}
+          path: examples/model-${{ matrix.job.tag }}
           key: ${{ steps.key.outputs.key }}
       - name: Full gate
         env:
-          MODELS: ${{ matrix.tag }}
+          MODELS: ${{ matrix.job.tag }}
+          GATE_ACT: ${{ matrix.job.act }}
         run: |
           start=$(date +%s)
           node scripts/headless-verify.mjs
