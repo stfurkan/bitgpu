@@ -15,10 +15,11 @@ bitgpu runs PrismML's Bonsai models from their published GGUF files.
 | Bonsai 1.7B, 4B, 8B | 1-bit | 0.24 / 0.57 / 1.2 GB | Qwen3 architecture |
 | Bonsai 27B | 1-bit | 3.8 GB | Qwen3.5 hybrid (DeltaNet + attention); wants 16 GB of memory |
 | Ternary-Bonsai-2 2B, 4B, 9B | ternary | 0.43 / 0.95 / 2.0 GB | Qwen3.5 hybrid, Hadamard-rotated weights; the 9B wants 16 GB |
+| Ternary-Bonsai-2 27B, 2.5 27B | ternary | 5.9 / 6.0 GB | experimental: the manifests and kernels are checked, but the models have not been run on a real GPU yet; plan for 24 GB of memory |
 
 The forward pass of every dense model is checked bit for bit against a reference
-implementation, and the hybrid models against reference tokens (transformers for the 27B,
-llama.cpp for Ternary-Bonsai-2). The checks run on real GPUs before each release; see
+implementation, and the hybrid models against reference tokens (transformers for the 1-bit
+27B, llama.cpp for Ternary-Bonsai-2 2B, 4B and 9B). The checks run on real GPUs before each release; see
 [development](docs/development.md).
 
 ## Install
@@ -58,7 +59,7 @@ not in `models/` needs no extra files. See [models](docs/models.md).
 ## Speed
 
 Against transformers.js on the same Bonsai 1.7B weights, same GPU and prompt, in one page
-(`npm run bench`):
+(`npm run bench`, on a MacBook Air M1 with 8 GB of RAM):
 
 | | transformers.js 4.3.2 (`dtype: 'q1'`) | bitgpu 0.22 |
 | --- | --- | --- |
@@ -67,7 +68,7 @@ Against transformers.js on the same Bonsai 1.7B weights, same GPU and prompt, in
 
 Decode speed per model, in tokens per second:
 
-| M1 (8 GB) | Chrome, greedy | Chrome, sampled chat | Safari 27.2, greedy |
+| MacBook Air M1, 8 GB RAM | Chrome, greedy | Chrome, sampled chat | Safari 27.2, greedy |
 | --- | --- | --- | --- |
 | Bonsai 1.7B | 118 | 85-90 | 39.5 |
 | Bonsai 4B | 57 | 47 | |
@@ -75,8 +76,9 @@ Decode speed per model, in tokens per second:
 | Ternary-Bonsai-2 2B | 74 | 61 | 31 |
 | Ternary-Bonsai-2 4B | 37 | 32 | |
 
-These are measurements on one machine in December 2026 (Chrome 158), not a leaderboard. The
-27B and the 9B need more memory than that machine has, so they are not in the table. Deep
+These are measurements on one machine (a MacBook Air M1 with 8 GB of RAM, Chrome 158,
+December 2026), not a leaderboard. The 27B models and the 9B need more memory than that
+machine has, so they are not in the table. Deep
 into a conversation decode is slower but stays usable: 1500 tokens in, the 1.7B still runs at
 about 50 tok/s.
 
