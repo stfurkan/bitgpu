@@ -259,7 +259,8 @@ On the dense 1-bit models every row of a prefilled segment gets the values the d
 at that position computes, bit for bit: a row of `matmul_pop_rows` sums in `matmul_pop`'s
 order, and the rows go through the decode step's attention kernels instead of the serial
 prefill ones (those sum in another order, and int8 rounding turns a last-bit difference into a
-different token now and then; this adds about 12 % to the prefill time). Two things follow:
+different token now and then; this adds about 12 % to the prefill of a 156-token prompt and
+nothing measurable to a segment 1200 tokens into a conversation). Two things follow:
 a `reuseCache` turn equals a cold prefill of the same conversation, as with float decode, and
 `promptLookup` works under integer decode. The gate checks the logits of prefilled rows
 against the decode steps', and because they are equal, the quality table above covers
