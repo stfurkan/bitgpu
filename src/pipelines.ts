@@ -22,6 +22,7 @@ export interface KernelCfg {
   A: ManifestArch
   useSG: boolean
   sgMax: number
+  attSG: AttSG
   /** workgroup size of the no-subgroup reduction kernels */
   WG_NS: number
   kv16: boolean
@@ -64,24 +65,52 @@ export const ATT_P = 128
 export const ATT_PC = 8
 /** Position lanes of attn1_mix: its workgroup is head_dim / 4 columns x lanes, 64 threads or more. */
 export const attLanes = (headDim: number): number => Math.max(1, Math.floor(256 / headDim))
-/** Whether the scores stage runs its subgroup form (attn1_scores_sg): the columns of a key row
- *  must fill whole subgroups, a thread holds at most 16 vec4 of the query heads, and the
- *  rolling window (keys rotated at read) has only the thread-per-row form.
+/** How the scores stage runs its subgroup form (attn1_scores_sg), or null for the
+ *  thread-per-row kernel: `nsg` subgroups per workgroup, `cpt` columns of a key row per thread.
+ *  The columns must fill whole subgroups, and the rolling window (keys rotated at read) has
+ *  only the thread-per-row form. A head wider than one subgroup's columns (head_dim 256 at
+ *  subgroup size 32: the hybrids) takes several subgroups per workgroup, one column per thread,
+ *  when `split` says the device lays subgroups out as the kernel assumes (probeSubgroupSplit).
  *
- *  Not with a q8 cache when a thread would own more than one column (head_dim 256 at subgroup
- *  size 32: the hybrid models). That combination killed the GPU process on GitHub's hosted Mac
- *  runners (a virtualized Apple GPU) once the context passed a few dozen positions, on the 4B
- *  and the 9B, every time; the same kernel with one column per thread (the dense models), the
- *  f32 / f16 form with two columns, and the thread-per-row q8 kernel all run there. It runs on
- *  an M1, so this is a driver fault we cannot see from inside the page - and a crash is not
- *  something the load-time self-check can catch. The hybrids have few attention layers, so the
- *  thread-per-row kernel costs them little (2B, 4000 positions: 0.9 against 0.6 ms per token). */
-export const attScoresSG = (A: { heads: number; kv_heads: number; head_dim: number; hybrid?: unknown }, useSG: boolean, sgMax: number, roll: boolean, kv8: boolean): boolean => {
-  const D4 = A.head_dim / 4
-  if ((globalThis as { __ATT_SG?: boolean }).__ATT_SG === false) return false
-  if (!(useSG && !(roll && !A.hybrid) && sgMax > 0 && D4 % sgMax === 0)) return false
-  const cpt = D4 / sgMax
-  return (A.heads / A.kv_heads) * cpt <= 16 && !(kv8 && cpt > 1)
+ *  globalThis.__ATT_SG = false: never; 'cpt': one subgroup with several columns per thread. */
+export type AttSG = { nsg: number; cpt: number } | null
+export const attScoresSG = (A: { heads: number; kv_heads: number; head_dim: number; hybrid?: unknown }, useSG: boolean, sgMax: number, roll: boolean, split: boolean): AttSG => {
+  const D4 = A.head_dim / 4,
+    G = A.heads / A.kv_heads
+  const hook = (globalThis as { __ATT_SG?: boolean | string }).__ATT_SG
+  if (hook === false) return null
+  if (!(useSG && !(roll && !A.hybrid) && sgMax > 0 && D4 % sgMax === 0 && G <= 8)) return null
+  const n = D4 / sgMax
+  if (n === 1) return { nsg: 1, cpt: 1 }
+  if (hook === 'cpt') return G * n <= 16 ? { nsg: 1, cpt: n } : null
+  return split && n <= 4 && sgMax * n <= 256 && ATT_PC * G <= 64 ? { nsg: n, cpt: 1 } : null
+}
+/** Whether a workgroup of nsg * sg threads is nsg subgroups of consecutive threads, which
+ *  attn1_scores_sg assumes when it runs more than one subgroup per workgroup. */
+export async function probeSubgroupSplit(device: GPUDevice, sg: number, nsg: number): Promise<boolean> {
+  try {
+    const module = device.createShaderModule({ code: SHADERS.attn1_sg_probe, label: 'attn1_sg_probe' })
+    const pipe = await device.createComputePipelineAsync({ layout: 'auto', compute: { module, entryPoint: 'main', constants: { SG: sg, NSG: nsg } } })
+    const n = sg * nsg
+    const out = device.createBuffer({ size: n * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC })
+    const rd = device.createBuffer({ size: n * 4, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ })
+    const enc = device.createCommandEncoder()
+    const pass = enc.beginComputePass()
+    pass.setPipeline(pipe)
+    pass.setBindGroup(0, device.createBindGroup({ layout: pipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: out } }] }))
+    pass.dispatchWorkgroups(1)
+    pass.end()
+    enc.copyBufferToBuffer(out, 0, rd, 0, n * 4)
+    device.queue.submit([enc.finish()])
+    await rd.mapAsync(GPUMapMode.READ)
+    const ok = new Uint32Array(rd.getMappedRange()).every((v) => v === 1)
+    rd.unmap()
+    out.destroy()
+    rd.destroy()
+    return ok
+  } catch {
+    return false
+  }
 }
 /** The compiled name of matmul_pop for a mode and shape. */
 export const popKernel = (mode: number, [rows, ks]: [number, number]): string => `matmul_pop_m${mode}r${rows}k${ks}`
@@ -102,7 +131,7 @@ export type KernelSpec = [name: string, constants?: Record<string, number>, as?:
 
 /** The pipelines to compile for this configuration, and the kernel names that depend on it. */
 export function planKernels(cfg: KernelCfg) {
-  const { A, useSG, sgMax, WG_NS, kv16, kv8, actF16, roll, ternary, group, pop } = cfg
+  const { A, useSG, sgMax, WG_NS, kv16, kv8, actF16, roll, ternary, group, pop, attSG } = cfg
   const ROWS_MR = 4 // output rows per workgroup in the multi-row GEMV
   const specs: KernelSpec[] = [...WGSLS.map((n): [string] => [n]), ['matmul_split_tiled'], ['matmul_resid_tiled'], ['argmax_chunks'], ['argmax_pick'], ['embed_gather'], ['embed_gather_batch'], ['sampler_penalty'], ['argmax_masked'], ['topk_scan'], ['topk_merge'], ['logsumexp'], ['sampler_sigma'], ['sampler_draw'], ['sampler_penalty_set'], ['quant32']]
   if (useSG) {
@@ -173,7 +202,7 @@ export function planKernels(cfg: KernelCfg) {
     const G = A.heads / A.kv_heads,
       D4 = A.head_dim / 4,
       LN = attLanes(A.head_dim)
-    if (attScoresSG(A, useSG, sgMax, roll, kv8)) specs.push([`attn1_scores_sg${sfx}`, { SG: sgMax, G, PC: ATT_PC, CPT: D4 / sgMax }])
+    if (attSG) specs.push([`attn1_scores_sg${sfx}`, { SG: sgMax, G, PC: ATT_PC, CPT: attSG.cpt, NSG: attSG.nsg }])
     else specs.push([`attn1_scores${sfx}`, { ROLL: roll && !A.hybrid ? 1 : 0, G }])
     specs.push(['attn1_soft'], [`attn1_mix${sfx}`, { G, P: ATT_P, D4, LN }], ['attn1_reduce', { P: ATT_P, LN }])
   }

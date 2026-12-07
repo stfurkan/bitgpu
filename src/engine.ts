@@ -18,7 +18,7 @@ import { createDenseLayer } from './layers/dense'
 import { createHybridLayer, hybridScratchPerTok as hybridScratchBytesPerTok, RECUR_FLUSH } from './layers/hybrid'
 import { checkManifest, createAuxReader, createWeightLoader, finalNormName, isHeadShared, openDataStream, planWeights, signTables, synthRope, weightFormat } from './loader'
 import { createOps, type KvCache, type LayerEnv } from './ops'
-import { compilePipelines, planKernels, type PopCfg } from './pipelines'
+import { attScoresSG, compilePipelines, planKernels, probeSubgroupSplit, type PopCfg } from './pipelines'
 import { POP_CANDIDATES, tuneGet, tuneKey, tunePop, tuneSet, type PopUse } from './tune'
 import { draftNgram, pldWorthIt, PLD_PROBATION } from './pld'
 import { createRuntime, isWebKit } from './runtime'
@@ -389,7 +389,12 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
       popTune = true
     }
   }
-  const kernels = planKernels({ A, useSG, sgMax, WG_NS, kv16, kv8, actF16, roll, ternary: fmt.ternary, group: fmt.group, pop })
+  // decode attention scores: a head wider than one subgroup takes several per workgroup, where
+  // the device lays them out as the kernel assumes
+  const sgPer = A.head_dim / 4 / sgMax
+  const attSplit = useSG && Number.isInteger(sgPer) && sgPer > 1 && sgPer <= 4 ? await probeSubgroupSplit(device, sgMax, sgPer) : false
+  const attSG = attScoresSG(A, useSG, sgMax, roll, attSplit)
+  const kernels = planKernels({ A, useSG, sgMax, attSG, WG_NS, kv16, kv8, actF16, roll, ternary: fmt.ternary, group: fmt.group, pop })
   const { ROWS_MR, ATT, ROPE_K, COPY_KV } = kernels
   // Cold-start overlap, part 2: compilation is not awaited here. It runs while the weights
   // stream into their buffers below, and both are awaited together.
@@ -577,7 +582,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   }
   // The model ops and the layer runner for this architecture (src/ops.ts, src/layers/).
   const kv: KvCache = { Kc, Vc, Ksc, Vsc }
-  const ops = createOps({ device, A, W, rt, kv, useSG, sgMax, kv8, roll, COPY_KV, ROWS_MR, prefillTiling: opts.prefillTiling, rollCosT, rollSinT, hadamardSigns, pop, dummy, dummy2 })
+  const ops = createOps({ device, A, W, rt, kv, useSG, attSG, kv8, roll, COPY_KV, ROWS_MR, prefillTiling: opts.prefillTiling, rollCosT, rollSinT, hadamardSigns, pop, dummy, dummy2 })
   const { rms, lmHead } = ops
   const layerEnv: LayerEnv = { device, A, W, rt, ops, kv, useSG, kv8, roll, actF16, ATT, ROPE_K, ROWS_MR, ROPE_D, rollOnes, rollZeros, pop, dummy, dummy2 }
   const hybrid = A.hybrid ? createHybridLayer(layerEnv) : null
