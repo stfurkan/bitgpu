@@ -15,7 +15,7 @@ convert.
 | `ternary-bonsai-2-2b-gguf` | 2048 / 24 | 517 MB | [prism-ml/Ternary-Bonsai-2-2B-gguf](https://huggingface.co/prism-ml/Ternary-Bonsai-2-2B-gguf) (`Ternary-Bonsai-2-2B-PQ2_0.gguf`; ternary, Hadamard basis, Qwen3.5 hybrid) |
 | `ternary-bonsai-2-4b-gguf` | 2560 / 32 | 1.15 GB | [prism-ml/Ternary-Bonsai-2-4B-gguf](https://huggingface.co/prism-ml/Ternary-Bonsai-2-4B-gguf) (`Ternary-Bonsai-2-4B-PQ2_0.gguf`) |
 | `ternary-bonsai-2-9b-gguf` | 4096 / 32 | 2.42 GB | [prism-ml/Ternary-Bonsai-2-9B-gguf](https://huggingface.co/prism-ml/Ternary-Bonsai-2-9B-gguf) (`Ternary-Bonsai-2-9B-PQ2_0.gguf`) |
-| `ternary-bonsai-2-27b-ptq1_0-gguf` | 5120 / 64 | 5.95 GB | [prism-ml/Ternary-Bonsai-2-27B-gguf](https://huggingface.co/prism-ml/Ternary-Bonsai-2-27B-gguf) (`Ternary-Bonsai-2-27B-PTQ1_0.gguf`; about 6.7 GB of GPU memory; matches llama.cpp on an NVIDIA T4, not yet run on Apple silicon) |
+| `ternary-bonsai-2-27b-ptq1_0-gguf` | 5120 / 64 | 5.95 GB | [prism-ml/Ternary-Bonsai-2-27B-gguf](https://huggingface.co/prism-ml/Ternary-Bonsai-2-27B-gguf) (`Ternary-Bonsai-2-27B-PTQ1_0.gguf`; about 6.7 GB of GPU memory; matches llama.cpp on NVIDIA T4 and L4, not yet run on Apple silicon) |
 | `ternary-bonsai-2.5-27b-ptq1_0-gguf` | 5120 / 64 | 5.99 GB | [prism-ml/Ternary-Bonsai-2.5-27B-GGUF](https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF) (`Ternary-Bonsai-2.5-27B-PTQ1_0.gguf`; same architecture as the 2 27B, checked the same way) |
 | `ternary-bonsai-2-{2b,4b,9b}-ptq1_0-gguf` | same | 429 MB / 950 MB / 2.0 GB | the same repos' `...-PTQ1_0.gguf`: the same weights in 17% fewer bytes, about 1-2 s more load time (see the [README](../docs/models.md#any-supported-gguf-zero-steps-bitgpugguf)) |
 

@@ -15,7 +15,7 @@ bitgpu runs PrismML's Bonsai models from their published GGUF files.
 | Bonsai 1.7B, 4B, 8B | 1-bit | 0.24 / 0.57 / 1.2 GB | Qwen3 architecture |
 | Bonsai 27B | 1-bit | 3.8 GB | Qwen3.5 hybrid (DeltaNet + attention); wants 16 GB of memory |
 | Ternary-Bonsai-2 2B, 4B, 9B | ternary | 0.43 / 0.95 / 2.0 GB | Qwen3.5 hybrid, Hadamard-rotated weights; the 9B wants 16 GB |
-| Ternary-Bonsai-2 27B, 2.5 27B | ternary | 5.9 / 6.0 GB | same architecture at 27B; checked against llama.cpp on an NVIDIA T4 (15 tok/s there), not yet run on Apple silicon; plan for 24 GB of memory |
+| Ternary-Bonsai-2 27B, 2.5 27B | ternary | 5.9 / 6.0 GB | same architecture at 27B; checked against llama.cpp on NVIDIA T4 and L4 (15 and 20 tok/s), not yet run on Apple silicon; plan for 24 GB of memory |
 
 The forward pass of every dense model is checked bit for bit against a reference
 implementation, and the hybrid models against reference tokens (transformers for the 1-bit
@@ -82,9 +82,17 @@ machine has, so they are not in the table. Deep
 into a conversation decode is slower but stays usable: 1500 tokens in, the 1.7B still runs at
 about 50 tok/s.
 
+On NVIDIA (headless Chrome 158 on Linux / Vulkan, greedy, tok/s; integer decode is the default):
+
+| | T4 | L4 |
+| --- | --- | --- |
+| Bonsai 1.7B / 4B / 8B | 230 / 113 / 70 | 257 / 142 / 108 |
+| Ternary-Bonsai-2 2B / 4B / 9B | 171 / 79 / 45 | 210 / 116 / 61 |
+| Ternary-Bonsai-2 27B / 2.5 27B | 15.4 / 15.2 | 20.0 / 21.7 |
+
 ## Things to know
 
-Decode uses integer arithmetic by default on every model except the 27B. It is about twice as
+Decode uses integer arithmetic by default on every model except the 1-bit Bonsai 27B. It is about twice as
 fast as float decode and is measured against it per model
 ([numbers](docs/engine.md#integer-decode)), but it has three consequences:
 

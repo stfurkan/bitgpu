@@ -50,9 +50,10 @@ The GGUF repos ship no tokenizer: point `createChat` at
 [prism-ml/Ternary-Bonsai-2-4B-mlx-2bit](https://huggingface.co/prism-ml/Ternary-Bonsai-2-4B-mlx-2bit)
 for `tokenizer.json` + `tokenizer_config.json` (one tokenizer for the 2B, 4B and 9B). bitgpu
 runs the text trunk. The 27B members of the family (Ternary-Bonsai-2-27B, 2.5-27B) use the same
-code paths and have manifests under `models/`. Both were run on an NVIDIA T4 (Chrome 158,
+code paths and have manifests under `models/`. Both were run on an NVIDIA T4 and an L4 (Chrome 158,
 Vulkan): greedy decode, integer and float, reproduces llama.cpp's 48 reference tokens, at 15
-tok/s (integer) and 5 (float). They have not been run on Apple silicon or in Safari. They need
+tok/s integer and 5 float on the T4, 20-22 and 14 on the L4. Integer decode passed the
+20k-token quality run on the L4 ([numbers](engine.md#integer-decode-activation-int8-the-default)). They have not been run on Apple silicon or in Safari. They need
 about 6.7 GiB of GPU memory for the weights (7.1 GiB in use on the T4) and their own tokenizer files
 (`prism-ml/Ternary-Bonsai-2-27B-mlx-2bit`, `prism-ml/Ternary-Bonsai-2.5-27B-mlx-2bit`).
 Activation `'f16'` currently falls back to f32 on ternary models.

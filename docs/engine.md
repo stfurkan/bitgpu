@@ -141,11 +141,28 @@ checks, all greedy):
 | JSON-schema replies valid, float vs integer (10) | no worse than float | 10 vs 10 | 10 vs 10 |
 | fact recalled from a long prompt (5) | no worse than float | 5 | 5 |
 
-The 9B has not had the 20k-token run (it does not fit this 8 GB machine without swapping); its
-gate measures the worst projection at 40.8 dB. In Chrome, greedy decode still reproduces
-llama.cpp's tokens on the gated prompt for all three models (48 of 48, on the M1 and on the
-hosted gate's GPU). That is not a guarantee: in Safari the same 2B prompt takes a different
-token at position 22 and then continues with the reference's next tokens.
+The larger models do not fit this 8 GB machine, so their runs are from an NVIDIA L4 (Chrome 158,
+Linux / Vulkan), same script and gates:
+
+| integer vs float decode, NVIDIA L4 | gate | 9B | 27B | 2.5 27B |
+| --- | --- | --- | --- | --- |
+| signal-to-noise of every projection (worst) | >= 38 dB | 41.5 dB | 39.0 dB | 39.2 dB |
+| mean KL(float \|\| integer) | <= 0.002 | 0.00015 | 0.00008 | 0.00014 |
+| same top-1 token | >= 98.5 % | 99.36 % | 99.56 % | 99.49 % |
+| \|ln perplexity ratio\| | <= 0.005 | 0.00003 | 0.00024 | 0.00013 |
+| multiple-choice answers that flip (200) | <= 1.5 % | 0 | 0 | 1 |
+| forced tool calls valid, and identical to float (20) | no worse than float | 20, 20 | 20, 20 | 20, 20 |
+| JSON-schema replies valid, float vs integer (10) | no worse than float | 10 vs 10 | 10 vs 10 | 10 vs 10 |
+| fact recalled from a long prompt (5) | no worse than float | 5 | 5 | not run |
+
+(The 2.5 27B run was stopped before its last check.)
+
+In Chrome on Apple silicon, greedy decode reproduces llama.cpp's tokens on the gated prompt for
+the 2B, 4B and 9B (48 of 48, on the M1 and on the hosted gate's GPU). That is not a guarantee,
+and it depends on the GPU: in Safari, and in Chrome on NVIDIA (T4 and L4), the same 2B prompt
+takes a different token at position 22, where the reference's top two candidates are 0.02 nats
+apart. The 4B, 9B and both 27B models match all 48 on NVIDIA too, and float decode matches
+everywhere.
 
 Two checks guard the path at run time, and either one drops the engine to the float kernels
 for good (`engine.capabilities.activation` then reads `'f32'`): at load, two decode steps must
@@ -212,6 +229,25 @@ gate's GPU. As with the ternary models that is a measurement, not a guarantee.
 
 The same two run-time checks guard it, and the same `reuseCache` note applies. The 1-bit hybrid
 Bonsai-27B stays on the float kernels.
+
+#### On NVIDIA
+
+Greedy decode in tokens per second, headless Chrome 158 on Linux / Vulkan, driver 580 (Colab
+VMs; one run per card, December 2026). Before 0.22.2 integer decode failed its self-check on
+these cards and the engine ran the float kernels.
+
+| tok/s | T4: float | T4: integer | L4: float | L4: integer |
+| --- | --- | --- | --- | --- |
+| Bonsai 1.7B | 97 | **230** | 129 | **257** |
+| Bonsai 4B | 48 | **113** | 74 | **142** |
+| Bonsai 8B | 25.5 | **70** | 48 | **108** |
+| Ternary-Bonsai-2 2B | 56 | **171** | 154 | **210** |
+| Ternary-Bonsai-2 4B | 26.5 | **79** | 75 | **116** |
+| Ternary-Bonsai-2 9B | 14.4 | **45** | 42 | **61** |
+| Ternary-Bonsai-2 27B | 4.9 | **15.4** | 13.8 | **20.0** |
+| Ternary-Bonsai-2.5 27B | 4.8 | **15.2** | 14.0 | **21.7** |
+
+The kernel tests pass on both cards and on an A100 (the models were not run on the A100).
 
 ### f16 activation-compute (`activation: 'f16'`)
 
