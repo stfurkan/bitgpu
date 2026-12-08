@@ -90,7 +90,7 @@ GPUs); keep the default `'f32'` when bit-exact reproducibility is the point.
 ### Integer decode (`activation: 'int8'`, the default)
 
 Every model except the 1-bit hybrid Bonsai-27B decodes with integer arithmetic by default, and
-outside WebKit prefills with it too ([integer prefill](#integer-prefill)). Two things to know
+prefills with it too ([integer prefill](#integer-prefill)). Two things to know
 before the details: a `reuseCache` turn is guaranteed token-identical to a cold prefill of the
 same conversation only on the dense 1-bit models with integer prefill, and the first load on a
 device takes one to two seconds longer (later loads do not). `activation: 'f32'` gives float
@@ -108,8 +108,8 @@ about twice the speed of the float kernels (which do one float multiply per weig
 | Ternary-Bonsai-2 2B, Chrome, sampled chat (card settings) | 33.6 | **61** |
 | Ternary-Bonsai-2 4B, Chrome, greedy | 17.2 | **37** |
 | Ternary-Bonsai-2 4B, Chrome, sampled chat | 16.4 | **32** |
-| Ternary-Bonsai-2 2B, Safari 27.2, greedy | 22.5 | **31** |
-| Ternary-Bonsai-2 2B, Safari 27.2, sampled chat | 18.2 | **28** |
+| Ternary-Bonsai-2 2B, Safari 27.2, greedy | 22.5 | **53** |
+| Ternary-Bonsai-2 2B, Safari 27.2, sampled chat | 18.2 | **52** |
 
 The 2B keeps that speed deep into a conversation: 74 tok/s for 128 tokens after a 429-token
 prompt (sampled chat 59). A decode step's attention used to walk the cached positions one by
@@ -190,9 +190,9 @@ weight is one sign bit, so the matmul is one AND + popcount per bit plane. These
 rotation to quantize in: a small kernel (`quant_planes`) does it, fused with the two RMSNorms
 of a layer. Their activations fill a unit of 32 less evenly than rotated ones, so they are
 rounded to sign + 8 magnitude bits (-255..255) instead of 7; a plane costs no measurable time.
-The first load on a device is where the kernel is timed and self-checked: 2.3 s instead of
-0.6 s for the 1.7B in Safari, once per device and browser version (`tune: false` skips the
-timing).
+The first load on a device is where the kernel is timed and self-checked, once per device and
+browser version (`tune: false` skips the timing). WebKit is not timed: it takes one shape
+([WebKit](#webkit)), so a first load there costs the same second as any other.
 
 | M1, tok/s | float decode | integer decode |
 | --- | --- | --- |
@@ -204,8 +204,8 @@ timing).
 | Bonsai 4B, Chrome, greedy after a 429-token prompt | 21 | **47** |
 | Bonsai 8B, Chrome, greedy | 15.0 | **37** |
 | Bonsai 8B, Chrome, sampled chat | 13.8 | **31.5** |
-| Bonsai 1.7B, Safari 27.2, greedy | 25.3 | **39.5** |
-| Bonsai 1.7B, Safari 27.2, sampled chat | 23.3 | **36.5** |
+| Bonsai 1.7B, Safari 27.2, greedy | 25.3 | **75** |
+| Bonsai 1.7B, Safari 27.2, sampled chat | 23.3 | **75** |
 
 (Up to 0.21 a dense decode step's attention walked the cached positions in series, so decode
 slowed down deep into a conversation: 20 tok/s on the 1.7B and 13 on the 4B after that
@@ -236,9 +236,10 @@ reads the fewest bytes. Prefill gains with it, since prefill rows go through the
 a 4000-token prompt on the 1.7B takes 23 s instead of 46 s with `'f16'` and 20 s instead of
 80 s with `'q8'`.
 
-Safari gains less, because its decode step is bound by the matmuls rather than by attention:
-the 1.7B in Safari 27.2 goes from 27 to 29 tok/s at 2000 tokens and from 21 to 24 at 4000 with
-`'f16'`, and from 20 to 28 and from 15 to 25 with `'q8'`.
+Safari gained less from this change, because its decode step was bound by the matmuls rather
+than by attention (0.24, 1.7B, Safari 27.2: 27 to 29 tok/s at 2000 tokens and 21 to 24 at 4000
+with `'f16'`). Since 0.25 its matmuls are twice as fast ([WebKit](#webkit)): the 1.7B decodes
+at 29 tok/s after a 4000-token prompt with the default f32 cache.
 
 #### Sampled decode
 
@@ -330,13 +331,13 @@ all three models, in Chrome with and without subgroups, in Safari 27.2 (1.7B) an
 gate's GPU. As with the ternary models that is a measurement, not a guarantee.
 
 The same two run-time checks guard it. With [integer prefill](#integer-prefill) a `reuseCache`
-turn equals a cold prefill on these models; with float prefill (WebKit) the note above applies.
+turn equals a cold prefill on these models (in Safari too since 0.25).
 The 1-bit hybrid Bonsai-27B stays on the float kernels.
 
 <a id="integer-prefill"></a>
 #### Integer prefill
 
-Outside WebKit the prompt rows run the same arithmetic as the decode steps: a batched form of
+The prompt rows run the same arithmetic as the decode steps: a batched form of
 the kernel (`matmul_pop_rows`: a thread takes four activation rows and two outputs and reads
 each weight word once for all four), fed by the same quantizers. On the 1-bit models the
 quantizer also stores each unit's sum of magnitudes, which the 1-bit product needs once per
@@ -371,11 +372,72 @@ At load, next to the decode self-check, a five-token prefill must give the decod
 logits; failing that, prefill stays on the float kernels (`globalThis.__POP_PREFILL = false`
 forces the same).
 
-WebKit keeps the float prefill kernels: the batched integer kernel is slower there (Safari
-27.2, M1: 0.58x on the 1.7B, 0.9x on the 2B). What WebKit does gain is the ternary tiled
-kernel from 64 rows, which it did not use before: a 600-token prefill of the 2B takes 4.9 s
-instead of 6.5 s, with every segment still sized to about one second (WebKit ends a GPU job
-at three).
+Up to 0.24 WebKit kept the float prefill kernels, because the batched integer kernel was
+slower there (Safari 27.2, M1: 0.58x on the 1.7B). Compiled with its inner loops written out
+it is 2.5 times faster than they are, so since 0.25 WebKit prefills in integer too, with
+every segment still sized to about one second (WebKit ends a GPU job at three).
+
+<a id="webkit"></a>
+#### WebKit
+
+Up to 0.24 the same integer kernels ran three times slower in Safari than in Chrome without
+subgroups on the same M1 (1.7B: 26.0 ms per token against 10.3). Safari has timestamp
+queries, so the time could be placed: it was GPU time inside the kernels (22.1 ms against
+8.0), not dispatches or command buffers - a decode step with every dispatch removed costs
+1.6 ms in Safari and 1.3 in Chrome, and `syncSteps` from 1 to 16 changes nothing. Three
+things in how WebKit compiles WGSL accounted for it:
+
+- **Loops stay loops.** A loop iteration costs about 90 ns of latency there (30 in Chrome),
+  and a local array indexed by a loop counter stays in memory: 4.7 times slower than in
+  Chrome, while the same array indexed by literals is as fast as scalars. The integer matmuls
+  keep their per-row values in such arrays.
+- **Workgroup memory is zeroed a byte at a time**, about six times slower than Chrome does
+  it: 21 us of a 45 us `quant_planes` dispatch, which held 11 KB.
+- `unpack2x16float` is 1.5 times slower (Safari has `shader-f16`, so the scales are read as
+  f16 and it is not used).
+
+So on WebKit the engine compiles a listed set of kernels from a specialized source
+(`src/unroll.ts`): the override constants a pipeline is built with become literals, and the
+`for` loops whose trip count is then known are written out. The kernels' own sources are
+unchanged and Chrome runs them as they are. The outputs are equal bit for bit, which the
+kernel test checks for every listed kernel; two loops whose values changed in the last bit
+when written out stay loops. And `quant_planes` packs each thread's partial plane words (4 KB
+instead of 11), in every browser. Per dispatch, Safari 27.2 on an M1, microseconds:
+
+| kernel (1.7B shapes) | Chrome | Safari, source | Safari, unrolled |
+| --- | --- | --- | --- |
+| `matmul_pop`, q/k/v | 22 | 74 | 30 |
+| `matmul_pop`, gate and up | 53 | 164 | 75 |
+| `matmul_pop`, down | 29 | 88 | 35 |
+| `matmul_pop`, LM head | 743 | 2164 | 952 |
+| `quant_planes` | 8 | 45 | 11 |
+| `matmul_pop_rows`, gate and up, 32 rows | 1303 | 5548 | 1117 |
+
+Unrolling is done per kernel and not everywhere: with its lane loop or its activation-row loop
+written out as well, the batched kernel holds more values than a thread has registers and
+runs two to five times slower, in Chrome as in Safari, and Chrome's compiler already unrolls
+what pays (unrolled, its batched kernel was two to four times slower).
+
+Safari 27.2 on a MacBook Air M1, default settings, 0.24 -> 0.25:
+
+| | decode, tok/s | sampled chat, tok/s | prefill of 256 tokens, s | load, s |
+| --- | --- | --- | --- | --- |
+| Bonsai 1.7B | 37.5 -> **76** | 36.8 -> **75** | 1.86 -> **0.72** | 1.3 -> 1.0 |
+| Bonsai 4B | 21.6 -> **44** | 21.3 -> **43** | 5.1 -> **1.9** | 2.9 -> 2.0 |
+| Bonsai 8B | 13.7 -> **28** | 13.8 -> **29** | 13.3 -> **4.3** | 4.9 -> 3.9 |
+| Ternary-Bonsai-2 2B | 30.5 -> **53** | 29.8 -> **52** | 2.18 -> **1.27** | 3.1 -> 2.5 |
+| Ternary-Bonsai-2 4B | 16.9 -> **26** | 16.8 -> **27** | 7.7 -> **3.8-4.5** | 6.6 -> 7.6 |
+
+A 1024-token prompt on the 1.7B prefills in 3.7 s instead of 25.6 s. Chrome on the same
+machine is unchanged (1.7B: 97-105 tok/s on both versions in the same interleaved runs, a
+256-token prefill 0.68 s). What is left of the gap is still in the integer matmuls (1.7B:
+7.4 ms per token against 5.9).
+
+WebKit also takes one kernel shape, a thread group of eight per output, instead of timing
+candidates at the first load: with the loops written out the best shape moved, and the timing
+was too noisy there to find it (its picks decoded 3-10% slower). The load-time self-check
+still runs once and is stored. A record stored by 0.24 is not read (the key changed), so an
+upgrade runs that check once more.
 
 #### On NVIDIA
 
@@ -446,9 +508,9 @@ in the prompt and verifies them in one batched pass, with auto-probation that me
 break-even and bails when speculation does not help (output is bit-identical either way).
 A draft is verified in a batch of prefill rows, so it needs prefill and decode to be the same
 arithmetic: float decode, or integer decode with [integer prefill](#integer-prefill) (the
-dense 1-bit models outside WebKit: 109 -> 155 tok/s on a repetitive prompt, 1.7B, M1, same
-tokens). With integer decode over a float prefill (WebKit) `promptLookup` is ignored and every
-token comes from the integer kernels. It is not available on the hybrid models.
+dense 1-bit models: 109 -> 155 tok/s on a repetitive prompt, 1.7B, Chrome on an M1, same
+tokens). With integer decode over a float prefill (the fallback when the load-time prefill
+check fails) `promptLookup` is ignored and every token comes from the integer kernels. It is not available on the hybrid models.
 
 There is deliberately no draft-model / two-model mode, and the reason is measured, not
 guessed: speculative decoding pays only when verifying k tokens in one batched pass costs

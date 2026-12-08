@@ -70,11 +70,11 @@ Decode speed per model, in tokens per second:
 
 | MacBook Air M1, 8 GB RAM | Chrome, greedy | Chrome, sampled chat | Safari 27.2, greedy |
 | --- | --- | --- | --- |
-| Bonsai 1.7B | 118 | 116 | 39.5 |
-| Bonsai 4B | 61 | 60 | |
-| Bonsai 8B | 36 | 36 | |
-| Ternary-Bonsai-2 2B | 77 | 75 | 31 |
-| Ternary-Bonsai-2 4B | 36 | 36 | |
+| Bonsai 1.7B | 118 | 116 | 75 |
+| Bonsai 4B | 61 | 60 | 44 |
+| Bonsai 8B | 36 | 36 | 28 |
+| Ternary-Bonsai-2 2B | 77 | 75 | 53 |
+| Ternary-Bonsai-2 4B | 36 | 36 | 26 |
 
 These are measurements on one machine (a MacBook Air M1 with 8 GB of RAM, Chrome 158,
 December 2026), not a leaderboard. The 27B models and the 9B need more memory than that
@@ -92,18 +92,18 @@ On NVIDIA (headless Chrome 158 on Linux / Vulkan, greedy, tok/s; integer decode 
 
 ## Things to know
 
-Decode uses integer arithmetic by default on every model except the 1-bit Bonsai 27B, and
-outside Safari prefill does too. It is about twice as fast as float decode and is measured
+Decode and prefill use integer arithmetic by default on every model except the 1-bit Bonsai
+27B. It is about twice as fast as float decode and is measured
 against it per model
 ([numbers](docs/engine.md#integer-decode-activation-int8-the-default)), but it has three consequences:
 
 - Output can differ from float decode at near ties. `activation: 'f32'` selects float decode.
 - A turn that reuses the KV cache gives the same tokens as prefilling the whole conversation
-  again on the dense 1-bit models in Chrome and Edge, where prefill is integer too. In Safari
-  (float prefill) and on the Ternary-Bonsai-2 models that is not guaranteed. With float decode
-  it always is.
-- The first load on a device takes one to two seconds longer, because the kernel is timed
-  and self-checked once. The result is stored in IndexedDB.
+  again on the dense 1-bit models. On the Ternary-Bonsai-2 models that is not guaranteed.
+  With float decode it always is.
+- The first load on a device takes one to two seconds longer outside Safari, because the
+  kernel is timed and self-checked once (Safari only runs the check). The result is stored in
+  IndexedDB.
 
 ## Using the engine
 
@@ -194,7 +194,7 @@ WebGPU with compute is required (a clear `WebGPUUnavailableError` is thrown othe
 | Browser | Path | Notes |
 | --- | --- | --- |
 | Chrome / Edge (desktop) | subgroups when uniform 32/64, else workgroup fallback | fastest path |
-| Safari 26+ (macOS/iOS) | workgroup fallback (Safari has no subgroups before 27.3) | slower than Chrome on the same Mac |
+| Safari 26+ (macOS/iOS) | workgroup fallback (Safari has no subgroups before 27.3), kernels compiled with their loops written out | about two thirds to three quarters of Chrome's decode speed on the same Mac ([why](docs/engine.md#webkit)) |
 | Firefox | workgroup fallback | WebGPU shipped, but per-dispatch overhead is high; expect low throughput |
 | Android Chrome | device-dependent | works where WebGPU is exposed; VRAM limits apply |
 
