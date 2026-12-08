@@ -54,9 +54,6 @@ export interface TuneRecord {
   checked: boolean
   /** integer prefill passed its check too (absent in records written before it existed: treated as failed, so the check runs again only when the record is rewritten) */
   rows?: boolean
-  /** decode attention as timed here (attention records only: see tuneAttention in engine.ts): the form past a short
-   *  context, and up to how many cached positions the two-kernel short form runs (0: never) */
-  att?: { deep: 'flash' | 'stages'; short: number }
 }
 /** A stored tuning record, or null. Never throws. */
 export async function tuneGet(key: string): Promise<TuneRecord | null> {

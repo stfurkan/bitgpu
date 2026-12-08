@@ -94,10 +94,8 @@ export const attScoresSG = (A: { heads: number; kv_heads: number; head_dim: numb
  *  whether the device lays a workgroup of n subgroups out as the kernel assumes
  *  (probeSubgroupSplit).
  *
- *  Which of the two forms a device runs is a measurement, not a rule (engine.ts times both on
- *  the first load and keeps the result): fewer dispatches win where a dispatch is expensive -
- *  NVIDIA under Vulkan, more so on a large model - and lose on Apple silicon.
- *  globalThis.__ATT_FLASH = true / false forces one; __ATT_FLASH_LN sets the lanes. */
+ *  Whether a device runs it is decided in engine.ts (it wins on NVIDIA and loses on Apple
+ *  silicon); globalThis.__ATT_FLASH_LN sets the lanes. */
 export const attFlash = (A: { heads: number; kv_heads: number; head_dim: number; hybrid?: unknown }, useSG: boolean, sgMax: number, roll: boolean, kv8: boolean, split: (n: number) => boolean): { nsg: number; ln: number } | null => {
   const D4 = A.head_dim / 4,
     G = A.heads / A.kv_heads

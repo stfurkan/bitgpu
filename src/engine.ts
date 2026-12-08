@@ -102,6 +102,8 @@ const SEG_PROBE = 4 // first segment under a time budget: small, so even a slow 
 // of 32 is less evenly filled; with 7 planes the worst projection measured 37.7 dB on the 1.7B
 // gate prompt, under the 38 dB bar. A plane costs no measurable time (the matmul is memory-bound).
 const POP_MB_B1 = 8
+/** NVIDIA: up to how many cached positions a query takes the two-kernel short attention form (see createEngine). */
+const ATT_SHORT_NVIDIA = 1024
 const POP_SELFCHECK_ROWS_COS = 0.9999 // integer prefill vs integer decode steps on the same tokens: the same arithmetic, so 1 up to float summation order
 const POP_SELFCHECK_COS = 0.995 // integer vs float logits at load: 20 dB; measured values are far above, broken kernels far below
 const TOPK_CHUNK = 128 // logits per thread in the top-K scans (topk_scan): short loops, a GPU thread is slow in series
@@ -398,20 +400,24 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   if (useSG && Number.isInteger(sgPer)) for (const n of [sgPer, 2 * sgPer, 4 * sgPer, 8 * sgPer]) if (n > 1 && n * sgMax <= 256) splitOk.set(n, await probeSubgroupSplit(device, sgMax, n))
   const attSG = attScoresSG(A, useSG, sgMax, roll, splitOk.get(sgPer) === true)
   // Decode attention has three forms that give a prefilled row exactly the decode step's
-  // values: a two-kernel one that is the lightest on a short context, the four stages, and the
-  // fused kernel. Which is fastest where depends on the GPU, so the first load on an adapter,
-  // browser and model times them (tuneAttention below) and later loads read the result back:
-  // the form past a short context, and up to how many positions the short form runs.
+  // values: a two-kernel one that is the lightest on a short context (attn1_softmix), the four
+  // stages, and the fused kernel (attn1_flash). Which is fastest where depends on the GPU:
+  //   Apple silicon (M1): the four stages at every context length (the fused kernel is 5-10%
+  //     slower, the short form no faster at 40 positions and slower from there);
+  //   NVIDIA under Vulkan (T4, L4, A100): the short form on a short context (L4, 1.7B, 40
+  //     positions: 270 tok/s against 240 fused and 230 staged), the fused kernel from about
+  //     1000 positions on (4000: 139 against 128 staged and 94 with the short form).
+  // So the choice follows the adapter's vendor, and anything not measured keeps the four
+  // stages. (Timing the forms at load was tried instead: within a second or two the
+  // differences, 5-10% of a step, did not come out reliably on a shared cloud GPU.)
+  // globalThis.__ATT_FLASH (boolean) and __ATT_SHORT (positions) force a choice.
   const attPlan = attFlash(A, useSG, sgMax, roll, kv8, (n) => splitOk.get(n) === true)
   const attHook = globalThis as { __ATT_FLASH?: boolean; __ATT_SHORT?: number }
-  const attForced = attHook.__ATT_FLASH !== undefined || attHook.__ATT_SHORT !== undefined
-  const attKey = attForced ? '' : tuneKey(adapter, `att2|h${A.heads}|kv${A.kv_heads}|d${A.head_dim}|L${A.layers}|H${A.hidden}|i${A.intermediate}|${kv8 ? 'q8' : kv16 ? 'f16' : 'f32'}|${roll ? 'roll' : ''}|${pop ? 'int' : 'float'}`)
-  const attStored = attKey ? (await tuneGet(attKey))?.att : undefined
-  const attTune = attKey !== '' && !(attStored && typeof attStored === 'object')
-  let attFlashOn = !!attPlan && (attForced ? attHook.__ATT_FLASH === true : attStored?.deep === 'flash')
-  let attShortMax = attForced ? (attHook.__ATT_SHORT ?? 0) : (attStored?.short ?? 0)
-  const attFl = attPlan && (attFlashOn || attTune) ? attPlan : null
-  const kernels = planKernels({ A, useSG, sgMax, attSG, attFl, attStages: !attFlashOn || attTune, attShort: attShortMax > 0 || attTune, WG_NS, kv16, kv8, actF16, roll, ternary: fmt.ternary, group: fmt.group, pop })
+  const attNvidia = /nvidia/i.test(info.vendor ?? '')
+  const attFlashOn = !!attPlan && (attHook.__ATT_FLASH ?? attNvidia)
+  const attShortMax = attHook.__ATT_SHORT ?? (attNvidia ? ATT_SHORT_NVIDIA : 0)
+  const attFl = attFlashOn ? attPlan : null
+  const kernels = planKernels({ A, useSG, sgMax, attSG, attFl, attStages: !attFlashOn, attShort: attShortMax > 0, WG_NS, kv16, kv8, actF16, roll, ternary: fmt.ternary, group: fmt.group, pop })
   const { ROWS_MR, ATT, ROPE_K, COPY_KV } = kernels
   // Cold-start overlap, part 2: compilation is not awaited here. It runs while the weights
   // stream into their buffers below, and both are awaited together.
@@ -1893,82 +1899,6 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   // decode matmul input to int8 per 32 values in float instead. `snr: true` also runs, beside
   // every integer matmul, the float kernel on the same unquantized input, and returns each
   // pair's signal-to-noise ratio in dB.
-  // Time the real decode loop (the pipelined greedy steps a turn runs) with each attention form
-  // at two context lengths: 48 positions, and the end of the cache as it is allocated now (no
-  // growth; the cache's contents do not matter for the time). The forms in turn, the faster of
-  // two runs each, a run being about 80 ms of decoding; one to two seconds in all, once per
-  // adapter, browser and model. A model whose step takes over 60 ms is not timed: its
-  // attention is too small a part of the step to matter.
-  //   deep form: the fused kernel if it is 3% faster than the four stages over both lengths (a
-  //     tie keeps the stages, so the choice does not flip between loads);
-  //   short form: only if it is 3% faster than the deep form at 48 positions. Then it runs up
-  //     to 1024 positions if it is still no slower at the deep point, else up to the length
-  //     where the two lines through the measurements meet, rounded down to a power of two.
-  // A choice other than the default (four stages, no short form) is measured a second time and
-  // kept only as far as both measurements agree: a busy moment of the machine must not decide.
-  async function tuneAttention(): Promise<{ deep: 'flash' | 'stages'; short: number }> {
-    const a = await timeAttention()
-    if (a.deep === 'stages' && a.short === 0) return a
-    const b = await timeAttention()
-    return { deep: a.deep === 'flash' && b.deep === 'flash' ? 'flash' : 'stages', short: Math.min(a.short, b.short) }
-  }
-  async function timeAttention(): Promise<{ deep: 'flash' | 'stages'; short: number }> {
-    const tok = 100 % A.vocab
-    const was: [boolean, number] = [attFlashOn, attShortMax]
-    const keep = { deep: was[0] ? ('flash' as const) : ('stages' as const), short: was[1] }
-    // ms per decoded token: one token prefilled at `pos`, then n greedy steps
-    const run = async (pos: number, n: number): Promise<number> => {
-      const r = await generateImpl([tok], pos, n)
-      return r.decodeMs / Math.max(1, r.tokens.length)
-    }
-    try {
-      const NO_LIMIT = 1 << 30
-      const forms: Array<[boolean, number]> = [[false, 0], [false, NO_LIMIT]] // four stages, short
-      if (attFl) forms.push([true, 0]) // fused
-      const N = 16
-      if (kvCapacity < 48 + 2 * N + 2) return keep
-      const at = [47, kvCapacity - N - 2] // the first decoded token sees at[i] + 2 positions
-      const ms = forms.map(() => [Infinity, Infinity])
-      for (let p = 0; p < at.length; p++) {
-        let n = 4
-        for (let round = 0; round < 3; round++) { // round 0 warms the pipelines up and sizes the runs
-          let warm = Infinity
-          for (let f = 0; f < forms.length; f++) {
-            ;[attFlashOn, attShortMax] = forms[f]
-            const t = await run(at[p], n)
-            if (round > 0) ms[f][p] = Math.min(ms[f][p], t)
-            else warm = Math.min(warm, t)
-          }
-          if (round === 0) {
-            if (warm > 60) return keep
-            n = Math.max(4, Math.min(N, Math.ceil(80 / Math.max(1, warm))))
-          }
-        }
-      }
-      const fused = forms.length > 2 && ms[2][0] + ms[2][1] < (ms[0][0] + ms[0][1]) * 0.97
-      const deep = fused ? ms[2] : ms[0]
-      const sh = ms[1]
-      let short = 0
-      if (sh[0] < deep[0] * 0.97) {
-        if (sh[1] <= deep[1]) short = 1024
-        else {
-          const span = at[1] - at[0]
-          const cross = at[0] + 2 + ((deep[0] - sh[0]) * span) / (sh[1] - sh[0] - (deep[1] - deep[0])) // where the two lines meet
-          short = cross >= 64 ? Math.min(512, 2 ** Math.floor(Math.log2(cross))) : 0
-        }
-      }
-      if ((globalThis as { __POP_LOG?: boolean }).__POP_LOG)
-        console.log(`bitgpu: decode step at ${at[0] + 2} / ${at[1] + 2} positions: four stages ${ms[0].map((x) => x.toFixed(2)).join(' / ')} ms, short form ${ms[1].map((x) => x.toFixed(2)).join(' / ')}${forms.length > 2 ? `, fused ${ms[2].map((x) => x.toFixed(2)).join(' / ')}` : ''} -> ${fused ? 'fused' : 'four stages'}, short form up to ${short} positions`)
-      return { deep: fused ? 'flash' : 'stages', short }
-    } catch {
-      return keep
-    } finally {
-      ;[attFlashOn, attShortMax] = was
-      fullHistory = []
-      cacheLen = 0
-    }
-  }
-
   async function debugPrefill(ids: number[]): Promise<Float32Array> {
     fullHistory = []
     cacheLen = 0
@@ -2624,12 +2554,6 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
     cacheLen = 0
     if (popStore) void tuneSet(popKey, { shapes: pop.shapes, checked: popLive(), rows: popLive() && pop.rows === true })
     if ((globalThis as { __POP_LOG?: boolean }).__POP_LOG) console.log(`bitgpu: integer decode self-check cosine ${cos.toFixed(6)}, prefill rows ${cosRows.toFixed(6)}`)
-  }
-  if (attTune) {
-    const t = await tuneAttention()
-    attFlashOn = t.deep === 'flash'
-    attShortMax = t.short
-    void tuneSet(attKey, { shapes: {}, checked: true, att: t })
   }
   return api
 }
