@@ -218,6 +218,7 @@ const VARIANT_CASES = {
   attn1_scores_sg_kv16: { sg: true, params: [['u', KVH], ['u', KVH], ['u', D_], ['u', LTOT], ['f', 1 / Math.sqrt(D_)], ['u', 0], ['u', 0], ['u', 0]], ins: [['f32', KVH * D_], ['t', LTOT * KVH * D_]], outs: [['f32', KVH * LTOT, 'exact']], dispatch: [KVH * Math.ceil(LTOT / 8), 1] },
   // defaults: one subgroup, one lane (needs D_ / 4 == the subgroup size, as the sg cases above)
   attn1_flash_kv16: { sg: true, params: [['u', KVH], ['u', KVH], ['u', D_], ['u', LTOT], ['f', 1 / Math.sqrt(D_)], ['u', 0], ['u', 0], ['u', 0]], ins: [['f32', KVH * D_], ['t', LTOT * KVH * D_], ['t', LTOT * KVH * D_], ['f32', LTOT * (D_ / 2)], ['f32', LTOT * (D_ / 2)]], outs: [['f32', Math.ceil(LTOT / 128) * KVH * (D_ + 4), 'unwritten'], ['f32', KVH * D_, 'exact']], dispatch: [KVH * Math.ceil(LTOT / 128), 1] },
+  attn1_softmix_kv16: { params: [['u', H_], ['u', KVH], ['u', D_], ['u', LTOT], ['u', 0], ['u', 0], ['u', 0], ['u', 0]], ins: [['f32', H_ * LTOT], ['t', LTOT * KVH * D_]], outs: [['f32', H_ * D_, 'exact']], dispatch: [(H_ * D_) / 4, 1] },
   attn1_mix_kv16: { params: [['u', KVH], ['u', KVH], ['u', D_], ['u', LTOT], ['u', 0], ['u', 0], ['u', 0], ['u', 0]], ins: [['f32', KVH * LTOT], ['t', LTOT * KVH * D_]], outs: [['f32', 2 * KVH * D_, 'exact']], dispatch: [KVH, 1] },
   rmsnorm_sg_af16: { sg: true, params: [['u', 3], ['u', K_], ['f', 1e-6], ['u', 0]], ins: [['f32', 3 * K_], ['f32', K_]], outs: [['t', 3 * K_, 'round']], dispatch: [3, 1] },
   matmul_split_sg_af16: { sg: true, params: [['u', K_], ['u', NB], ['u', 40], ['u', 24], ['u', 24], ['u', 88]], ins: [['t', K_], ['u32', 88 * (K_ / 32)], ['f16u32', 88 * NB]], outs: [['f32', 40, 'close'], ['f32', 24, 'close'], ['f32', 24, 'close']], dispatch: [88, 1] },
@@ -465,12 +466,18 @@ const runAttn1 = async ({ src, cases }) => {
     const sfx = q8 ? '_kv8' : ''
     const G = H / KV, D4 = D / 4, LN = Math.max(1, 64 / D4), P = 128
     const pR = mk(src['attention_online_cache' + sfx], { WGD: D })
-    const pFR = mk(src.attn1_flash_reduce, { P })
+    const pFR = mk(src.attn1_flash_reduce, { P }), pSM = mk(src['attn1_softmix' + sfx])
     const pSoft = mk(src.attn1_soft), pM = mk(src['attn1_mix' + sfx], { G, P, D4, LN }), pRed = mk(src.attn1_reduce, { P, LN })
     const grid = (wg) => { const y = Math.ceil(wg / 65535); return [Math.ceil(wg / y), y] }
     // the four stages for S queries (query s = row r0 + s of qBuf, seeing L0 + s positions) into `outB`
     const chain = (pass, pS, sgForm, qBuf, S, r0, L0, outB) => {
       const Lm = L0 + S - 1, chunks = Math.ceil(Lm / P)
+      if (sgForm === 'short') { // row scores, then softmax and value sum in one kernel
+        const sc = sto(S * H * Lm), uS = uni(params(H, KV, D, L0, scale, S, r0)), uM = uni(params2(H, KV, D, L0, S, r0))
+        pass.setPipeline(pS); pass.setBindGroup(0, bind(pS, [uS, qBuf, ...kB, qBuf, qBuf, sc])); pass.dispatchWorkgroups(...grid(Math.ceil((S * Lm * KV) / 64)), 1)
+        pass.setPipeline(pSM); pass.setBindGroup(0, bind(pSM, [uM, sc, ...vB, outB])); pass.dispatchWorkgroups(...grid(S * H * D4), 1)
+        return
+      }
       if (sgForm === 'flash') {
         const part = sto(S * chunks * H * (D4 + 1) * 4), uF = uni(params(H, KV, D, L0, scale, S, r0))
         pass.setPipeline(pS); pass.setBindGroup(0, bind(pS, q8 ? [uF, qBuf, ...kB, ...vB, part, outB] : [uF, qBuf, ...kB, ...vB, qBuf, qBuf, part, outB]))
@@ -487,6 +494,7 @@ const runAttn1 = async ({ src, cases }) => {
       pass.setPipeline(pRed); pass.setBindGroup(0, bind(pRed, [uM, part, sum, outB])); pass.dispatchWorkgroups(...grid(Math.ceil((S * H * D4) / 64)), 1)
     }
     const forms = [['', mk(src['attn1_scores' + sfx], { G }), false]]
+    forms.push(['short ', mk(src['attn1_scores' + sfx], { G }), 'short'])
     if (sgSize && D4 % sgSize === 0 && D4 / sgSize <= 4 && G <= 8) forms.push(['sg ', mk(src['attn1_scores_sg' + sfx], { SG: sgSize, G, PC: 8, NSG: D4 / sgSize }), true])
     if (sgSize && D4 % sgSize === 0 && D4 / sgSize <= 4 && G <= 8) { forms.push(['flash ', mk(src['attn1_flash' + sfx], { SG: sgSize, NSG: D4 / sgSize, G, P }), 'flash']); const ln = 128 / D4; if (ln > 1 && 4 * (D4 / sgSize) * P * G + 16 * 128 * G + 512 <= 16384) forms.push(['flashL', mk(src['attn1_flash' + sfx], { SG: sgSize, NSG: D4 / sgSize, LN: ln, G, P }), 'flash']) }
     const enc = device.createCommandEncoder()
@@ -556,7 +564,7 @@ console.log('\ndecode attention (attn1 scores, soft, mix, reduce) vs the online 
   page.on('console', (m) => { if (m.type() === 'error') console.log('  [page error]', m.text()) })
   await page.goto(`http://127.0.0.1:${port}/`)
   await page.waitForFunction(() => !!navigator.gpu, { timeout: 10000 })
-  const src = Object.fromEntries(['attn1_scores', 'attn1_scores_sg', 'attn1_soft', 'attn1_mix', 'attn1_reduce', 'attn1_scores_kv8', 'attn1_scores_sg_kv8', 'attn1_mix_kv8', 'attn1_flash', 'attn1_flash_kv8', 'attn1_flash_reduce', 'attention_online_cache', 'attention_online_cache_kv8'].map((n) => [n, readFileSync(join(REPO, 'shaders', `${n}.wgsl`), 'utf8')]))
+  const src = Object.fromEntries(['attn1_scores', 'attn1_scores_sg', 'attn1_soft', 'attn1_mix', 'attn1_reduce', 'attn1_scores_kv8', 'attn1_scores_sg_kv8', 'attn1_mix_kv8', 'attn1_flash', 'attn1_flash_kv8', 'attn1_flash_reduce', 'attn1_softmix', 'attn1_softmix_kv8', 'attention_online_cache', 'attention_online_cache_kv8'].map((n) => [n, readFileSync(join(REPO, 'shaders', `${n}.wgsl`), 'utf8')]))
   const cases = []
   let seed = 11
   for (const q8 of [false, true]) for (const [H, KV, D, L] of [[8, 2, 256, 1], [8, 2, 256, 37], [8, 2, 256, 430], [16, 4, 256, 1500], [4, 2, 128, 65], [16, 8, 128, 130], [16, 8, 128, 200], [16, 8, 128, 300]]) cases.push({ name: `${q8 ? 'q8 ' : 'f32'} H=${H} KV=${KV} D=${D} L=${L}`, H, KV, D, L, q8, seed: seed++ })

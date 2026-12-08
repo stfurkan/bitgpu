@@ -25,6 +25,8 @@ export interface OpsEnv {
   attFl: { nsg: number; ln: number } | null
   /** whether a step's attention runs the fused kernel right now (the engine switches it while it times the two forms) */
   attFlashOn: () => boolean
+  /** up to how many cached positions a query takes the two-kernel short form (0: never) */
+  attShort: () => number
   kv8: boolean
   roll: boolean
   COPY_KV: string
@@ -391,6 +393,7 @@ export function createOps(env: OpsEnv) {
   const ATT_LN = attLanes(Dh)
   const attSG = env.attSG
   let attScores: GPUBuffer | null = null
+  let attScoresS: GPUBuffer | null = null
   let attPart: GPUBuffer | null = null
   let attSum: GPUBuffer | null = null
   const grow = (b: GPUBuffer | null, need: number, min: number): GPUBuffer => {
@@ -412,6 +415,39 @@ export function createOps(env: OpsEnv) {
     // positions to size the scratch for: a decode step, the cache's whole capacity
     const capRows = Math.floor(Vc[li].size / (KV * Dh * (kv8 ? 1 : COPY_KV === 'copy_kv16' ? 2 : 4)))
     const Lsz = (Lm: number): number => (S === 1 ? Math.max(Lm, capRows) : Lm)
+    // Queries that see at most attShort() positions take the short form: scores by key row, then
+    // softmax and value sum in one kernel (attn1_softmix). Which form a query takes depends only
+    // on its own position count, so a prefilled row still gets the decode step's values.
+    const nShort = Math.max(0, Math.min(S, env.attShort() - L + 1))
+    const go1 = (name: string, wg: number): void => {
+      const [x, y] = rt.grid2d(wg)
+      const full = isFull(name)
+      pass.dispatchWorkgroups(full ? x : 1, full ? y : 1, 1)
+    }
+    if (nShort > 0) {
+      const kR = `attn1_scores${sfx}`,
+        kX = `attn1_softmix${sfx}`
+      const groupS = (r0: number): number => {
+        let n = nShort - r0
+        while (n > 1 && n * H * (L + r0 + n - 1) * 4 > ATT_ROWS_BYTES) n = Math.ceil(n / 2)
+        return n
+      }
+      let need = 0
+      for (let r0 = 0; r0 < nShort; r0 += groupS(r0)) need = Math.max(need, groupS(r0) * H * Lsz(L + r0 + groupS(r0) - 1) * 4)
+      attScoresS = grow(attScoresS, need, H * 1024 * 4) // its own buffer: the staged form may regrow attScores in this same encoder
+      const sc = attScoresS
+      for (let r0 = 0; r0 < nShort; ) {
+        const n = groupS(r0)
+        const L0 = L + r0,
+          Lm = L0 + n - 1
+        setup(pass, kR, [['u', H], ['u', KV], ['u', Dh], ['u', L0], ['f', 1 / Math.sqrt(Dh)], ['u', n], ['u', r0], ['u', 0]], kv8 ? [qr, Kc[li], Ksc[li], ...tabs] : [qr, Kc[li], ...tabs], [sc])
+        go1(kR, Math.ceil((n * Lm * KV) / 64))
+        setup(pass, kX, [['u', H], ['u', KV], ['u', Dh], ['u', L0], ['u', n], ['u', r0], ['u', 0], ['u', 0]], kv8 ? [sc, Vc[li], Vsc[li]] : [sc, Vc[li]], [att])
+        go1(kX, (n * H * Dh) / 4)
+        r0 += n
+      }
+      if (nShort === S) return
+    }
     if (env.attFl && env.attFlashOn()) {
       // the fused kernel: one dispatch, and a second where a query sees more than ATT_P positions
       const kF = `attn1_flash${sfx}`
@@ -423,9 +459,9 @@ export function createOps(env: OpsEnv) {
         return n
       }
       let need = 0
-      for (let r0 = 0; r0 < S; r0 += group(r0)) need = Math.max(need, bytes(group(r0), r0, true))
+      for (let r0 = nShort; r0 < S; r0 += group(r0)) need = Math.max(need, bytes(group(r0), r0, true))
       attPart = grow(attPart, need, 8 * H * W * 16)
-      for (let r0 = 0; r0 < S; ) {
+      for (let r0 = nShort; r0 < S; ) {
         const n = group(r0)
         const L0 = L + r0,
           Lm = L0 + n - 1,
@@ -454,7 +490,7 @@ export function createOps(env: OpsEnv) {
       return n
     }
     const needs = [0, 0, 0]
-    for (let r0 = 0; r0 < S; r0 += group(r0)) {
+    for (let r0 = nShort; r0 < S; r0 += group(r0)) {
       const n = group(r0)
       const [bs, bp] = perRow(n, r0, true)
       needs[0] = Math.max(needs[0], n * bs)
@@ -464,7 +500,7 @@ export function createOps(env: OpsEnv) {
     attScores = grow(attScores, needs[0], H * 1024 * 4)
     attPart = grow(attPart, needs[1], 8 * ATT_LN * H * Dh * 4)
     attSum = grow(attSum, needs[2], 256 * H * 4)
-    for (let r0 = 0; r0 < S; ) {
+    for (let r0 = nShort; r0 < S; ) {
       const n = group(r0)
       const L0 = L + r0,
         Lm = L0 + n - 1,

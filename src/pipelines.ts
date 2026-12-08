@@ -24,8 +24,10 @@ export interface KernelCfg {
   sgMax: number
   attSG: number
   attFl: { nsg: number; ln: number } | null
-  /** compile the four attention stages (false: only the fused kernel runs here) */
+  /** compile the four attention stages (false: only the fused kernel runs past a short context) */
   attStages: boolean
+  /** compile the two-kernel short-context form (attn1_scores + attn1_softmix) */
+  attShort: boolean
   /** workgroup size of the no-subgroup reduction kernels */
   WG_NS: number
   kv16: boolean
@@ -153,7 +155,7 @@ export type KernelSpec = [name: string, constants?: Record<string, number>, as?:
 
 /** The pipelines to compile for this configuration, and the kernel names that depend on it. */
 export function planKernels(cfg: KernelCfg) {
-  const { A, useSG, sgMax, WG_NS, kv16, kv8, actF16, roll, ternary, group, pop, attSG, attFl, attStages } = cfg
+  const { A, useSG, sgMax, WG_NS, kv16, kv8, actF16, roll, ternary, group, pop, attSG, attFl, attStages, attShort } = cfg
   const ROWS_MR = 4 // output rows per workgroup in the multi-row GEMV
   const specs: KernelSpec[] = [...WGSLS.map((n): [string] => [n]), ['matmul_split_tiled'], ['matmul_resid_tiled'], ['argmax_chunks'], ['argmax_pick'], ['embed_gather'], ['embed_gather_batch'], ['sampler_penalty'], ['argmax_masked'], ['topk_scan'], ['topk_merge'], ['logsumexp'], ['sampler_sigma'], ['sampler_draw'], ['sampler_penalty_set'], ['quant32']]
   if (useSG) {
@@ -225,9 +227,11 @@ export function planKernels(cfg: KernelCfg) {
       D4 = A.head_dim / 4,
       LN = attLanes(A.head_dim)
     if (attFl) specs.push([`attn1_flash${sfx}`, { SG: sgMax, NSG: attFl.nsg, LN: attFl.ln, G, P: ATT_P, ...(kv8 ? {} : { ROLL: roll && !A.hybrid ? 1 : 0 }) }], ['attn1_flash_reduce', { P: ATT_P }])
+    // the thread-per-row scores kernel: the short form's, and the four stages' where the subgroup one cannot run
+    if (attShort || (attStages && !attSG)) specs.push([`attn1_scores${sfx}`, { ROLL: roll && !A.hybrid ? 1 : 0, G }])
+    if (attShort) specs.push([`attn1_softmix${sfx}`])
     if (attStages) {
       if (attSG) specs.push([`attn1_scores_sg${sfx}`, { SG: sgMax, G, PC: ATT_PC, NSG: attSG }])
-      else specs.push([`attn1_scores${sfx}`, { ROLL: roll && !A.hybrid ? 1 : 0, G }])
       specs.push(['attn1_soft'], [`attn1_mix${sfx}`, { G, P: ATT_P, D4, LN }], ['attn1_reduce', { P: ATT_P, LN }])
     }
   }
