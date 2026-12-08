@@ -640,7 +640,8 @@
       // reuse == cold prefill) plus loose token agreement vs f32 (the known-good prefix bar). It
       // needs shader-f16 AND the subgroup path, so it is skipped on the nosg fallback (falls back to f32).
       const nosgA = new URLSearchParams(location.search).get('nosg') === '1';
-      if (!FAST && hasF16 && !nosgA) {
+      const sgA = engine.capabilities.useSubgroups; // false in Safari before 27.3 as well as under ?nosg=1
+      if (!FAST && hasF16 && !nosgA && sgA) {
         log('\nf16 activation-compute checks (second engine, activation: f16)...');
         const eA = await mkEngine({ modelUrl: MODEL_DIR, activation: 'f16' });
         const capOkA = eA.capabilities.activation === 'f16';
@@ -676,7 +677,7 @@
         ok = ok && snOkA;
         log(`  ${snOkA ? '[PASS]' : '[FAIL]'} af16 snapshot save/restore round trip (continuation exact)`);
         eA.dispose();
-      } else if (!FAST) log('\nf16 activation-compute checks SKIPPED (' + (nosgA ? 'nosg fallback' : 'no shader-f16') + ')');
+      } else if (!FAST) log('\nf16 activation-compute checks SKIPPED (' + (nosgA ? 'nosg fallback' : !sgA && hasF16 ? 'no subgroups' : 'no shader-f16') + ')');
 
       // 8c) Integer decode (activation: 'int8', the default on the 1-bit dense models): activations
       // as bit planes, AND + popcount matmuls, for decode and (not on WebKit) prefill; forward() stays float. It
