@@ -24,6 +24,8 @@ export interface KernelCfg {
   sgMax: number
   attSG: number
   attFl: { nsg: number; ln: number } | null
+  /** compile the four attention stages (false: only the fused kernel runs here) */
+  attStages: boolean
   /** workgroup size of the no-subgroup reduction kernels */
   WG_NS: number
   kv16: boolean
@@ -84,17 +86,20 @@ export const attScoresSG = (A: { heads: number; kv_heads: number; head_dim: numb
 }
 /** The fused decode attention (attn1_flash: scores, softmax and value sum in one dispatch, a
  *  second only past ATT_P positions): subgroups per position lane and position lanes, or null
- *  for the four stages. Same conditions as attScoresSG, except that it has the rolling-window
- *  form for the f32 / f16 cache (not for q8: one binding too many). The lanes fill a workgroup
- *  of 128 threads where the kernel's workgroup memory allows; `split(n)` says whether the
- *  device lays a workgroup of n subgroups out as the kernel assumes (probeSubgroupSplit).
+ *  where only the four stages can run. Same conditions as attScoresSG, except that it has the
+ *  rolling-window form for the f32 / f16 cache (not for q8: one binding too many). The lanes
+ *  fill a workgroup of 128 threads where the kernel's workgroup memory allows; `split(n)` says
+ *  whether the device lays a workgroup of n subgroups out as the kernel assumes
+ *  (probeSubgroupSplit).
  *
- *  globalThis.__ATT_FLASH = false: the four stages always; __ATT_FLASH_LN: the lanes. */
+ *  Which of the two forms a device runs is a measurement, not a rule (engine.ts times both on
+ *  the first load and keeps the result): fewer dispatches win where a dispatch is expensive -
+ *  NVIDIA under Vulkan, more so on a large model - and lose on Apple silicon.
+ *  globalThis.__ATT_FLASH = true / false forces one; __ATT_FLASH_LN sets the lanes. */
 export const attFlash = (A: { heads: number; kv_heads: number; head_dim: number; hybrid?: unknown }, useSG: boolean, sgMax: number, roll: boolean, kv8: boolean, split: (n: number) => boolean): { nsg: number; ln: number } | null => {
   const D4 = A.head_dim / 4,
     G = A.heads / A.kv_heads
-  const hook = globalThis as { __ATT_FLASH?: boolean; __ATT_FLASH_LN?: number }
-  if (hook.__ATT_FLASH === false) return null
+  const hook = globalThis as { __ATT_FLASH_LN?: number }
   if (!(useSG && sgMax > 0 && D4 % sgMax === 0 && G <= 8) || (roll && !A.hybrid && kv8)) return null
   const nsg = D4 / sgMax
   const fits = (ln: number): boolean => D4 * ln <= 256 && 4 * nsg * ATT_P * G + 16 * D4 * ln * G + 4 * D4 * ln <= 16384 && (nsg * ln === 1 || split(nsg * ln))
@@ -148,7 +153,7 @@ export type KernelSpec = [name: string, constants?: Record<string, number>, as?:
 
 /** The pipelines to compile for this configuration, and the kernel names that depend on it. */
 export function planKernels(cfg: KernelCfg) {
-  const { A, useSG, sgMax, WG_NS, kv16, kv8, actF16, roll, ternary, group, pop, attSG, attFl } = cfg
+  const { A, useSG, sgMax, WG_NS, kv16, kv8, actF16, roll, ternary, group, pop, attSG, attFl, attStages } = cfg
   const ROWS_MR = 4 // output rows per workgroup in the multi-row GEMV
   const specs: KernelSpec[] = [...WGSLS.map((n): [string] => [n]), ['matmul_split_tiled'], ['matmul_resid_tiled'], ['argmax_chunks'], ['argmax_pick'], ['embed_gather'], ['embed_gather_batch'], ['sampler_penalty'], ['argmax_masked'], ['topk_scan'], ['topk_merge'], ['logsumexp'], ['sampler_sigma'], ['sampler_draw'], ['sampler_penalty_set'], ['quant32']]
   if (useSG) {
@@ -220,9 +225,11 @@ export function planKernels(cfg: KernelCfg) {
       D4 = A.head_dim / 4,
       LN = attLanes(A.head_dim)
     if (attFl) specs.push([`attn1_flash${sfx}`, { SG: sgMax, NSG: attFl.nsg, LN: attFl.ln, G, P: ATT_P, ...(kv8 ? {} : { ROLL: roll && !A.hybrid ? 1 : 0 }) }], ['attn1_flash_reduce', { P: ATT_P }])
-    if (attSG) specs.push([`attn1_scores_sg${sfx}`, { SG: sgMax, G, PC: ATT_PC, NSG: attSG }])
-    else specs.push([`attn1_scores${sfx}`, { ROLL: roll && !A.hybrid ? 1 : 0, G }])
-    specs.push(['attn1_soft'], [`attn1_mix${sfx}`, { G, P: ATT_P, D4, LN }], ['attn1_reduce', { P: ATT_P, LN }])
+    if (attStages) {
+      if (attSG) specs.push([`attn1_scores_sg${sfx}`, { SG: sgMax, G, PC: ATT_PC, NSG: attSG }])
+      else specs.push([`attn1_scores${sfx}`, { ROLL: roll && !A.hybrid ? 1 : 0, G }])
+      specs.push(['attn1_soft'], [`attn1_mix${sfx}`, { G, P: ATT_P, D4, LN }], ['attn1_reduce', { P: ATT_P, LN }])
+    }
   }
   // short-segment prefill GEMMs: the multi-row scalar kernels at 4 and 8 rows per thread
   for (const n of ['matmul_split_mr', 'matmul_resid_mr']) for (const rows of [4, 8]) specs.push([n, { ROWS: rows }, `${n}${rows}`])

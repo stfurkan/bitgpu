@@ -397,8 +397,17 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   const splitOk = new Map<number, boolean>()
   if (useSG && Number.isInteger(sgPer)) for (const n of [sgPer, 2 * sgPer, 4 * sgPer, 8 * sgPer]) if (n > 1 && n * sgMax <= 256) splitOk.set(n, await probeSubgroupSplit(device, sgMax, n))
   const attSG = attScoresSG(A, useSG, sgMax, roll, splitOk.get(sgPer) === true)
-  const attFl = attFlash(A, useSG, sgMax, roll, kv8, (n) => splitOk.get(n) === true)
-  const kernels = planKernels({ A, useSG, sgMax, attSG, attFl, WG_NS, kv16, kv8, actF16, roll, ternary: fmt.ternary, group: fmt.group, pop })
+  // The fused attention kernel or the four stages: whichever timed faster on this adapter,
+  // browser and model (tuneAttention below, on the first load; then read back). Both give a
+  // prefilled row exactly the decode step's values, so this is a speed choice only.
+  const attPlan = attFlash(A, useSG, sgMax, roll, kv8, (n) => splitOk.get(n) === true)
+  const attForce = (globalThis as { __ATT_FLASH?: boolean }).__ATT_FLASH
+  const attKey = attPlan && attForce === undefined ? tuneKey(adapter, `att|h${A.heads}|kv${A.kv_heads}|d${A.head_dim}|L${A.layers}|H${A.hidden}|i${A.intermediate}|${kv8 ? 'q8' : kv16 ? 'f16' : 'f32'}|${roll ? 'roll' : ''}|${pop ? 'int' : 'float'}`) : ''
+  const attStored = attKey ? (await tuneGet(attKey))?.att : undefined
+  const attTune = attKey !== '' && attStored === undefined
+  let attFlashOn = !!attPlan && (attForce === true || attStored === 'flash')
+  const attFl = attPlan && (attFlashOn || attTune) ? attPlan : null
+  const kernels = planKernels({ A, useSG, sgMax, attSG, attFl, attStages: !attFlashOn || attTune, WG_NS, kv16, kv8, actF16, roll, ternary: fmt.ternary, group: fmt.group, pop })
   const { ROWS_MR, ATT, ROPE_K, COPY_KV } = kernels
   // Cold-start overlap, part 2: compilation is not awaited here. It runs while the weights
   // stream into their buffers below, and both are awaited together.
@@ -586,7 +595,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   }
   // The model ops and the layer runner for this architecture (src/ops.ts, src/layers/).
   const kv: KvCache = { Kc, Vc, Ksc, Vsc }
-  const ops = createOps({ device, A, W, rt, kv, useSG, attSG, attFl, kv8, roll, COPY_KV, ROWS_MR, prefillTiling: opts.prefillTiling, rollCosT, rollSinT, hadamardSigns, pop, dummy, dummy2 })
+  const ops = createOps({ device, A, W, rt, kv, useSG, attSG, attFl, attFlashOn: () => attFlashOn, kv8, roll, COPY_KV, ROWS_MR, prefillTiling: opts.prefillTiling, rollCosT, rollSinT, hadamardSigns, pop, dummy, dummy2 })
   const { rms, lmHead } = ops
   const layerEnv: LayerEnv = { device, A, W, rt, ops, kv, useSG, kv8, roll, actF16, ATT, ROPE_K, ROWS_MR, ROPE_D, rollOnes, rollZeros, pop, dummy, dummy2 }
   const hybrid = A.hybrid ? createHybridLayer(layerEnv) : null
@@ -1880,6 +1889,57 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   // decode matmul input to int8 per 32 values in float instead. `snr: true` also runs, beside
   // every integer matmul, the float kernel on the same unquantized input, and returns each
   // pair's signal-to-noise ratio in dB.
+  // Time whole decode steps with each attention form, on a short context and at the end of the
+  // cache as it is allocated now (no growth; the cache's contents do not matter for the time),
+  // and say whether the fused kernel is faster. It must win by 3% of the step: a tie keeps the
+  // four stages, so the choice does not flip between loads. Wall-clock around
+  // onSubmittedWorkDone, as tunePop: no adapter feature needed. 52 decode steps, once
+  // per adapter, browser and model.
+  async function tuneAttention(): Promise<boolean> {
+    const tok = 100 % A.vocab
+    const was = attFlashOn
+    const run = async (pos: number, n: number): Promise<number> => {
+      rt.transients = []
+      try {
+        const enc = device.createCommandEncoder()
+        for (let i = 0; i < n; i++) stack(enc, embedBatch(enc, [tok]), 1, pos)
+        const t0 = performance.now()
+        device.queue.submit([enc.finish()])
+        await device.queue.onSubmittedWorkDone()
+        return (performance.now() - t0) / n
+      } finally {
+        flushTransients()
+        rt.transients = null
+      }
+    }
+    try {
+      const at = [Math.min(47, kvCapacity - 1), kvCapacity - 1]
+      const ms = [0, 0]
+      for (const pos of at) {
+        const best = [Infinity, Infinity]
+        // the two forms in turn, the fastest of three runs each: a slow moment of the machine
+        // must not decide (round 0 warms the pipelines up)
+        for (let round = 0; round < 4; round++) {
+          for (const form of [0, 1]) {
+            attFlashOn = form === 1
+            const t = await run(pos, round === 0 ? 1 : 4)
+            if (round > 0) best[form] = Math.min(best[form], t)
+          }
+        }
+        ms[0] += best[0]
+        ms[1] += best[1]
+      }
+      if ((globalThis as { __POP_LOG?: boolean }).__POP_LOG) console.log(`bitgpu: decode step with the four attention stages ${ms[0].toFixed(2)} ms, fused ${ms[1].toFixed(2)} ms (sum of ${at.join(' and ')} positions)`)
+      return ms[1] < ms[0] * 0.97
+    } catch {
+      return was
+    } finally {
+      attFlashOn = was
+      fullHistory = []
+      cacheLen = 0
+    }
+  }
+
   async function debugPrefill(ids: number[]): Promise<Float32Array> {
     fullHistory = []
     cacheLen = 0
@@ -2460,7 +2520,9 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
     debugSampler: serialize(debugSampler),
     debugStep: serialize(debugStep),
     debugPrefill: serialize(debugPrefill),
-    attScores: attFl ? `flash${attFl.nsg}x${attFl.ln}` : attSG ? `sg${attSG}` : 'rows',
+    get attScores(): string {
+      return attFl && attFlashOn ? `flash${attFl.nsg}x${attFl.ln}` : attSG ? `sg${attSG}` : 'rows'
+    },
     get popPrefill(): boolean {
       return popLive() && pop!.rows === true
     },
@@ -2533,6 +2595,10 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
     cacheLen = 0
     if (popStore) void tuneSet(popKey, { shapes: pop.shapes, checked: popLive(), rows: popLive() && pop.rows === true })
     if ((globalThis as { __POP_LOG?: boolean }).__POP_LOG) console.log(`bitgpu: integer decode self-check cosine ${cos.toFixed(6)}, prefill rows ${cosRows.toFixed(6)}`)
+  }
+  if (attTune && attFl) {
+    attFlashOn = await tuneAttention()
+    void tuneSet(attKey, { shapes: {}, checked: true, att: attFlashOn ? 'flash' : 'stages' })
   }
   return api
 }

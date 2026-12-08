@@ -23,6 +23,8 @@ export interface OpsEnv {
   /** the adapter's uniform subgroup size (meaningful when useSG) */
   attSG: number
   attFl: { nsg: number; ln: number } | null
+  /** whether a step's attention runs the fused kernel right now (the engine switches it while it times the two forms) */
+  attFlashOn: () => boolean
   kv8: boolean
   roll: boolean
   COPY_KV: string
@@ -404,7 +406,7 @@ export function createOps(env: OpsEnv) {
       const Lm = L + r0 + n - 1
       return [H * Lm * 4, Math.ceil(Lm / ATT_P) * ATT_LN * H * Dh * 4] // scores, partial sums: bytes per query
     }
-    if (env.attFl) {
+    if (env.attFl && env.attFlashOn()) {
       // the fused kernel: one dispatch, and a second where a query sees more than ATT_P positions
       const kF = `attn1_flash${sfx}`
       const W = Dh / 4 + 1
