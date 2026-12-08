@@ -259,13 +259,12 @@ that use `noRepeatNgramSize`, `penaltyLastN`, DRY, `topNSigma`, `logprobs` or a
 `candidateFilter` (JSON, tools, thinking budgets in `bitgpu/chat`), or a `topK` outside
 1..256, keep the per-step CPU draw.
 
-#### On NVIDIA (0.23 and 0.24)
+#### On NVIDIA, and the three forms of decode attention
 
-Measured on a Tesla T4 and an A100 (headless Chrome 158 on Linux / Vulkan, driver 580, shared
-cloud VMs; single runs on the T4 vary by 10 to 20%). On both cards the kernel tests and the
-full gate of all six models pass, including prefilled rows against decode steps bit for bit
-on the dense 1-bit models and every GPU-draw check. Neither card has `shader-f16`, so `'f16'`
-runs as `'f32'`.
+Measured on a Tesla T4, an L4 and an A100 (headless Chrome 158 on Linux / Vulkan, driver 580,
+shared cloud VMs). The kernel tests and the model gates pass on all three, including
+prefilled rows against decode steps bit for bit on the dense 1-bit models and every GPU-draw
+check. None of the cards has `shader-f16`, so `'f16'` runs as `'f32'`.
 
 Integer prefill against float prefill (0.23), milliseconds:
 
@@ -275,35 +274,43 @@ Integer prefill against float prefill (0.23), milliseconds:
 | 156 | 576 -> 148 | 2804 -> 1062 | 672 -> 231 | 204 -> 54 | 747 -> 176 | 221 -> 98 |
 | 512 | 2003 -> 523 | | 1971 -> 778 | 558 -> 160 | | 555 -> 296 |
 
-Sampled chat (temperature, top-k, top-p, repetition penalty), tokens per second, 0.23 -> 0.24,
-best of three, interleaved runs:
+0.24.0 made greedy decode slower on these cards on a short context (L4, Bonsai 1.7B: 300
+tok/s on 0.23, 250 on 0.24.0; 10 to 20% on the A100) while it made it faster deep into a
+conversation. The four attention stages of 0.24 are the fastest form on Apple silicon at
+every context length, but on NVIDIA a short context is served best by the two light kernels
+0.23 used, and a long one by a fused kernel. Since 0.24.1 the engine has all three, each
+giving a prefilled row exactly the decode step's values, and picks by the adapter's vendor:
 
-| | T4 | A100 |
+| form | kernels per layer | used |
 | --- | --- | --- |
-| Bonsai 1.7B | 112-138 -> 134-209 | 140 -> 205 |
-| Bonsai 8B | 59-69 -> 61-76 | 98 -> 123 |
-| Ternary-Bonsai-2 2B | 111-119 -> 153-170 | 139 -> 230 |
+| four stages (`attn1_scores`, `_soft`, `_mix`, `_reduce`) | 4 | everywhere but NVIDIA |
+| short form (`attn1_scores`, `attn1_softmix`) | 2 | NVIDIA, queries that see up to 1024 positions |
+| fused (`attn1_flash`, then `attn1_flash_reduce` past 128 positions) | 1 or 2 | NVIDIA, beyond 1024 positions |
 
-The GPU draw picked the CPU draw's tokens in 48 of 48 seeded runs on the 1.7B and in 48 of 48
-on the 2B, on both cards.
+Which form a query takes depends only on how many positions it sees, so a prefill segment
+that straddles 1024 positions still leaves what the decode steps would. Greedy decode on the
+L4 by context depth, tokens per second (best of four runs per cell, two interleaved rounds):
 
-**Greedy decode is where these cards differ from the M1.** The four attention kernels are
-three more dispatches per layer than the one kernel they replace, and on NVIDIA a dispatch
-costs more than on Apple silicon while the old kernel's work was cheaper. On the T4 the new
-attention still wins deep into a conversation and loses a little at the start; on the A100
-it loses at every depth measured:
+| tokens of context | 1.7B: 0.23 | 0.24.0 | 0.24.1 | 8B: 0.23 | 0.24.0 | 0.24.1 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 40 | 270 | 230 | 275 | 117 | 103 | 116 |
+| 1000 | 210 | 205 | 218 | 98 | 95 | 97 |
+| 2000 | 154 | 175 | 186 | 77 | 85 | 89 |
+| 4000 | 94 | 128 | 136 | 51 | 67 | 72 |
 
-| greedy tok/s, 0.23 -> 0.24 | 60 tokens of context | 2000 | 4000 |
-| --- | --- | --- | --- |
-| 1.7B, T4 | about 220 -> 200 | 111 -> 135 | 70 -> 106 (`'q8'`: 60 -> 120) |
-| 8B, T4 | within the spread | 41 -> 58 | |
-| 1.7B, A100 | 268 -> 210 | 207 -> 177 | 163 -> 136 (one run) |
-| 8B, A100 | 154 -> 125 | 121 -> 108 | |
-| Ternary-Bonsai-2 2B, A100 | 257 -> 240 | | |
+With `kvCache: 'q8'` the 1.7B runs at 195 tok/s at 4000 tokens (0.23: 116, 0.24.0: 176) and
+the 8B at 88 (43, 82). The Ternary-Bonsai-2 2B, with few attention layers, is back at its
+0.23 speed on a short context (about 220 tok/s; 0.24.0: 205) and unchanged deep (195 at 4000).
+Sampled chat (temperature, top-k, top-p, repetition penalty) on the L4: 290 tok/s on the 1.7B
+(0.23: 168), 115 on the 8B (82), 223 on the 2B (141), each level with greedy. The GPU draw
+picked the CPU draw's tokens in 48 of 48 seeded runs on the 1.7B and on the 2B (T4, A100).
 
-So on a fast NVIDIA card 0.24 is faster for sampled chat and slower for greedy decode than
-0.23, by 10 to 20%. A 4000-token prompt on the 1.7B prefills in 10 s instead of 30 s on the
-T4 and in 2 s instead of 3.3 s on the A100.
+On the M1 the fused kernel is 5 to 10% slower than the four stages (1.7B, 4000 tokens: 50
+against 54 tok/s) and the short form no faster at 40 positions and slower from there, which
+is why Apple silicon keeps the four stages. Timing the forms at load, as the integer kernel
+shapes are, was tried and dropped: the differences are 5 to 10% of a decode step, and within
+a second or two they did not come out reliably on a shared cloud GPU. NVIDIA under D3D12
+(Windows) and other vendors have not been measured; other vendors keep the four stages.
 
 The same quality gate, on the real integer kernels (20,440 teacher-forced positions, then tasks):
 
