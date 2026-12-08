@@ -1895,8 +1895,8 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   // pair's signal-to-noise ratio in dB.
   // Time whole decode steps with each attention form at two context lengths - 48 positions and
   // the end of the cache as it is allocated now (no growth; the cache's contents do not matter
-  // for the time) - the forms in turn, the fastest of three runs each. Wall-clock around
-  // onSubmittedWorkDone, as tunePop: no adapter feature needed. About 80 decode steps, once per
+  // for the time) - the forms in turn, the faster of two runs each. Wall-clock around
+  // onSubmittedWorkDone, as tunePop: no adapter feature needed. One to two seconds, once per
   // adapter, browser and model.
   //   deep form: the fused kernel if it is 3% faster than the four stages over both lengths (a
   //     tie keeps the stages, so the choice does not flip between loads);
@@ -1936,12 +1936,18 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
       const at = [Math.min(47, kvCapacity - 1), kvCapacity - 1]
       const ms = forms.map(() => [Infinity, Infinity])
       for (let p = 0; p < at.length; p++) {
-        for (let round = 0; round < 4; round++) { // round 0 warms the pipelines up
+        // round 0 warms the pipelines up and sizes the runs: about 100 ms of GPU work each, so
+        // that the wait for onSubmittedWorkDone (several ms on some platforms) does not decide
+        let n = 2
+        for (let round = 0; round < 3; round++) {
+          let warm = Infinity
           for (let f = 0; f < forms.length; f++) {
             ;[attFlashOn, attShortMax] = forms[f]
-            const t = await run(at[p], round === 0 ? 1 : 4)
+            const t = await run(at[p], n)
             if (round > 0) ms[f][p] = Math.min(ms[f][p], t)
+            else warm = Math.min(warm, t)
           }
+          if (round === 0) n = Math.max(4, Math.min(32, Math.ceil(100 / Math.max(1, warm))))
         }
       }
       const fused = forms.length > 2 && ms[2][0] + ms[2][1] < (ms[0][0] + ms[0][1]) * 0.97
