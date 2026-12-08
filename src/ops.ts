@@ -376,8 +376,11 @@ export function createOps(env: OpsEnv) {
   // For every cache mode: f32, f16, q8, and the rolling window, whose unroped keys the scores
   // kernel rotates at read. The scratch buffers (scores [S, H, positions], the partial sums and
   // the weight sums) are shared by every layer (their dispatches run in order) and regrown by
-  // doubling as the context grows: the decode pool rebuilds a bind group when a bound buffer
-  // changes, and a destroyed buffer lives on until the submitted work that uses it is done.
+  // doubling; the decode pool rebuilds a bind group when a bound buffer changes. A buffer must
+  // not be replaced while an encoder that uses it is still open - a destroyed buffer survives
+  // submitted work, not a submit to come, and decode steps are encoded several per submit - so
+  // a decode step sizes them for the whole cache as it is allocated (which grows only between
+  // turns), and a prefill segment for its largest group of rows, on its first layer.
   //
   // S > 1 (integer prefill): the S queries of a segment, query s seeing L + s positions, in
   // groups of rows whose scores AND partial sums each fit ATT_ROWS_BYTES (and the device's
@@ -402,22 +405,31 @@ export function createOps(env: OpsEnv) {
     const kS = `${attSG ? 'attn1_scores_sg' : 'attn1_scores'}${sfx}`,
       kM = `attn1_mix${sfx}`
     const tabs = roll ? [env.rollCosT!, env.rollSinT!] : [qr, qr] // read only when rolling
-    const perRow = (n: number, r0: number): [number, number] => {
-      const Lm = L + r0 + n - 1
+    const perRow = (n: number, r0: number, sz = false): [number, number] => {
+      const Lm = sz ? Lsz(L + r0 + n - 1) : L + r0 + n - 1
       return [H * Lm * 4, Math.ceil(Lm / ATT_P) * ATT_LN * H * Dh * 4] // scores, partial sums: bytes per query
     }
+    // positions to size the scratch for: a decode step, the cache's whole capacity
+    const capRows = Math.floor(Vc[li].size / (KV * Dh * (kv8 ? 1 : COPY_KV === 'copy_kv16' ? 2 : 4)))
+    const Lsz = (Lm: number): number => (S === 1 ? Math.max(Lm, capRows) : Lm)
     if (env.attFl && env.attFlashOn()) {
       // the fused kernel: one dispatch, and a second where a query sees more than ATT_P positions
       const kF = `attn1_flash${sfx}`
       const W = Dh / 4 + 1
-      for (let r0 = 0; r0 < S; ) {
+      const bytes = (m: number, r0: number, sz = false): number => m * Math.ceil((sz ? Lsz(L + r0 + m - 1) : L + r0 + m - 1) / ATT_P) * H * W * 16
+      const group = (r0: number): number => {
         let n = S - r0
-        const bytes = (m: number): number => m * Math.ceil((L + r0 + m - 1) / ATT_P) * H * W * 16
-        while (n > 1 && bytes(n) > ATT_ROWS_BYTES) n = Math.ceil(n / 2)
+        while (n > 1 && bytes(n, r0) > ATT_ROWS_BYTES) n = Math.ceil(n / 2)
+        return n
+      }
+      let need = 0
+      for (let r0 = 0; r0 < S; r0 += group(r0)) need = Math.max(need, bytes(group(r0), r0, true))
+      attPart = grow(attPart, need, 8 * H * W * 16)
+      for (let r0 = 0; r0 < S; ) {
+        const n = group(r0)
         const L0 = L + r0,
           Lm = L0 + n - 1,
           chunks = Math.ceil(Lm / ATT_P)
-        attPart = grow(attPart, bytes(n), 8 * H * W * 16)
         const pt = attPart
         const f: Field[] = [['u', H], ['u', KV], ['u', Dh], ['u', L0], ['f', 1 / Math.sqrt(Dh)], ['u', n], ['u', r0], ['u', 0]]
         const go = (name: string, wg: number): void => {
@@ -435,17 +447,28 @@ export function createOps(env: OpsEnv) {
       }
       return
     }
-    for (let r0 = 0; r0 < S; ) {
-      // queries in this group: as many as keep both scratch buffers under the cap
+    // queries in a group: as many as keep both scratch buffers under the cap
+    const group = (r0: number): number => {
       let n = S - r0
       while (n > 1 && n * Math.max(...perRow(n, r0)) > ATT_ROWS_BYTES) n = Math.ceil(n / 2)
+      return n
+    }
+    const needs = [0, 0, 0]
+    for (let r0 = 0; r0 < S; r0 += group(r0)) {
+      const n = group(r0)
+      const [bs, bp] = perRow(n, r0, true)
+      needs[0] = Math.max(needs[0], n * bs)
+      needs[1] = Math.max(needs[1], n * bp)
+      needs[2] = Math.max(needs[2], n * H * 4)
+    }
+    attScores = grow(attScores, needs[0], H * 1024 * 4)
+    attPart = grow(attPart, needs[1], 8 * ATT_LN * H * Dh * 4)
+    attSum = grow(attSum, needs[2], 256 * H * 4)
+    for (let r0 = 0; r0 < S; ) {
+      const n = group(r0)
       const L0 = L + r0,
         Lm = L0 + n - 1,
         chunks = Math.ceil(Lm / ATT_P)
-      const [bs, bp] = perRow(n, r0)
-      attScores = grow(attScores, n * bs, H * 1024 * 4)
-      attPart = grow(attPart, n * bp, 8 * ATT_LN * H * Dh * 4)
-      attSum = grow(attSum, n * H * 4, 256 * H * 4)
       const sc = attScores,
         pt = attPart,
         sm = attSum
