@@ -23,6 +23,16 @@ export const POP_CANDIDATES: Array<[number, number]> = [
   [4, 4],
 ]
 
+/** WebKit's shape for every matrix, in place of the timing. Its kernels are compiled with their
+ *  loops written out (src/unroll.ts), which moves the best shape to more threads per output,
+ *  and the timing there was too noisy to find it: across loads it picked shapes that decoded
+ *  3-10% slower than this one. Measured in Safari 27.2 on an M1 with one shape for all matrices
+ *  (tok/s at [1,4] / [1,8] / [1,16] / [2,8]): Bonsai 1.7B 75 / 79 / 75 / 73, 4B 43 / 45 / 40 / 43,
+ *  8B 27 / 32 / 32 / 29, Ternary-Bonsai-2 2B 49 / 54 / 56 / 48, 4B 27 / 30 / 29 / 26. A different
+ *  shape for the LM head alone changed nothing beyond the noise (1.7B, 2B, 8B). Skipping the
+ *  timing also saves compiling every candidate at the first load. */
+export const POP_WEBKIT: [number, number] = [1, 8]
+
 /** One kind of integer matmul in a model: its PopCfg key, mode, weight and row counts. */
 export interface PopUse {
   key: string
@@ -98,7 +108,9 @@ export function tuneKey(adapter: GPUAdapter, model: string): string {
   const i = adapter.info ?? ({} as GPUAdapterInfo)
   const ua = typeof navigator !== 'undefined' ? navigator.userAgent : ''
   const browser = /(Edg|OPR|Firefox|Chrome|Version)\/(\d+)/.exec(ua)
-  return ['pop2', i.vendor, i.architecture, i.device, i.description, browser ? browser[0] : '?', /Safari/.test(ua) && !/Chrome/.test(ua) ? 'webkit' : '', model].join('|')
+  // 'pop3': records written before 0.25 (pop2) hold WebKit's 'no integer prefill' and shapes
+  // timed on kernels compiled differently, so they are not read again
+  return ['pop3', i.vendor, i.architecture, i.device, i.description, browser ? browser[0] : '?', /Safari/.test(ua) && !/Chrome/.test(ua) ? 'webkit' : '', model].join('|')
 }
 
 /** Time every candidate shape of every use and return the fastest per key. The pipelines for

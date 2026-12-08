@@ -8,6 +8,10 @@
 //    (shaders/.generated/, the _kv16 and _af16 families) runs on the same random inputs as its
 //    base. A variant that only changes how a buffer is STORED must reproduce the base exactly on
 //    the f16-rounded values; one that computes in f16 must stay within f16 rounding of it.
+// 3. WebKit's unrolled kernels (src/unroll.ts, the list WEBKIT_UNROLL in src/pipelines.ts): every
+//    listed kernel, specialized as the engine does it on WebKit, must compile and reproduce its
+//    source form bit for bit - on the oracle cases of its shader, on a random-input pair, or as
+//    the 'unrolled' form of the decode attention chain. A listed kernel with no comparison fails.
 // Binding convention (matches bitgpu shaders): 0 = Params uniform, 1..k = input storage (read),
 // k+1 = output storage (read_write). Needs system Chrome + WebGPU (a LOCAL gate, like verify:headless).
 //   python tools/gen-kernel-cases.py && node scripts/verify-kernels.mjs   (== npm run test:kernels)
@@ -16,8 +20,21 @@ import { readFileSync, readdirSync, existsSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createServer } from 'node:http'
+import { stripTypeScriptTypes } from 'node:module'
 
 const REPO = join(dirname(fileURLToPath(import.meta.url)), '..')
+// the specializer, from its TypeScript source: as a module here and as text for the page
+const unrollJs = stripTypeScriptTypes(readFileSync(join(REPO, 'src', 'unroll.ts'), 'utf8'))
+const unrollUrl = 'data:text/javascript,' + encodeURIComponent(unrollJs)
+const { specialize } = await import(unrollUrl)
+// the kernel list, read from the source (the engine module needs a browser)
+const UNROLL = (() => {
+  const body = /export const WEBKIT_UNROLL[^=]*=\s*\{([\s\S]*?)\n\}/.exec(readFileSync(join(REPO, 'src', 'pipelines.ts'), 'utf8'))
+  if (!body) throw new Error('WEBKIT_UNROLL not found in src/pipelines.ts')
+  return new Function(`return {${body[1].replace(/\/\/[^\n]*/g, '')}}`)()
+})()
+const planOf = (name, consts) => (typeof UNROLL[name] === 'function' ? UNROLL[name](consts) : UNROLL[name])
+const unrollSeen = new Map(Object.keys(UNROLL).map((k) => [k, 0]))
 const casesDir = process.argv[2] || join(REPO, '.kernel-cases')
 if (!existsSync(casesDir)) { console.log(`no cases dir ${casesDir} (run: python tools/gen-kernel-cases.py)`); process.exit(1) }
 
@@ -129,6 +146,7 @@ let fails = 0
 const outByName = new Map() // sameAs: outputs that must be bit-identical between two cases
 const sameAs = []
 let rowsChecked = 0
+let unrollBad = 0
 try {
   const page = await browser.newPage()
   page.on('console', (m) => { if (m.type() === 'error') console.log('  [page error]', m.text()) })
@@ -142,6 +160,15 @@ try {
     })
     if (skip) { console.log(`  [SKIP] ${c.name.padEnd(22)} ${skip} on this adapter`); continue }
     if (err || !out) { console.log(`  [FAIL] ${c.name}: ${err}`); fails++; continue }
+    const kname = c.shader.replace(/\.wgsl$/, '')
+    if (UNROLL[kname]) {
+      // the unrolled form on the same inputs: bit for bit the source form's output
+      const sp = specialize(src, c.overrides ?? {}, planOf(kname, c.overrides ?? {}))
+      const u = await page.evaluate(runKernel, { src: sp.code, pbytes: paramBytes(c.params), inputs: c.inputs, outLen: c.outLen, outLen2: c.outLen2, outs: c.outs, sg: c.sg, dispatch: c.dispatch, overrides: sp.constants, quant: c.quant })
+      const diff = u.err || !u.out ? -1 : u.out.length !== out.length ? -2 : u.out.reduce((n, v, i) => n + (Object.is(v, out[i]) ? 0 : 1), 0)
+      unrollSeen.set(kname, unrollSeen.get(kname) + 1)
+      if (diff !== 0) { console.log(`  [FAIL] ${c.name} unrolled: ${diff === -1 ? u.err : diff === -2 ? 'output size differs' : `${diff} of ${out.length} values differ from the source form`}`); fails++; unrollBad++ }
+    }
     if (c.shader === 'matmul_pop.wgsl') outByName.set(c.name, new Float32Array(out))
     if (c.sameAs) sameAs.push([c.name, c.sameAs])
     if (c.rowsSame) {
@@ -181,6 +208,7 @@ try {
     const ua = new Uint32Array(a.buffer), ub = new Uint32Array(b.buffer)
     if (!a || !b || ua.length !== ub.length || ua.some((v, i) => v !== ub[i])) { console.log(`  [FAIL] ${name}: not bit-identical to ${ref}`); sameBad++ }
   }
+  { const n = [...unrollSeen].filter(([, v]) => v > 0); console.log(`  [${unrollBad ? 'FAIL' : 'PASS'}] unrolled (WebKit) form bit-identical to the source form on every oracle case of: ${n.map(([k, v]) => `${k} (${v})`).join(', ')}`) }
   if (rowsChecked) console.log(`  [INFO] matmul_pop_rows: ${rowsChecked} rows compared bit for bit with matmul_pop on the row alone`)
   if (sameAs.length) console.log(`  [${sameBad ? 'FAIL' : 'PASS'}] matmul_pop: ${sameAs.length} shape cases bit-identical to the first shape of their inputs`)
   fails += sameBad
@@ -227,7 +255,7 @@ const VARIANT_CASES = {
 }
 
 // runs entirely in the page: base and variant on the same inputs, returns per-output stats
-const runPair = async ({ baseSrc, varSrc, pbytes, ins, outs, dispatch, sg, rows, seed }) => {
+const runPair = async ({ baseSrc, varSrc, pbytes, ins, outs, dispatch, sg, rows, seed, same, varConsts }) => {
   const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' })
   if (!adapter) return { err: 'no adapter' }
   if (!adapter.features.has('shader-f16')) return { skip: 'no shader-f16' }
@@ -248,7 +276,7 @@ const runPair = async ({ baseSrc, varSrc, pbytes, ins, outs, dispatch, sg, rows,
     return [new Float32Array(h), hp]
   })
   const U = GPUBufferUsage
-  const run = async (src, which) => {
+  const run = async (src, which, given) => {
     device.pushErrorScope('validation')
     const module = device.createShaderModule({ code: src })
     const ci = await module.getCompilationInfo()
@@ -257,7 +285,7 @@ const runPair = async ({ baseSrc, varSrc, pbytes, ins, outs, dispatch, sg, rows,
     const constants = {}
     if (sg) constants.SG = sgSize
     if (rows) constants.ROWS = rows
-    const pipeline = device.createComputePipeline({ layout: 'auto', compute: { module, entryPoint: 'main', constants } })
+    const pipeline = device.createComputePipeline({ layout: 'auto', compute: { module, entryPoint: 'main', constants: given ?? constants } })
     const pbuf = device.createBuffer({ size: Math.max(pbytes.length, 16), usage: U.UNIFORM | U.COPY_DST })
     device.queue.writeBuffer(pbuf, 0, new Uint8Array(pbytes))
     const entries = [{ binding: 0, resource: { buffer: pbuf } }]
@@ -286,9 +314,10 @@ const runPair = async ({ baseSrc, varSrc, pbytes, ins, outs, dispatch, sg, rows,
     const val = await device.popErrorScope()
     return val ? { err: val.message } : { res }
   }
-  const a = await run(baseSrc, 0)
+  // same: both kernels read the variant's bytes (an unrolled kernel against its own source form)
+  const a = await run(baseSrc, same ? 1 : 0)
   if (a.err) return { err: 'base: ' + a.err }
-  const b = await run(varSrc, 1)
+  const b = await run(varSrc, 1, varConsts)
   if (b.err) return { err: 'variant: ' + b.err }
   const stats = outs.map(([kind, n, check], i) => {
     const base = new Float32Array(a.res[i], 0, n)
@@ -338,6 +367,26 @@ console.log('\ngenerated variants vs base kernel')
     console.log(`  [${ok ? 'PASS' : 'FAIL'}] ${name.padEnd(26)} vs ${base}: ${r.stats.map((x) => `${x.check} - ${x.msg}`).join('; ')}`)
   }
   for (const name of Object.keys(VARIANT_CASES)) if (!variants[name]) { console.log(`  [FAIL] ${name}: has a case but is not a generated variant`); fails++ }
+  // WebKit's unrolled form of the listed kernels that have no oracle case: against their source
+  // form on random inputs, bit for bit
+  console.log('\nunrolled (WebKit) kernels vs their source form')
+  const pairs = {
+    rmsnorm_wg: { params: [['u', 3], ['u', K_], ['f', 1e-6], ['u', 0]], ins: [['f32', 3 * K_], ['f32', K_]], outs: [['f32', 3 * K_, 'exact']], dispatch: [3, 1] },
+    attn1_scores_kv16: VARIANT_CASES.attn1_scores_kv16,
+    attn1_mix_kv16: VARIANT_CASES.attn1_mix_kv16,
+  }
+  for (const [name, c] of Object.entries(pairs)) {
+    if (!UNROLL[name]) { console.log(`  [FAIL] ${name}: has an unroll case but is not in WEBKIT_UNROLL`); fails++; continue }
+    const code = readFileSync(existsSync(join(REPO, 'shaders', `${name}.wgsl`)) ? join(REPO, 'shaders', `${name}.wgsl`) : join(variantDir, `${name}.wgsl`), 'utf8')
+    const sp = specialize(code, {}, planOf(name, {}))
+    const r = await page.evaluate(runPair, { baseSrc: code, varSrc: sp.code, varConsts: sp.constants, same: true, pbytes: paramBytes(c.params), ins: c.ins, outs: c.outs, dispatch: c.dispatch, sg: false, seed: seed++ })
+    unrollSeen.set(name, unrollSeen.get(name) + 1)
+    if (r.skip) { console.log(`  [SKIP] ${name.padEnd(26)} ${r.skip} on this adapter`); continue }
+    if (r.err) { console.log(`  [FAIL] ${name}: ${r.err}`); fails++; continue }
+    const ok = r.stats.every((x) => x.ok) && sp.code !== code
+    if (!ok) fails++
+    console.log(`  [${ok ? 'PASS' : 'FAIL'}] ${name.padEnd(26)} unrolled: ${r.stats.map((x) => `${x.check} - ${x.msg}`).join('; ')}`)
+  }
   await page.close()
 }
 // 3. Top-K: the topk_scan + topk_merge chain must give, bit for bit, what K rounds of
@@ -434,7 +483,8 @@ console.log('\ntop-K (topk_scan + topk_merge) and greedy argmax (argmax_chunks +
 // 4. Decode attention: attn1_scores + attn1_mix (and their q8 KV variants) against the online
 //    kernel they replace on a decode step, attention_online_cache(_kv8), on the same query and
 //    cache - short and long contexts, a context that is not a multiple of the 64 threads.
-const runAttn1 = async ({ src, cases }) => {
+const runAttn1 = async ({ src, cases, unrollUrl, unroll }) => {
+  const { specialize } = await import(unrollUrl)
   const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' })
   const info = adapter.info ?? {}
   const sgMax = info.subgroupMaxSize ?? 32
@@ -444,6 +494,8 @@ const runAttn1 = async ({ src, cases }) => {
   device.pushErrorScope('validation')
   const U = GPUBufferUsage
   const mk = (code, constants) => device.createComputePipeline({ layout: 'auto', compute: { module: device.createShaderModule({ code }), entryPoint: 'main', constants } })
+  // a kernel as WebKit gets it: constants folded, loops written out (it must be on the list)
+  const mkU = (name, constants) => { if (!unroll[name]) return mk(src[name], constants); const r = specialize(src[name], constants ?? {}, unroll[name]); return mk(r.code, r.constants) } // not listed: the source form, as on WebKit
   const uni = (words) => { const b = device.createBuffer({ size: 32, usage: U.UNIFORM | U.COPY_DST }); device.queue.writeBuffer(b, 0, words); return b }
   const up = (a) => { const b = device.createBuffer({ size: a.byteLength, usage: U.STORAGE | U.COPY_DST | U.COPY_SRC }); device.queue.writeBuffer(b, 0, a); return b }
   const sto = (n) => device.createBuffer({ size: n * 4, usage: U.STORAGE | U.COPY_SRC })
@@ -468,6 +520,7 @@ const runAttn1 = async ({ src, cases }) => {
     const pR = mk(src['attention_online_cache' + sfx], { WGD: D })
     const pFR = mk(src.attn1_flash_reduce, { P }), pSM = mk(src['attn1_softmix' + sfx])
     const pSoft = mk(src.attn1_soft), pM = mk(src['attn1_mix' + sfx], { G, P, D4, LN }), pRed = mk(src.attn1_reduce, { P, LN })
+    const pSoftU = mkU('attn1_soft'), pMU = mkU('attn1_mix' + sfx, { G, P, D4, LN }), pRedU = mkU('attn1_reduce', { P, LN })
     const grid = (wg) => { const y = Math.ceil(wg / 65535); return [Math.ceil(wg / y), y] }
     // the four stages for S queries (query s = row r0 + s of qBuf, seeing L0 + s positions) into `outB`
     const chain = (pass, pS, sgForm, qBuf, S, r0, L0, outB) => {
@@ -487,14 +540,17 @@ const runAttn1 = async ({ src, cases }) => {
       }
       const sc = sto(S * H * Lm), part = sto(S * chunks * LN * H * D), sum = sto(S * H)
       const uS = uni(params(H, KV, D, L0, scale, S, r0)), uM = uni(params2(H, KV, D, L0, S, r0))
-      pass.setPipeline(pS); pass.setBindGroup(0, bind(pS, sgForm ? [uS, qBuf, ...kB, sc] : [uS, qBuf, ...kB, qBuf, qBuf, sc]))
-      pass.dispatchWorkgroups(...(sgForm ? grid(S * Math.ceil(Lm / 8) * KV) : grid(Math.ceil((S * Lm * KV) / 64))), 1)
-      pass.setPipeline(pSoft); pass.setBindGroup(0, bind(pSoft, [uM, sc, sum])); pass.dispatchWorkgroups(...grid(S * H), 1)
-      pass.setPipeline(pM); pass.setBindGroup(0, bind(pM, [uM, sc, ...vB, part])); pass.dispatchWorkgroups(...grid(S * chunks * KV), 1)
-      pass.setPipeline(pRed); pass.setBindGroup(0, bind(pRed, [uM, part, sum, outB])); pass.dispatchWorkgroups(...grid(Math.ceil((S * H * D4) / 64)), 1)
+      const sg = sgForm === true, un = sgForm === 'unrolled'
+      const kSoft = un ? pSoftU : pSoft, kM = un ? pMU : pM, kRed = un ? pRedU : pRed
+      pass.setPipeline(pS); pass.setBindGroup(0, bind(pS, sg ? [uS, qBuf, ...kB, sc] : [uS, qBuf, ...kB, qBuf, qBuf, sc]))
+      pass.dispatchWorkgroups(...(sg ? grid(S * Math.ceil(Lm / 8) * KV) : grid(Math.ceil((S * Lm * KV) / 64))), 1)
+      pass.setPipeline(kSoft); pass.setBindGroup(0, bind(kSoft, [uM, sc, sum])); pass.dispatchWorkgroups(...grid(S * H), 1)
+      pass.setPipeline(kM); pass.setBindGroup(0, bind(kM, [uM, sc, ...vB, part])); pass.dispatchWorkgroups(...grid(S * chunks * KV), 1)
+      pass.setPipeline(kRed); pass.setBindGroup(0, bind(kRed, [uM, part, sum, outB])); pass.dispatchWorkgroups(...grid(Math.ceil((S * H * D4) / 64)), 1)
     }
     const forms = [['', mk(src['attn1_scores' + sfx], { G }), false]]
     forms.push(['short ', mk(src['attn1_scores' + sfx], { G }), 'short'])
+    forms.push(['unrolled ', mkU('attn1_scores' + sfx, { G }), 'unrolled']) // forms[2]: the four stages as WebKit compiles them
     if (sgSize && D4 % sgSize === 0 && D4 / sgSize <= 4 && G <= 8) forms.push(['sg ', mk(src['attn1_scores_sg' + sfx], { SG: sgSize, G, PC: 8, NSG: D4 / sgSize }), true])
     if (sgSize && D4 % sgSize === 0 && D4 / sgSize <= 4 && G <= 8) { forms.push(['flash ', mk(src['attn1_flash' + sfx], { SG: sgSize, NSG: D4 / sgSize, G, P }), 'flash']); const ln = 128 / D4; if (ln > 1 && 4 * (D4 / sgSize) * P * G + 16 * 128 * G + 512 <= 16384) forms.push(['flashL', mk(src['attn1_flash' + sfx], { SG: sgSize, NSG: D4 / sgSize, LN: ln, G, P }), 'flash']) }
     const enc = device.createCommandEncoder()
@@ -507,6 +563,12 @@ const runAttn1 = async ({ src, cases }) => {
     pass.end()
     device.queue.submit([enc.finish()])
     const gb = await read(b, H * D)
+    { // the unrolled stages against the source ones (forms[0]), bit for bit
+      const x = new Uint32Array((await read(outs[0], H * D)).buffer), y = new Uint32Array((await read(outs[2], H * D)).buffer)
+      let diff = 0
+      for (let i = 0; i < x.length; i++) if (x[i] !== y[i]) diff++
+      out.push({ name: 'unrolled == source ' + name, mad: diff, ref: 1, exact: true })
+    }
     for (let f = 0; f < forms.length; f++) {
       const ga = await read(outs[f], H * D)
       let mad = 0, ref = 0
@@ -568,7 +630,8 @@ console.log('\ndecode attention (attn1 scores, soft, mix, reduce) vs the online 
   const cases = []
   let seed = 11
   for (const q8 of [false, true]) for (const [H, KV, D, L] of [[8, 2, 256, 1], [8, 2, 256, 37], [8, 2, 256, 430], [16, 4, 256, 1500], [4, 2, 128, 65], [16, 8, 128, 130], [16, 8, 128, 200], [16, 8, 128, 300]]) cases.push({ name: `${q8 ? 'q8 ' : 'f32'} H=${H} KV=${KV} D=${D} L=${L}`, H, KV, D, L, q8, seed: seed++ })
-  const r = await page.evaluate(runAttn1, { src, cases })
+  const r = await page.evaluate(runAttn1, { src, cases, unrollUrl, unroll: Object.fromEntries(Object.entries(UNROLL).filter(([, v]) => typeof v !== 'function')) })
+  for (const k of ['attn1_scores', 'attn1_scores_kv8', 'attn1_soft', 'attn1_mix', 'attn1_reduce']) if (unrollSeen.has(k)) unrollSeen.set(k, unrollSeen.get(k) + 1)
   if (r.err) { console.log(`  [FAIL] validation: ${r.err}`); fails++ }
   for (const c of r.out) {
     const ok = c.exact ? c.mad === 0 : c.mad <= 2e-5 * Math.max(1, c.ref) && c.ref > 0
@@ -579,5 +642,6 @@ console.log('\ndecode attention (attn1 scores, soft, mix, reduce) vs the online 
 }
 await browser.close()
 server.close()
+for (const [k, n] of unrollSeen) if (!n) { console.log(`  [FAIL] ${k}: in WEBKIT_UNROLL but never compared with its source form`); fails++ }
 console.log(fails === 0 ? '\nALL KERNELS PASS' : `\n${fails} KERNEL(S) FAILED`)
 process.exit(fails === 0 ? 0 : 1)

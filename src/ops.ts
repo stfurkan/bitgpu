@@ -1,7 +1,7 @@
 // Model ops on top of the dispatch runtime: the kernel choice for each matmul / norm / cache
 // write by row count and device path. Shared by both layer runners and the engine's lm_head.
 import type { GpuWeight } from './loader'
-import { ATT_P, ATT_PC, attLanes, popKernel, popRowsKernel, popRowsX, popShape, popStride, type PopCfg } from './pipelines'
+import { ATT_P, ATT_PC, attLanes, popKernel, popRowsKernel, popRowsX, popShape, popStride, quantThreads, type PopCfg } from './pipelines'
 import { isWebKit, type Field, type Runtime } from './runtime'
 import type { EngineOptions, ManifestArch } from './types'
 
@@ -132,7 +132,7 @@ export function createOps(env: OpsEnv) {
     }
     return out
   }
-  const QTPU = (globalThis as { __QUANT_TPU?: number }).__QUANT_TPU ?? 4
+  const QTPU = quantThreads()
   // rt.SNR (the quality check): the float form of each quantized activation, so the float kernel
   // can run beside the integer one on the same input
   const floatOf = new WeakMap<GPUBuffer, GPUBuffer>()

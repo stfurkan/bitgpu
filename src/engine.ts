@@ -18,8 +18,8 @@ import { createDenseLayer } from './layers/dense'
 import { createHybridLayer, hybridScratchPerTok as hybridScratchBytesPerTok, RECUR_FLUSH } from './layers/hybrid'
 import { checkManifest, createAuxReader, createWeightLoader, finalNormName, isHeadShared, openDataStream, planWeights, signTables, synthRope, weightFormat } from './loader'
 import { createOps, type KvCache, type LayerEnv } from './ops'
-import { attFlash, attScoresSG, compilePipelines, planKernels, probeSubgroupSplit, type PopCfg } from './pipelines'
-import { POP_CANDIDATES, tuneGet, tuneKey, tunePop, tuneSet, type PopUse } from './tune'
+import { attFlash, attScoresSG, compilePipelines, planKernels, probeSubgroupSplit, WEBKIT_UNROLL, type PopCfg, type UnrollPlan } from './pipelines'
+import { POP_CANDIDATES, POP_WEBKIT, tuneGet, tuneKey, tunePop, tuneSet, type PopUse } from './tune'
 import { draftNgram, pldWorthIt, PLD_PROBATION } from './pld'
 import { createRuntime, isWebKit } from './runtime'
 import { MT19937, affectedIds, applyDry, ngramBans, sampleFromCandidates } from './sampler'
@@ -361,10 +361,12 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   // activations quantized by quant_planes). Their widths must
   // be multiples of 128 (a head that is not a plain -1 / +1 table stays on its float kernel).
   // Integer prefill: the prompt rows through the same arithmetic as the decode steps
-  // (matmul_pop_rows), so a prefilled token and a decoded one leave the same values. Not on
-  // WebKit, where the batched integer kernel is slower than the float prefill kernels (M1,
-  // Safari 27.2: 0.58x on the 1.7B, 0.9x on the 2B). globalThis.__POP_PREFILL forces it.
-  const popPrefill = (globalThis as { __POP_PREFILL?: boolean }).__POP_PREFILL ?? !isWebKit()
+  // (matmul_pop_rows), so a prefilled token and a decoded one leave the same values. On WebKit
+  // too since its kernels are compiled with their loops written out (src/unroll.ts): as written
+  // the batched integer kernel was slower there than the float prefill kernels (M1, Safari
+  // 27.2: 0.58x on the 1.7B), unrolled it is 2.5x faster than them. globalThis.__POP_PREFILL
+  // forces it either way.
+  const popPrefill = (globalThis as { __POP_PREFILL?: boolean }).__POP_PREFILL ?? true
   const popT2 = fmt.ternary && !!A.hadamard && A.hadamard.block_size % 32 === 0 && (opts.activation ?? 'int8') === 'int8'
   const popB1 =
     !fmt.ternary && !A.hybrid && (opts.activation ?? 'int8') === 'int8' && fmt.group === 128 &&
@@ -376,6 +378,10 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   // The kernel shape per kind of matrix: a stored tuning result for this adapter + browser +
   // model, else every candidate is compiled and timed once the weights are in (see src/tune.ts).
   const popKey = pop ? tuneKey(adapter, `w${pop.wbits}|g${fmt.group}|mb${pop.mb}|h${A.hidden}|i${A.intermediate}|v${A.vocab}|L${A.layers}`) : ''
+  // WebKit takes one fixed shape instead of timing the candidates (POP_WEBKIT in src/tune.ts);
+  // the record then only keeps the outcome of the load-time check.
+  const popFixed = !!pop && isWebKit() && !popO.def && !popO.shapes
+  if (pop && popFixed) pop.def = POP_WEBKIT
   let popTune = false // time the candidate shapes after the load
   let popStore = false // keep the outcome
   let popChecked = false // the self-check already ran on this adapter + browser + model ...
@@ -384,11 +390,11 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
     popStore = true
     const stored = await tuneGet(popKey)
     if (stored) {
-      pop.shapes = stored.shapes
+      if (!popFixed) pop.shapes = stored.shapes
       popChecked = stored.rows !== undefined || !pop.rows // a record from before integer prefill: check again
       popFailed = stored.checked === false
       if (stored.rows === false) pop.rows = false
-    } else {
+    } else if (!popFixed) {
       pop.tune = POP_CANDIDATES
       popTune = true
     }
@@ -422,7 +428,12 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   // Cold-start overlap, part 2: compilation is not awaited here. It runs while the weights
   // stream into their buffers below, and both are awaited together.
   let compiled = false
-  const pipelinesP = compilePipelines(device, kernels.specs, scaleF16).then((p) => {
+  // WebKit: the listed kernels are compiled with their constants folded and their inner loops
+  // written out (src/unroll.ts). globalThis.__UNROLL is the test hook: false = the sources as
+  // they are, true = the WebKit list on any browser, an object = that list instead.
+  const unrollHook = (globalThis as { __UNROLL?: boolean | Record<string, UnrollPlan> }).__UNROLL
+  const unroll = typeof unrollHook === 'object' ? unrollHook : (unrollHook ?? isWebKit()) ? WEBKIT_UNROLL : null
+  const pipelinesP = compilePipelines(device, kernels.specs, scaleF16, unroll).then((p) => {
     compiled = true
     return p
   })

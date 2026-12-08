@@ -101,13 +101,15 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
           for (var r = 0u; r < NR; r = r + 1u) { s[r] = s[r] * 2 - mag; }
         }
         let xs = bitcast<vec4<f32>>(xq[o + MB + 1u]);
-        for (var r = 0u; r < NR; r = r + 1u) {
-          let v = vec4<f32>(s[r]) * xs;
-          let i = x * NR + r;
-          if (GROUP == 128u) { la[i] = la[i] + (v.x + v.y + v.z + v.w) * sc[r]; }
+        // (its own loop variable: WebKit's unrolled form keeps this loop a loop when GROUP = 64)
+        for (var ra = 0u; ra < NR; ra = ra + 1u) {
+          let v = vec4<f32>(s[ra]) * xs;
+          let i = x * NR + ra;
+          if (GROUP == 128u) { la[i] = la[i] + (v.x + v.y + v.z + v.w) * sc[ra]; }
           // the two half-block scales are read here, as matmul_pop reads them: hoisted into a
           // variable the compiler fused this multiply-add differently and the rows differed
-          else { la[i] = la[i] + ((v.x + v.y) * scale_at(row[r] * p.nb + 2u * b) + (v.z + v.w) * scale_at(row[r] * p.nb + 2u * b + 1u)); }
+          // (so does this loop written out: see WEBKIT_UNROLL in src/pipelines.ts)
+          else { la[i] = la[i] + ((v.x + v.y) * scale_at(row[ra] * p.nb + 2u * b) + (v.z + v.w) * scale_at(row[ra] * p.nb + 2u * b + 1u)); }
         }
       }
     }

@@ -2,6 +2,8 @@
 // the layer runners look them up, and their compilation.
 import { SHADERS } from './shaders.generated'
 import type { ManifestArch } from './types'
+import { specialize, type UnrollOpt } from './unroll'
+import { isWebKit } from './runtime'
 
 // The weight-scale kernels are written in core WGSL: scales bound as packed u32, read through
 // scale_at(). Where the device has shader-f16 this rewrites that one binding and helper to a
@@ -267,10 +269,15 @@ export function planKernels(cfg: KernelCfg) {
     // is two weight rows), the fastest shape measured on an M1 for 1-bit and ternary weights;
     // 2 activation rows for a two-row pass.
     if (pop.rows) for (const mode of [0, 1, 2]) for (const xr of [2, 4]) specs.push(['matmul_pop_rows', { GROUP: group, WBITS: pop.wbits, MB: pop.mb, MAGP: magp, MODE: mode, ROWS: mode === 2 ? 1 : 2, XR: xr }, popRowsKernel(mode, xr)])
-    if (pop.wbits === 1) specs.push(['quant_planes', { MB: pop.mb, MAGP: magp, TPU: (globalThis as { __QUANT_TPU?: number }).__QUANT_TPU ?? 4 }])
+    if (pop.wbits === 1) specs.push(['quant_planes', { MB: pop.mb, MAGP: magp, TPU: quantThreads() }])
   }
   return { specs, ROWS_MR, ATT, ROPE_K, COPY_KV }
 }
+
+/** Threads per 32-element unit of quant_planes (its TPU): 4, and 8 on WebKit, where the unrolled
+ *  kernel runs a third faster with them (Safari 27.2, M1: 11 us per dispatch against 16; Chrome
+ *  is level between the two). The result is the same bit for bit at every setting. */
+export const quantThreads = (): number => (globalThis as { __QUANT_TPU?: number }).__QUANT_TPU ?? (isWebKit() ? 8 : 4)
 
 /** Threads per workgroup of hadamard_wg for a block size: as many as a workgroup may hold (256).
  *  Each owns block / threads elements (at most 16, its register stage); a GPU thread is slow in
@@ -278,14 +285,49 @@ export function planKernels(cfg: KernelCfg) {
  *  rotation at 128 threads, 1.27 ms at 256). */
 export const hadamardThreads = (block: number): number => (globalThis as { __HAD_LN?: number }).__HAD_LN ?? Math.min(256, block)
 
-/** Compile every planned pipeline in parallel. `scaleF16`: read weight scales as a native f16 array. */
-export async function compilePipelines(device: GPUDevice, specs: KernelSpec[], scaleF16: boolean): Promise<Record<string, GPUComputePipeline>> {
+/** What to unroll in one kernel: fixed, or chosen from the constants it is compiled with. */
+export type UnrollPlan = UnrollOpt | ((constants: Record<string, number>) => UnrollOpt)
+
+/** The kernels whose loops WebKit gets written out (src/unroll.ts), each with the loops that stay
+ *  loops. Listed one by one, each measured in Safari 27.2 on an M1 and checked bit for bit
+ *  against its source form (scripts/verify-kernels.mjs):
+ *    matmul_pop       every loop but the block loop (its count comes from a uniform)
+ *    matmul_pop_rows  the lane loop `j` and the activation-row loop `x` stay: with them written
+ *                     out a thread holds more values than it has registers (2-5x slower). With
+ *                     two scales per block (GROUP = 64) the accumulate loop `ra` stays too:
+ *                     written out, its two-product sum is fused differently (Chrome on Metal)
+ *                     and the rows stop matching matmul_pop
+ *    attn1_mix_kv8    is not listed for the same reason: unrolled, its values change in the last bit
+ *    quant_planes     the element, plane and reduction loops
+ *    hadamard_wg, rmsnorm_wg  the stage and reduction loops
+ *  Every name here needs a comparison in scripts/verify-kernels.mjs (it fails without one). */
+export const WEBKIT_UNROLL: Record<string, UnrollPlan> = {
+  matmul_pop: {},
+  matmul_pop_rows: (c) => ({ skip: c.GROUP === 64 ? ['j', 'x', 'ra'] : ['j', 'x'] }),
+  quant_planes: {},
+  hadamard_wg: {},
+  rmsnorm_wg: {},
+  // decode attention, the four stages (their softmax tree and per-head loops): 5% of a 1.7B step
+  attn1_scores: {},
+  attn1_scores_kv8: {},
+  attn1_scores_kv16: {},
+  attn1_soft: {},
+  attn1_mix: {},
+  attn1_mix_kv16: {},
+  attn1_reduce: {},
+}
+
+/** Compile every planned pipeline in parallel. `scaleF16`: read weight scales as a native f16
+ *  array. `unroll`: the kernels to specialize first (WebKit), by shader name; '*' = any other. */
+export async function compilePipelines(device: GPUDevice, specs: KernelSpec[], scaleF16: boolean, unroll: Record<string, UnrollPlan> | null = null): Promise<Record<string, GPUComputePipeline>> {
   const pipelines: Record<string, GPUComputePipeline> = {}
   // async pipeline creation: compile in parallel, non-blocking -> faster, stall-free cold start (MDN-recommended)
   const mkPipe = async (name: string, constants?: Record<string, number>, as = name): Promise<void> => {
     let code = SHADERS[name]
     if (code === undefined) throw new Error(`shader not found: ${name}`)
     if (scaleF16) code = nativeF16Scales(code, name)
+    const un = unroll ? (unroll[name] ?? unroll['*']) : undefined
+    if (un) ({ code, constants } = specialize(code, constants, typeof un === 'function' ? un(constants ?? {}) : un))
     const module = device.createShaderModule({ code, label: name }) // label so errors name the shader
     const info = await module.getCompilationInfo()
     const err = info.messages.find((m) => m.type === 'error')

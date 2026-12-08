@@ -13,14 +13,20 @@
 //
 // A workgroup owns WG / TPU units: a unit's 32 elements are split between TPU threads (a GPU
 // thread is slow in series), which agree on the unit's maximum and OR their partial words
-// together in workgroup memory.
+// together in workgroup memory. A thread's part of a plane is EPT bits, so it packs its
+// fields (the sign plane, then the magnitude planes) EPT bits each, and its sum of |q| in one
+// more word: workgroup memory is zeroed on entry, and WebKit does that a byte at a time (Safari
+// 27.2, M1: 21 us of a 45 us dispatch with a word per plane and thread, 11 KB; 4 KB packed).
 override MB: u32 = 7u;
 override WG: u32 = 256u;
 override TPU: u32 = 4u;                 // threads per unit: 1, 2, 4 or 8
 override EPT: u32 = 32u / TPU;          // elements per thread (derived: do not set)
 override UPW: u32 = WG / TPU;           // units per workgroup (derived: do not set)
 override MAGP: u32 = 0u;                // 1: also write the unit sums of |q|
-override WORDS: u32 = WG * (MB + 2u);   // (derived: do not set)
+override FW: u32 = ((MB + 1u) * EPT + 31u) / 32u;   // words of a thread's packed fields (derived: do not set)
+override TW: u32 = FW + 1u;             // and its sum of |q| (derived: do not set)
+override FMASK: u32 = 4294967295u >> (32u - EPT);  // (derived: do not set)
+override WORDS: u32 = WG * TW;          // (derived: do not set)
 struct Params { n: u32, flags: u32, eps: f32, rows: u32 };
 
 @group(0) @binding(0) var<uniform> p: Params;
@@ -29,7 +35,7 @@ struct Params { n: u32, flags: u32, eps: f32, rows: u32 };
 @group(0) @binding(3) var<storage, read_write> yq: array<u32>; // [rows, n/128, MB + 2 + MAGP, 4]
 
 var<workgroup> red: array<f32, WG>;       // reductions: the row's sum of squares, then unit maxima
-var<workgroup> part: array<u32, WORDS>;   // [thread][sign, planes, sum |q|] partial words
+var<workgroup> part: array<u32, WORDS>;   // [thread][TW]: field f (sign, planes) at bit f * EPT, then the sum of |q|
 
 @compute @workgroup_size(WG)
 fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
@@ -77,27 +83,27 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
     let v = val[e];
     let q = min(u32(round(abs(v) * qs)), QM);
     qsum = qsum + q;
-    let bit = sub * EPT + e;
-    sg = sg | (select(0u, 1u, v < 0.0) << bit);
-    for (var m = 0u; m < MB; m = m + 1u) { pl[m] = pl[m] | (((q >> (MB - 1u - m)) & 1u) << bit); }
+    sg = sg | (select(0u, 1u, v < 0.0) << e);
+    for (var m = 0u; m < MB; m = m + 1u) { pl[m] = pl[m] | (((q >> (MB - 1u - m)) & 1u) << e); }
   }
-  let w0 = t * (MB + 2u);
-  part[w0] = sg;
-  for (var m = 0u; m < MB; m = m + 1u) { part[w0 + 1u + m] = pl[m]; }
-  part[w0 + MB + 1u] = qsum;
+  var pk: array<u32, 10>;
+  pk[0] = sg;
+  for (var m = 1u; m <= MB; m = m + 1u) { pk[(m * EPT) / 32u] = pk[(m * EPT) / 32u] | (pl[m - 1u] << ((m * EPT) % 32u)); }
+  pk[FW] = qsum;
+  for (var i = 0u; i < TW; i = i + 1u) { part[t * TW + i] = pk[i]; }
   workgroupBarrier();
   if (sub != 0u || !live) { return; }
   let STR = MB + 2u + MAGP;
   let o = (wid.y * (p.n / 128u) + u / 4u) * STR * 4u + (u % 4u);
   for (var m = 0u; m <= MB; m = m + 1u) {
     var w = 0u;
-    for (var k = 0u; k < TPU; k = k + 1u) { w = w | part[(t + k) * (MB + 2u) + m]; }
+    for (var k = 0u; k < TPU; k = k + 1u) { w = w | (((part[(t + k) * TW + (m * EPT) / 32u] >> ((m * EPT) % 32u)) & FMASK) << (k * EPT)); }
     yq[o + m * 4u] = w;
   }
   yq[o + (MB + 1u) * 4u] = bitcast<u32>(mx / f32(QM));
   if (MAGP == 1u) {
     var w = 0u;
-    for (var k = 0u; k < TPU; k = k + 1u) { w = w + part[(t + k) * (MB + 2u) + MB + 1u]; }
+    for (var k = 0u; k < TPU; k = k + 1u) { w = w + part[(t + k) * TW + FW]; }
     yq[o + (MB + 2u) * 4u] = w;
   }
 }
