@@ -74,6 +74,8 @@ const pageRun = async ({ base, tag, ids, nGen, extra, question }) => {
     const { fromGguf } = await import(`${base}/dist/gguf.js`)
     const url = `${base}/examples/model-${tag}`
     const out = { errors }
+    // the engine reports an uncaptured WebGPU error (a validation failure it did not expect) on the console
+    { const ce = console.error.bind(console); console.error = (...a) => { if (/uncaptured WebGPU error/.test(String(a[0]))) errors.push(String(a[0]).slice(0, 200)); ce(...a) } }
     // a lost GPU device says why (and what the run was doing) instead of a bare mapAsync failure
     const watch = (e) => { e.device?.addEventListener?.('uncapturederror', (ev) => errors.push(String(ev.error?.message ?? ev))); e.lost?.then((info) => { if (info.reason !== 'destroyed') errors.push(`DEVICE LOST during "${stage}": ${info.reason || '?'} - ${info.message}`) }) } // 'destroyed' is our own dispose()
     const bits = (f) => { const u = new Uint32Array(f.buffer, f.byteOffset, f.length); let h = 2166136261; for (let i = 0; i < u.length; i++) h = Math.imul(h ^ u[i], 16777619); return (h >>> 0).toString(16) }
@@ -117,6 +119,24 @@ const pageRun = async ({ base, tag, ids, nGen, extra, question }) => {
     engine.resetCache()
     out.long16 = (await engine.generate(long.slice(0, 200), { maxTokens: 8 })).tokens
     delete globalThis.__SEG
+    stage = 'decode across 1024 positions'
+    // a decode that crosses 1024 cached positions inside a batch of steps (the attention scratch
+    // used to be replaced there, which lost the batch): pipelined == one batch at a time
+    {
+      const deep = []
+      while (deep.length < 1016) deep.push(...long)
+      out.cross1024 = true
+      for (const n of [1013, 1015]) { // the crossing lands inside a batch of four steps, at two offsets
+        engine.resetCache()
+        const a = (await engine.generate(deep.slice(0, n), { maxTokens: 20 })).tokens
+        globalThis.__DECODE_PIPE = 1
+        engine.resetCache()
+        const b = (await engine.generate(deep.slice(0, n), { maxTokens: 20 })).tokens
+        delete globalThis.__DECODE_PIPE
+        if (!(JSON.stringify(a) === JSON.stringify(b) && a.length === 20)) out.cross1024 = false
+      }
+      engine.resetCache()
+    }
     stage = 'sampled decode, GPU draw'
     // sampled decode with the draw on the GPU: deterministic, equal to one batch at a time and to
     // the CPU draw, and a stop-cut turn leaves the state the one-batch-at-a-time route reaches
@@ -280,6 +300,7 @@ try {
     {
       const s = t.sampledGpu
       check('sampled, GPU draw: same seed same tokens, another seed other tokens', s.det)
+      check('decode across 1024 positions: pipelined batches == one batch at a time', t.cross1024 === true)
       check('sampled, GPU draw: pipelined batches == one batch at a time', s.pipe)
       check('sampled, GPU draw (f32) == CPU draw (f64), same seed', s.cpu)
       check(`sampled, GPU draw: stop token at positions ${s.tried.join(',')}, then a sampled reuse turn == the unpipelined route`, s.stops.length === 0 && s.tried.length >= 3, `failed at ${s.stops.join(',') || '-'}`)
