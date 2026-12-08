@@ -43,6 +43,9 @@ export interface DispSlot {
    *  bind group cached at one parity would silently freeze the recurrence (state_in re-read from
    *  the same half forever), so the cache must key on buffer identity, not just the slot. */
   bufs: GPUBuffer[] | null
+  /** The kernel the bind group was built for: a slot can change kernels between steps (decode
+   *  attention switches form with the context length), and a bind group belongs to one layout. */
+  name: string
 }
 // NAMED pools: each distinct dispatch sequence gets its own slot array ('decode' = the fused
 // token loop, 'pld1' / 'pldm' = speculative single-token and verify steps). Selecting a pool
@@ -207,7 +210,7 @@ export function createRuntime(device: GPUDevice, pipelines: Record<string, GPUCo
     if (pool) {
       let slot = pool.disp[dispIdx]
       if (!slot) {
-        slot = { uni: device.createBuffer({ size: 64, usage: U | CD }), bg: null, last: null, bufs: null }
+        slot = { uni: device.createBuffer({ size: 64, usage: U | CD }), bg: null, last: null, bufs: null, name }
         pool.disp[dispIdx] = slot
       }
       const data2 = makeParams(fields) // reused view; only writeBuffer when the params changed
@@ -216,6 +219,10 @@ export function createRuntime(device: GPUDevice, pipelines: Record<string, GPUCo
         slot.last = data2.slice()
       }
       // rebuild when any bound buffer changed (see DispSlot.bufs - the hybrid state ping-pong)
+      if (slot.name !== name) {
+        slot.bg = null
+        slot.name = name
+      }
       if (slot.bg && slot.bufs) {
         const nb = ins.length + outs.length
         if (slot.bufs.length !== nb) slot.bg = null

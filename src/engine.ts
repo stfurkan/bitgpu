@@ -1893,17 +1893,17 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   // decode matmul input to int8 per 32 values in float instead. `snr: true` also runs, beside
   // every integer matmul, the float kernel on the same unquantized input, and returns each
   // pair's signal-to-noise ratio in dB.
-  // Time whole decode steps with each attention form at two context lengths - 48 positions and
-  // the end of the cache as it is allocated now (no growth; the cache's contents do not matter
-  // for the time) - the forms in turn, the faster of two runs each. Wall-clock around
-  // onSubmittedWorkDone, as tunePop: no adapter feature needed. One to two seconds, once per
-  // adapter, browser and model.
+  // Time the real decode loop (the pipelined greedy steps a turn runs) with each attention form
+  // at two context lengths: 48 positions, and the end of the cache as it is allocated now (no
+  // growth; the cache's contents do not matter for the time). The forms in turn, the faster of
+  // two runs each, a run being about 80 ms of decoding; one to two seconds in all, once per
+  // adapter, browser and model. A model whose step takes over 60 ms is not timed: its
+  // attention is too small a part of the step to matter.
   //   deep form: the fused kernel if it is 3% faster than the four stages over both lengths (a
   //     tie keeps the stages, so the choice does not flip between loads);
-  //   short form: a step's time is close to linear in the context, so the two measurements
-  //     give the length where the deep form overtakes the short one; the short form runs up
-  //     to that length, rounded down to a power of two (0: it never wins; no limit if it
-  //     wins at both lengths and grows no faster).
+  //   short form: only if it is 3% faster than the deep form at 48 positions. Then it runs up
+  //     to 1024 positions if it is still no slower at the deep point, else up to the length
+  //     where the two lines through the measurements meet, rounded down to a power of two.
   // A choice other than the default (four stages, no short form) is measured a second time and
   // kept only as far as both measurements agree: a busy moment of the machine must not decide.
   async function tuneAttention(): Promise<{ deep: 'flash' | 'stages'; short: number }> {
@@ -1915,31 +1915,23 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   async function timeAttention(): Promise<{ deep: 'flash' | 'stages'; short: number }> {
     const tok = 100 % A.vocab
     const was: [boolean, number] = [attFlashOn, attShortMax]
+    const keep = { deep: was[0] ? ('flash' as const) : ('stages' as const), short: was[1] }
+    // ms per decoded token: one token prefilled at `pos`, then n greedy steps
     const run = async (pos: number, n: number): Promise<number> => {
-      rt.transients = []
-      try {
-        const enc = device.createCommandEncoder()
-        for (let i = 0; i < n; i++) stack(enc, embedBatch(enc, [tok]), 1, pos)
-        const t0 = performance.now()
-        device.queue.submit([enc.finish()])
-        await device.queue.onSubmittedWorkDone()
-        return (performance.now() - t0) / n
-      } finally {
-        flushTransients()
-        rt.transients = null
-      }
+      const r = await generateImpl([tok], pos, n)
+      return r.decodeMs / Math.max(1, r.tokens.length)
     }
     try {
       const NO_LIMIT = 1 << 30
       const forms: Array<[boolean, number]> = [[false, 0], [false, NO_LIMIT]] // four stages, short
       if (attFl) forms.push([true, 0]) // fused
-      const at = [Math.min(47, kvCapacity - 1), kvCapacity - 1]
+      const N = 16
+      if (kvCapacity < 48 + 2 * N + 2) return keep
+      const at = [47, kvCapacity - N - 2] // the first decoded token sees at[i] + 2 positions
       const ms = forms.map(() => [Infinity, Infinity])
       for (let p = 0; p < at.length; p++) {
-        // round 0 warms the pipelines up and sizes the runs: about 100 ms of GPU work each, so
-        // that the wait for onSubmittedWorkDone (several ms on some platforms) does not decide
-        let n = 2
-        for (let round = 0; round < 3; round++) {
+        let n = 4
+        for (let round = 0; round < 3; round++) { // round 0 warms the pipelines up and sizes the runs
           let warm = Infinity
           for (let f = 0; f < forms.length; f++) {
             ;[attFlashOn, attShortMax] = forms[f]
@@ -1947,27 +1939,29 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
             if (round > 0) ms[f][p] = Math.min(ms[f][p], t)
             else warm = Math.min(warm, t)
           }
-          if (round === 0) n = Math.max(4, Math.min(32, Math.ceil(100 / Math.max(1, warm))))
+          if (round === 0) {
+            if (warm > 60) return keep
+            n = Math.max(4, Math.min(N, Math.ceil(80 / Math.max(1, warm))))
+          }
         }
       }
       const fused = forms.length > 2 && ms[2][0] + ms[2][1] < (ms[0][0] + ms[0][1]) * 0.97
       const deep = fused ? ms[2] : ms[0]
       const sh = ms[1]
       let short = 0
-      if (at[1] > at[0] && sh[0] < deep[0] * 0.97) {
-        const slopeS = (sh[1] - sh[0]) / (at[1] - at[0]),
-          slopeD = (deep[1] - deep[0]) / (at[1] - at[0])
-        if (sh[1] < deep[1] && slopeS <= slopeD) short = NO_LIMIT
-        else if (slopeS > slopeD) {
-          const cross = at[0] + 1 + (deep[0] - sh[0]) / (slopeS - slopeD) // positions where the two lines meet
-          short = cross >= 64 ? Math.min(NO_LIMIT, 2 ** Math.floor(Math.log2(cross))) : 0
+      if (sh[0] < deep[0] * 0.97) {
+        if (sh[1] <= deep[1]) short = 1024
+        else {
+          const span = at[1] - at[0]
+          const cross = at[0] + 2 + ((deep[0] - sh[0]) * span) / (sh[1] - sh[0] - (deep[1] - deep[0])) // where the two lines meet
+          short = cross >= 64 ? Math.min(512, 2 ** Math.floor(Math.log2(cross))) : 0
         }
       }
       if ((globalThis as { __POP_LOG?: boolean }).__POP_LOG)
-        console.log(`bitgpu: decode step at ${at[0] + 1} / ${at[1] + 1} positions: four stages ${ms[0].map((x) => x.toFixed(2)).join(' / ')} ms, short form ${ms[1].map((x) => x.toFixed(2)).join(' / ')}${forms.length > 2 ? `, fused ${ms[2].map((x) => x.toFixed(2)).join(' / ')}` : ''} -> ${fused ? 'fused' : 'four stages'}, short form up to ${short === NO_LIMIT ? 'any' : short} positions`)
+        console.log(`bitgpu: decode step at ${at[0] + 2} / ${at[1] + 2} positions: four stages ${ms[0].map((x) => x.toFixed(2)).join(' / ')} ms, short form ${ms[1].map((x) => x.toFixed(2)).join(' / ')}${forms.length > 2 ? `, fused ${ms[2].map((x) => x.toFixed(2)).join(' / ')}` : ''} -> ${fused ? 'fused' : 'four stages'}, short form up to ${short} positions`)
       return { deep: fused ? 'flash' : 'stages', short }
     } catch {
-      return { deep: was[0] ? 'flash' : 'stages', short: was[1] }
+      return keep
     } finally {
       ;[attFlashOn, attShortMax] = was
       fullHistory = []
