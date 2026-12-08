@@ -733,6 +733,33 @@
           const rowsOk = rowsEq === NP; ok = ok && rowsOk;
           log(`  ${rowsOk ? '[PASS]' : '[FAIL]'} int8 prefill rows == decode steps, logits bit for bit: ${rowsEq}/${NP} rows`);
         } else log('  [NOTE] integer prefill is off here (float prefill, integer decode)');
+        // the attention forms this adapter does not run by default (the fused kernel and the
+        // two-kernel short form are chosen by GPU vendor): each must give a prefilled row the
+        // decode step's logits too, also where a segment straddles the switch from the short
+        // form (6 positions here), and logits close to the default form's
+        if (eI.popPrefill) {
+          const NP = Math.min(21, ids.length), V = ql.length;
+          const ref = (await eI.debugPrefill(ids.slice(0, NP))).slice((NP - 1) * V, NP * V);
+          for (const [label, hooks] of [['fused kernel, short form to 6 positions', { __ATT_FLASH: true, __ATT_SHORT: 6 }], ['four stages, short form to 6 positions', { __ATT_FLASH: false, __ATT_SHORT: 6 }], ['short form only', { __ATT_FLASH: false, __ATT_SHORT: 1 << 30 }]]) {
+            Object.assign(globalThis, hooks);
+            let eF;
+            try { eF = await mkEngine({ ...I8, tune: false }); } finally { for (const k of Object.keys(hooks)) delete globalThis[k]; }
+            const pre = await eF.debugPrefill(ids.slice(0, NP));
+            let rowsEq = 0;
+            for (let i = 0; i < NP; i++) {
+              const st = (await eF.debugStep(ids[i], i)).logits;
+              let eq = true;
+              for (let j = 0; j < V && eq; j++) eq = Object.is(pre[i * V + j], st[j]);
+              if (eq) rowsEq++;
+            }
+            let dot = 0, na = 0, nb = 0;
+            for (let j = 0; j < V; j++) { const a = pre[(NP - 1) * V + j], b = ref[j]; dot += a * b; na += a * a; nb += b * b; }
+            const cosF = dot / Math.sqrt(na * nb);
+            const fOk = rowsEq === NP && cosF >= 0.999; ok = ok && fOk;
+            log(`  ${fOk ? '[PASS]' : '[FAIL]'} attention forms (${label}; ${eF.attScores}): prefill rows == decode steps ${rowsEq}/${NP}, logits cosine to the default form ${cosF.toFixed(6)}`);
+            eF.dispose();
+          }
+        }
         eI.dispose();
         // a failed prefill check at load: float prefill, integer decode
         globalThis.__POP_FAULT_ROWS = true;
