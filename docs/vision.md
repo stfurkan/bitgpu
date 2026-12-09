@@ -94,14 +94,14 @@ usable, so a page short of memory can encode and then drop the encoder.
 Time per picture, Ternary-Bonsai-2 2B's tower, MacBook Air M1 (the 9B / 27B tower takes about a
 third longer):
 
-| tokens | picture | Chrome 159 | llama.cpp (Metal), for scale | prefill of the tokens, 2B |
-| --- | --- | --- | --- | --- |
-| 48 | 256 x 192 | 0.37 s | | |
-| 160 | 512 x 320 | 1.2 s | | |
-| 300 | 640 x 480 | 2.5 s | 0.83 s | 1.4 s |
-| 576 | 768 x 768 | 5.7 s | 1.7 s | |
-| 768 | 1024 x 768 | 8.7 s | | 3.3 s |
-| 2040 | 1920 x 1080 | 54 s | | 9 s |
+| tokens | picture | Chrome 159 | Safari 27.2 | llama.cpp (Metal), for scale | prefill of the tokens, 2B |
+| --- | --- | --- | --- | --- | --- |
+| 48 | 256 x 192 | 0.37 s | 0.41 s | | |
+| 160 | 512 x 320 | 1.2 s | 1.3 s | | |
+| 300 | 640 x 480 | 2.5 s | 2.6 s | 0.83 s | 1.4 s |
+| 576 | 768 x 768 | 5.7 s | 5.7 s | 1.7 s | |
+| 768 | 1024 x 768 | 8.7 s | 8.7 s | | 3.3 s |
+| 2040 | 1920 x 1080 | 54 s | 48 s | | 9 s |
 
 The linear layers grow with the token count and attention with its square, which is what
 makes the top of the range slow: a phone photo at the default ceiling takes about a minute to
@@ -111,8 +111,10 @@ in 13 to 15 s, with 576 in about 6 s.
 While it encodes, working memory is six times the patch rows (patches x width x 4 bytes each)
 plus at most 32 MB of attention scores and some scratch: about 120 MB for 576 tokens, about
 300 MB at the 2,116-token ceiling, freed when the picture is done. Work is submitted to the GPU in pieces sized by time (about 0.6 s each),
-because one long submission makes WebKit drop the GPU device and stalls everything else on the
-machine; the longest submission in the runs above was 0.9 s.
+because one long submission makes WebKit drop the GPU device (at about three seconds), can make
+Chrome on macOS lose it too, and stalls everything else on the machine. The longest submission
+in the runs above was 0.9 s in Chrome and 0.55 s in Safari, up to the token ceiling. A picture
+encodes to the same bits every time, however the work was cut.
 
 ## How it is computed, and checked
 
@@ -145,7 +147,8 @@ It is checked against two references that share no code with the kernels:
   - a two-turn conversation (picture, reply, a second question) against `llama-server`: the
     second reply is identical.
 
-State is checked on a synthetic model in CI (`npm run test:vision`) and on the 2B: a picture
+All of the above holds in Chrome 159 and Safari 27.2 with the same numbers. State is checked on
+a synthetic model in CI (`npm run test:vision`) and on the 2B: a picture
 prompt prefilled in two calls (`reuseCache`) gives the tokens of the same prompt prefilled in
 one; a restored snapshot
 continues as the live conversation does; and after pictures, after `resetCache()`, after an
@@ -163,4 +166,5 @@ engine that never saw a picture, bit for bit. Text-only use does not touch the n
   have not been run with pictures here (they need 16 to 24 GB).
 - A conversation keeps its pictures' rows in memory (tokens x hidden x 4 bytes: 2.4 MB for a
   300-token picture on the 2B), and so does a snapshot.
-- Not yet run in Safari: see the release notes of the version you use.
+- Encoding is about three times slower than llama.cpp's Metal backend on the same Mac, and the
+  default token ceiling is llama.cpp's: lower `maxTokens` for an interactive page.
