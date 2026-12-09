@@ -92,6 +92,18 @@ npm run test:t2                                  # or: node scripts/verify-t2.mj
 packing, covering tied and untied heads, the value-head regroup and BF16 decay projections)
 for `npm run test:hybrid`.
 
+## Vision files (`mmproj`)
+
+`tools/vision_numpy.py` is the numpy statement of what `bitgpu/vision` computes: it reads a
+Qwen3-VL `mmproj` GGUF directly (Q8_0, F16 and F32 tensors) and runs the tower in float64.
+`tools/reference-vision.py <mmproj.gguf> <picture> <out-prefix>` adds Pillow for the resize and
+writes the resized pixels and the embeddings (`pip install pillow`); the live gate
+(`npm run test:vision:live`) and `scripts/verify-vision-tower.mjs` call it.
+`tools/synth_vision.py` (run by `gen-synth-qwen35.py`) writes a tiny random tower in the same
+file format, with an F16 `ffn_down` like the 9B / 27B towers, and the fixtures of
+`npm run test:vision`. `tools/gen-vision-images.py` draws the test pictures in
+`test-fixtures/vision/`.
+
 ## Gating a converted model
 
 After the dump, point `examples/model-<tag>` at the work dir (the reference Bonsai-1.7B is tag

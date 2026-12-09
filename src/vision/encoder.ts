@@ -39,16 +39,12 @@ export async function createEncoder(device: GPUDevice, W: VisionWeights): Promis
   const fmts = new Set<number>([W.patch.fmt, W.mm0.fmt, W.mm2.fmt, ...W.layers.flatMap((l) => [l.qkv.fmt, l.out.fmt, l.up.fmt, l.down.fmt])])
   const pipe = async (name: string, constants?: Record<string, number>): Promise<GPUComputePipeline> =>
     device.createComputePipelineAsync({ layout: 'auto', compute: { module: device.createShaderModule({ code: VISION_SHADERS[name], label: name }), entryPoint: 'main', constants } })
-  const [pNorm, pSplit, pScores, pSmax, pSexp, pMix, ...pLinList] = await Promise.all([pipe('vit_norm'), pipe('vit_split'), pipe('vit_scores'), pipe('vit_smax'), pipe('vit_sexp'), pipe('vit_mix'), ...[...fmts].map((f) => pipe('vit_linear', { FMT: f }))])
+  const [pNorm, pSplit, pScores, pSmax, pSexp, pMix, pMixR, ...pLinList] = await Promise.all([pipe('vit_norm'), pipe('vit_split'), pipe('vit_scores'), pipe('vit_smax'), pipe('vit_sexp'), pipe('vit_mix'), pipe('vit_mixr'), ...[...fmts].map((f) => pipe('vit_linear', { FMT: f }))])
   const pLin = new Map([...fmts].map((f, i) => [f, pLinList[i]]))
 
-  // rate of the last submission, in work units per ms (a unit is about one multiply-add of a
-  // linear layer); kept across pictures
-  let rate = 0
   // test hooks: __VIT_BUDGET_MS the time budget, __VIT_LOG receives every submission's ms,
-  // __VIT_TAP = [stages to run, buffer name] returns that buffer instead of the embeddings,
   // __VIT_PROF = {} submits every stage on its own and adds up the ms per kind of stage
-  const hooks = globalThis as { __VIT_BUDGET_MS?: number; __VIT_LOG?: number[]; __VIT_TAP?: [number, string]; __VIT_PROF?: Record<string, number> }
+  const hooks = globalThis as { __VIT_BUDGET_MS?: number; __VIT_LOG?: number[]; __VIT_PROF?: Record<string, number> }
 
   async function run(img: Rgb, signal?: AbortSignal): Promise<{ rows: Float32Array; grid: [number, number]; stats: EncodeStats }> {
     const gw = img.width / patch, gh = img.height / patch
@@ -66,7 +62,12 @@ export async function createEncoder(device: GPUDevice, W: VisionWeights): Promis
       device.queue.writeBuffer(b, 0, data as BufferSource)
       return b
     }
+    const unis: GPUBuffer[] = [] // the uniform buffers of the submission being recorded
+    // An error scope must not stay open across an await: the engine pushes its own around its
+    // prefill segments on this device, and the two would pop each other's. So the scope covers
+    // exactly the (synchronous) creation of this picture's buffers, and is read before any work.
     device.pushErrorScope('out-of-memory')
+    let scopeOpen = true
     try {
       // ---- CPU-side inputs ----
       const x0 = up(patchify(img, patch, order, cfg.mean, cfg.std))
@@ -88,7 +89,7 @@ export async function createEncoder(device: GPUDevice, W: VisionWeights): Promis
         }
       }
       const addB = up(addRows), cosB = up(cosT), sinB = up(sinT)
-      let h = buf(T * C), h2 = buf(T * C)
+      const h = buf(T * C), h2 = buf(T * C) // the residual stream, and its value between a block's two halves
       const att = buf(T * C), qH = buf(T * C), kH = buf(T * C), vT = buf(T * C)
       const sN = buf(ROWS * C), sF = buf(ROWS * Math.max(F, 4 * C)), sQ = buf(ROWS * 3 * C)
       // query rows per attention block: the scores scratch [H, T, rows] stays under 32 MB
@@ -97,14 +98,24 @@ export async function createEncoder(device: GPUDevice, W: VisionWeights): Promis
       // the softmax runs in chunks of KC keys: partial maxima and partial sums per (head, 16 rows, chunk)
       const KC = 64, NC = Math.ceil(T / KC)
       const sPm = buf(H * (attRows / 16) * NC * 16), sPs = buf(H * (attRows / 16) * NC * 16)
+      // The value sum also splits the keys when a full block of rows alone is too few threads to
+      // fill the GPU (M1, a 48-row block against 8,160 keys: 56 G multiply-adds a second in one
+      // chunk, 138 in four); a block of 3,000 threads or more stays one chunk, which is faster
+      // there. The count is fixed per picture from the full block size, not per block: the
+      // blocks' sizes follow the time budget, and the sums must not depend on timing (a picture
+      // encodes to the same bits every time, which chat.restore relies on).
+      const NC2 = Math.max(1, Math.min(Math.ceil(T / 64), Math.ceil(3072 / ((D / 4) * (attRows / 16) * H))))
+      const KM = Math.ceil(T / NC2)
+      const sPp = buf(H * (D / 4) * (attRows / 16) * NC2 * 64)
       const out = buf((T / 4) * cfg.proj)
+      scopeOpen = false
+      if (await device.popErrorScope()) throw new Error(`bitgpu/vision: GPU out of memory for a ${img.width}x${img.height} picture (${T / 4} tokens); lower maxTokens`)
 
       // ---- dispatch helpers ----
-      const unis: GPUBuffer[] = []
       const dispatch = (pass: GPUComputePassEncoder, p: GPUComputePipeline, fields: Array<number | [number]>, bufs: GPUBuffer[], threads: number): void => {
-        const ab = new ArrayBuffer(32), dv = new DataView(ab)
+        const ab = new ArrayBuffer(48), dv = new DataView(ab)
         fields.forEach((v, i) => (Array.isArray(v) ? dv.setFloat32(i * 4, v[0], true) : dv.setUint32(i * 4, v >>> 0, true)))
-        const u = device.createBuffer({ size: 32, usage: 0x40 /* UNIFORM */ | CD })
+        const u = device.createBuffer({ size: 48, usage: 0x40 /* UNIFORM */ | CD })
         device.queue.writeBuffer(u, 0, ab)
         unis.push(u)
         pass.setPipeline(p)
@@ -142,10 +153,11 @@ export async function createEncoder(device: GPUDevice, W: VisionWeights): Promis
           kind: 'attn', rows: T, max: attRows, cost: ATT * T * C,
           enc: (ps, t0, m) => {
             const n16 = Math.ceil(m / 16) * 16
-            dispatch(ps, pScores, [T, H, D, t0, m, n16, [1 / Math.sqrt(D)], 0], [qH, kH, sS], T * (n16 / 16) * H)
+            dispatch(ps, pScores, [T, H, D, t0, m, n16, [1 / Math.sqrt(D)], 0], [qH, kH, sS], (T / 4) * (n16 / 8) * H)
             dispatch(ps, pSmax, [T, H, n16, KC], [sS, sPm], NC * (n16 / 16) * H)
             dispatch(ps, pSexp, [T, H, n16, KC], [sPm, sS, sPs], NC * (n16 / 16) * H)
-            dispatch(ps, pMix, [T, H, D, t0, m, n16, C, KC], [sS, vT, sPs, att], (D / 4) * (n16 / 16) * H)
+            dispatch(ps, pMix, [T, H, D, n16, KM, NC2, 0, 0], [sS, vT, sPp], NC2 * (D / 4) * (n16 / 16) * H)
+            dispatch(ps, pMixR, [T, H, D, t0, m, n16, C, KC, NC2, 0, 0, 0], [sPp, sPs, att], (D / 4) * (n16 / 16) * H)
           },
         })
         stages.push({
@@ -172,6 +184,11 @@ export async function createEncoder(device: GPUDevice, W: VisionWeights): Promis
       // ---- run, a time budget per submission ----
       const budgetMs = hooks.__VIT_BUDGET_MS ?? (isWebKit() ? 500 : 600)
       const stats: EncodeStats = { submits: 0, slowestMs: 0, gpuMs: 0 }
+      // Rate of the last submission, in work units per ms (a unit is about one multiply-add of
+      // a linear layer). Every picture starts from a small probe and grows at most 4x a step: a
+      // rate carried over from another picture (or from a submission that failed and so
+      // returned at once) could size one submission at many seconds.
+      let rate = 0
       let enc = device.createCommandEncoder()
       let pass = enc.beginComputePass()
       let pending = 0
@@ -182,20 +199,21 @@ export async function createEncoder(device: GPUDevice, W: VisionWeights): Promis
         await device.queue.onSubmittedWorkDone()
         const ms = performance.now() - t
         for (const u of unis.splice(0)) u.destroy()
-        if (pending > 0 && ms > 4) rate = rate > 0 ? Math.min(pending / ms, rate * 4) : pending / ms // a fast reading raises the rate 4x at most
+        if (pending > 0) {
+          const r = pending / Math.max(ms, 4) // under 4 ms the wait is mostly overhead: at least this fast
+          rate = rate > 0 ? Math.min(r, rate * 4) : r
+        }
         stats.submits++
         stats.gpuMs += ms
         stats.slowestMs = Math.max(stats.slowestMs, ms)
         hooks.__VIT_LOG?.push(ms)
-        if ((globalThis as { __VIT_DBG?: boolean }).__VIT_DBG) console.log(`vit submit ${stats.submits}: ${(pending / 1e9).toFixed(2)}G units ${ms.toFixed(0)} ms rate ${(rate / 1e6).toFixed(1)}M/ms`)
         pending = 0
         if (signal?.aborted) throw new DOMException('aborted', 'AbortError')
         enc = device.createCommandEncoder()
         pass = enc.beginComputePass()
       }
       const PROBE = 4e8 // units of the first submission, before any rate is known
-      const tap = hooks.__VIT_TAP
-      for (const st of tap ? stages.slice(0, tap[0]) : stages) {
+      for (const st of stages) {
         for (let t0 = 0; t0 < st.rows; ) {
           const limit = rate > 0 ? rate * budgetMs : PROBE
           let room = Math.floor((limit - pending) / st.cost)
@@ -216,10 +234,9 @@ export async function createEncoder(device: GPUDevice, W: VisionWeights): Promis
         }
       }
       pass.end()
-      const tapBuf = tap ? ({ h, h2, att, qH, kH, vT, x0, sN, sF, sQ, sS, out, add: addB } as Record<string, GPUBuffer>)[tap[1]] : out
-      const nOut = tap ? tapBuf.size / 4 : (T / 4) * cfg.proj
+      const nOut = (T / 4) * cfg.proj
       const rb = device.createBuffer({ size: nOut * 4, usage: 0x1 /* MAP_READ */ | CD })
-      enc.copyBufferToBuffer(tapBuf, 0, rb, 0, nOut * 4)
+      enc.copyBufferToBuffer(out, 0, rb, 0, nOut * 4)
       const tLast = performance.now()
       device.queue.submit([enc.finish()])
       await rb.mapAsync(0x1)
@@ -231,15 +248,16 @@ export async function createEncoder(device: GPUDevice, W: VisionWeights): Promis
       const rows = new Float32Array(rb.getMappedRange().slice(0))
       rb.unmap()
       rb.destroy()
+      // A dispatch the GPU refused leaves zeros or garbage and no exception: do not hand that on.
+      let sum = 0
+      for (let i = 0; i < rows.length; i += 7) sum += Math.abs(rows[i])
+      if (!(sum > 0) || !Number.isFinite(sum)) throw new Error('bitgpu/vision: the encoder produced no valid output (a GPU error during the encode?)')
       for (const u of unis.splice(0)) u.destroy()
-      const oom = await device.popErrorScope()
-      if (oom) throw new Error(`bitgpu/vision: GPU out of memory while encoding a ${img.width}x${img.height} image; lower maxTokens`)
       return { rows, grid: [gw / merge, gh / merge], stats }
-    } catch (e) {
-      await device.popErrorScope().catch(() => null)
-      throw e
     } finally {
+      if (scopeOpen) void device.popErrorScope().catch(() => null) // a throw while the buffers were being made
       for (const b of temps) b.destroy()
+      for (const u of unis) u.destroy()
     }
   }
   return { run, destroy: () => W.destroy() }

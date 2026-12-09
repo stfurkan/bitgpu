@@ -87,18 +87,25 @@ export async function loadMmproj(device: GPUDevice, url: string, opts: MmprojLoa
   const reader = stream.getReader()
   const made: GPUBuffer[] = []
   let gpuBytes = 0
+  // Each buffer is made inside its own error scope, closed in the same call: a scope left open
+  // across an await would interleave with the scopes the engine pushes on this device.
+  const scopes: Promise<GPUError | null>[] = []
   const gpu = (bytes: Uint8Array | Float32Array): GPUBuffer => {
     const size = Math.ceil(bytes.byteLength / 4) * 4
-    const b = device.createBuffer({ size, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST, mappedAtCreation: true })
-    new Uint8Array(b.getMappedRange()).set(new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength))
-    b.unmap()
+    device.pushErrorScope('out-of-memory')
+    let b: GPUBuffer
+    try {
+      b = device.createBuffer({ size, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST, mappedAtCreation: true })
+      new Uint8Array(b.getMappedRange()).set(new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength))
+      b.unmap()
+    } finally {
+      scopes.push(device.popErrorScope())
+    }
     made.push(b)
     gpuBytes += size
     return b
   }
   const destroy = (): void => { for (const b of made) b.destroy() }
-  device.pushErrorScope('out-of-memory')
-  let scopeOpen = true
   try {
     // ---- header: grow a prefix until it parses ----
     let have = new Uint8Array(0)
@@ -248,14 +255,12 @@ export async function loadMmproj(device: GPUDevice, url: string, opts: MmprojLoa
       gpuBytes,
       destroy,
     }
-    scopeOpen = false
-    const oom = await device.popErrorScope()
-    if (oom) throw new Error('bitgpu/vision: GPU out of memory while loading the vision file')
+    if ((await Promise.all(scopes)).some(Boolean)) throw new Error('bitgpu/vision: GPU out of memory while loading the vision file')
     return w
   } catch (e) {
     reader.cancel().catch(() => {})
-    if (scopeOpen) await device.popErrorScope().catch(() => null)
+    await Promise.allSettled(scopes)
     destroy()
-    throw e
+    throw e instanceof RangeError ? new Error(`bitgpu/vision: GPU out of memory while loading the vision file (${e.message})`) : e
   }
 }

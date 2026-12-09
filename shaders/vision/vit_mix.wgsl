@@ -1,17 +1,20 @@
-// Vision encoder, attention stage 4 of 4: the weighted sum of the values, o [T, C] rows
-// T0 .. T0 + N, from the unnormalized weights s [H, T, N16] (vit_sexp), their partial sums ps
-// [H, NG, NC, 16] and the transposed values vt [H, D/4, T]. The division by a row's sum of
-// weights happens here, once per output word.
+// Vision encoder, attention stage 4a: partial weighted sums of the values. From the
+// unnormalized weights s [H, T, N16] (vit_sexp) and the transposed values vt [H, D/4, T].
 //
-// A thread is (sixteen query rows, one head, four of the head's D values): per key it reads
-// one value word and the sixteen rows' weights (four consecutive words) and makes sixteen
-// multiply-adds. Both streams are contiguous over the keys.
-struct P { T: u32, H: u32, D: u32, T0: u32, N: u32, N16: u32, C: u32, KC: u32 };
+// A thread is (sixteen query rows, one head, four of the head's D values, one chunk of KM
+// keys): per key it reads one value word and the sixteen rows' weights (four consecutive
+// words) and makes sixteen multiply-adds; both streams are contiguous over the keys. Its
+// sixteen partial sums go to pp [H, NG, D/4, NC2, 16]; vit_mixr adds the chunks.
+// The keys are cut into NC2 chunks only when a block of rows is small: at the 2,116-token
+// ceiling a block is 48 rows, and one thread per (rows, head, values) walking all 8,000 keys
+// would be 768 threads (measured 2.5 times slower than four chunks). A large block is one chunk.
+// NC2 is the same for every block of a picture, so the sums do not depend on how the caller
+// cut the rows into blocks.
+struct P { T: u32, H: u32, D: u32, N16: u32, KM: u32, NC2: u32, _0: u32, _1: u32 };
 @group(0) @binding(0) var<uniform> p: P;
 @group(0) @binding(1) var<storage, read> s: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read> vt: array<vec4<f32>>;
-@group(0) @binding(3) var<storage, read> ps: array<vec4<f32>>;
-@group(0) @binding(4) var<storage, read_write> o: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read_write> pp: array<vec4<f32>>;
 
 fn spread(v: vec4<f32>, w: vec4<f32>) -> mat4x4<f32> { return mat4x4<f32>(v * w.x, v * w.y, v * w.z, v * w.w); }
 
@@ -20,10 +23,11 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
   let t = (wid.y * nwg.x + wid.x) * 64u + lid.x;
   let D4 = p.D / 4u;
   let NG = p.N16 / 16u;
-  if (t >= D4 * NG * p.H) { return; }
-  let dv = t % D4;
-  let g = (t / D4) % NG;
-  let h = t / (D4 * NG);
+  if (t >= p.NC2 * D4 * NG * p.H) { return; }
+  let c = t % p.NC2;
+  let dv = (t / p.NC2) % D4;
+  let g = (t / (p.NC2 * D4)) % NG;
+  let h = t / (p.NC2 * D4 * NG);
   let S4 = p.N16 / 4u;
   let sb = h * p.T * S4 + g * 4u;
   let vb = (h * D4 + dv) * p.T;
@@ -32,7 +36,8 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
   var a1 = mat4x4<f32>(Z, Z, Z, Z);
   var a2 = mat4x4<f32>(Z, Z, Z, Z);
   var a3 = mat4x4<f32>(Z, Z, Z, Z);
-  for (var j = 0u; j < p.T; j = j + 1u) {
+  let j1 = min(p.T, (c + 1u) * p.KM);
+  for (var j = c * p.KM; j < j1; j = j + 1u) {
     let v = vt[vb + j];
     let w = sb + j * S4;
     a0 = a0 + spread(v, s[w]);
@@ -40,16 +45,11 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
     a2 = a2 + spread(v, s[w + 2u]);
     a3 = a3 + spread(v, s[w + 3u]);
   }
-  let NC = (p.T + p.KC - 1u) / p.KC;
-  let row = (h * NG + g) * NC * 4u;
-  var l = mat4x4<f32>(Z, Z, Z, Z); // the sixteen rows' sums of weights
-  for (var k = 0u; k < NC; k = k + 1u) { l = l + mat4x4<f32>(ps[row + k * 4u], ps[row + k * 4u + 1u], ps[row + k * 4u + 2u], ps[row + k * 4u + 3u]); }
-  let C4 = p.C / 4u;
-  for (var i = 0u; i < 16u; i = i + 1u) {
-    let r = g * 16u + i;
-    if (r >= p.N) { break; }
-    var val = a0[i % 4u];
-    if (i >= 12u) { val = a3[i % 4u]; } else if (i >= 8u) { val = a2[i % 4u]; } else if (i >= 4u) { val = a1[i % 4u]; }
-    o[(p.T0 + r) * C4 + h * D4 + dv] = val / l[i / 4u][i % 4u];
+  let o = ((((h * NG + g) * D4 + dv) * p.NC2) + c) * 16u;
+  for (var i = 0u; i < 4u; i = i + 1u) {
+    pp[o + i] = a0[i];
+    pp[o + 4u + i] = a1[i];
+    pp[o + 8u + i] = a2[i];
+    pp[o + 12u + i] = a3[i];
   }
 }

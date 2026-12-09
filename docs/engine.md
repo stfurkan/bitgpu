@@ -57,6 +57,19 @@ await engine.generate(promptTokenIds, { repetitionPenalty: 1.15, noRepeatNgramSi
 engine.dispose()
 ```
 
+### Rows in place of tokens (`embeds`)
+
+`generate`, `prefill` and `forward` take `embeds: [{ at, rows, grid }]`: `rows`
+(`[columns * lines, hidden]` floats) are fed in place of the embeddings of the placeholder
+tokens at `[at, at + columns * lines)` of the prompt, with two-dimensional positions. This is
+how a picture enters a Qwen3.5 (hybrid) model: `bitgpu/vision` produces the rows, and
+`bitgpu/chat` places them ([pictures](vision.md)). A row of the block gets the positions (p0,
+p0 + line, p0 + column) on the three RoPE axes, and the block advances the text position by
+max(columns, lines), so after a picture a token's position is no longer its cache row; the
+engine keeps that map with the conversation (through `reuseCache`, snapshots, resets and
+aborted calls). A prompt without `embeds` runs exactly the code it ran before: the logits of
+text-only prompts are bit-identical to 0.26.
+
 ### KV cache modes (`kvCache`)
 
 The KV cache is what grows with conversation length (~224 KB per position at f32 on

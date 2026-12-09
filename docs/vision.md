@@ -91,23 +91,28 @@ The file streams into GPU buffers tensor by tensor (the page never holds more th
 besides the GPU copy). `vision.dispose()` frees the weights; pictures already encoded stay
 usable, so a page short of memory can encode and then drop the encoder.
 
-Time per picture, Ternary-Bonsai-2 2B's tower, MacBook Air M1:
+Time per picture, Ternary-Bonsai-2 2B's tower, MacBook Air M1 (the 9B / 27B tower takes about a
+third longer):
 
-| tokens | Chrome 159 | llama.cpp (Metal), for scale |
-| --- | --- | --- |
-| 48 (256 x 192) | 0.34 s | |
-| 160 (512 x 320) | 1.2 s | |
-| 300 (640 x 480) | 2.5 s | 0.83 s |
-| 576 (768 x 768) | 5.8 s | 1.7 s |
+| tokens | picture | Chrome 159 | llama.cpp (Metal), for scale | prefill of the tokens, 2B |
+| --- | --- | --- | --- | --- |
+| 48 | 256 x 192 | 0.37 s | | |
+| 160 | 512 x 320 | 1.2 s | | |
+| 300 | 640 x 480 | 2.5 s | 0.83 s | 1.4 s |
+| 576 | 768 x 768 | 5.7 s | 1.7 s | |
+| 768 | 1024 x 768 | 8.7 s | | 3.3 s |
+| 2040 | 1920 x 1080 | 54 s | | 9 s |
 
-Then the language model prefills the picture's tokens like any prompt (1.4 s for the 300-token
-picture on the 2B).
+The linear layers grow with the token count and attention with its square, which is what
+makes the top of the range slow: a phone photo at the default ceiling takes about a minute to
+encode on this machine. With `maxTokens: 1024` the same photo runs at 1152 x 864 (972 tokens)
+in 13 to 15 s, with 576 in about 6 s.
 
 While it encodes, working memory is six times the patch rows (patches x width x 4 bytes each)
 plus at most 32 MB of attention scores and some scratch: about 120 MB for 576 tokens, about
 300 MB at the 2,116-token ceiling, freed when the picture is done. Work is submitted to the GPU in pieces sized by time (about 0.6 s each),
 because one long submission makes WebKit drop the GPU device and stalls everything else on the
-machine; the longest submission in the runs above was 0.7 s.
+machine; the longest submission in the runs above was 0.9 s.
 
 ## How it is computed, and checked
 

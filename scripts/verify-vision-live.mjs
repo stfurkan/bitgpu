@@ -15,7 +15,8 @@
 //   4. two turns: the second extends the cache, and the same conversation rendered cold ==
 //      llama-server; a restored snapshot continues as the live conversation does; at the engine
 //      level a picture prompt prefilled in two calls (reuseCache) == in one
-//   5. time per picture and the longest GPU submission (WebKit ends one at about three seconds)
+//   5. time per picture and the longest GPU submission (WebKit ends one at about three seconds);
+//      a picture encodes to the same bits every time, whatever the time budget cuts the work into
 //
 // Needs examples/model-t2-2b-gguf with the Q2_0 weights, the mmproj-Q8_0 file and the tokenizer
 // beside the manifest; python3 with numpy and pillow; llama.cpp on PATH for the llama parts
@@ -73,6 +74,7 @@ async function inPage({ dir, GGUF, MMPROJ, pics, question, nText, llama, fixture
   const { createChat } = await import('/dist/chat.js')
   const bin = async (u) => new Uint8Array(await (await fetch(u)).arrayBuffer())
   const emb = async (u) => new Float32Array((await bin(u)).buffer.slice(8))
+  const bits = (a) => { let h = 2166136261; const u = new Uint32Array(a.buffer, a.byteOffset, a.length); for (let i = 0; i < u.length; i++) h = Math.imul(h ^ u[i], 16777619) >>> 0; return h }
   const stat = (a, b) => { let d2 = 0, n2 = 0, m2 = 0, dot = 0, mx = 0; for (let i = 0; i < b.length; i++) { d2 += (a[i] - b[i]) ** 2; n2 += b[i] ** 2; m2 += a[i] ** 2; dot += a[i] * b[i]; mx = Math.max(mx, Math.abs(a[i] - b[i])) } return { rel: Math.sqrt(d2 / n2), cos: dot / Math.sqrt(n2 * m2), max: mx, len: a.length === b.length } }
   let lost = null
   const mk = async (o = {}) => { const p = await fromGguf(`${dir}/${GGUF}`); return createEngine({ manifest: p.manifest, aux: p.aux, dataUrl: `${dir}/${GGUF}`, maxSeqLen: 2048, onDeviceLost: (i) => { lost = String((i && i.message) || i) }, ...o }) }
@@ -97,6 +99,11 @@ async function inPage({ dir, GGUF, MMPROJ, pics, question, nText, llama, fixture
     for (let i = 0; i < rgb.data.length; i++) if (rgb.data[i] !== want[8 + i]) r.pixelsOff++
     r.sizeOk = new DataView(want.buffer).getUint32(0, true) === rgb.width && new DataView(want.buffer).getUint32(4, true) === rgb.height
     const e2 = await vision.encode(blob)
+    // again under a quarter of the time budget (other block sizes): the same bits
+    globalThis.__VIT_BUDGET_MS = 150
+    const e3 = await vision.encode(blob)
+    delete globalThis.__VIT_BUDGET_MS
+    r.sameBits = bits(e.rows) === bits(e2.rows) && bits(e.rows) === bits(e3.rows)
     r.ms = e2.ms
     r.submits = e2.stats.submits
     r.slowest = e2.stats.slowestMs
@@ -163,6 +170,7 @@ for (const r of out.pics) {
   check('pixels == Pillow', r.sizeOk && r.pixelsOff === 0, r.pixelsOff ? `${r.pixelsOff} values differ` : '')
   check('embeddings == numpy', r.numpy.len && r.numpy.rel < 5e-4, `rel ${r.numpy.rel.toExponential(2)} max|d| ${r.numpy.max.toExponential(2)} cos ${r.numpy.cos.toFixed(7)}`)
   if (r.llama) check('embeddings vs llama.cpp (Metal)', r.llama.len && r.llama.cos > 0.999, `cos ${r.llama.cos.toFixed(6)} rel ${r.llama.rel.toExponential(2)}`)
+  check('the same bits when encoded again, and under another time budget', r.sameBits)
   check('longest submission under 2 s', Math.max(r.slowest, r.firstSlowest) < 2000)
   if (r.think !== undefined && llama) {
     // llama-mtmd-cli prints the opened think block and counts its tokens in -n

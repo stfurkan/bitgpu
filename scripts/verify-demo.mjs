@@ -134,7 +134,7 @@ try {
     s = await ask('Which shapes are in this picture, and what colours are they?')
     check(noError(s) && s.pics === 1 && /rectangle|square|circle|red|blue/i.test(s.bubbles.at(-1)[1]), 'a reply about the picture', JSON.stringify(s.bubbles.at(-1)).slice(0, 170))
     check(/picture 300 tokens/.test(s.metas.at(-1) ?? ''), 'the reply reports the picture as 300 tokens', (s.metas.at(-1) ?? '').slice(0, 110))
-    check(visionRequests.some((u) => /mmproj/.test(u)) && visionRequests.filter((u) => /mmproj/.test(u)).length === 1, 'the vision file was fetched once, when the picture was sent')
+    check(visionRequests.filter((u) => /huggingface\.co.*mmproj/.test(u)).length === 1, 'the vision file was fetched once, when the picture was sent', `${visionRequests.filter((u) => /mmproj/.test(u)).length} request(s) incl. the local redirect`)
     s = await ask('Is the circle on the left or on the right?')
     check(noError(s) && /cache reused/.test(s.metas.at(-1) ?? ''), 'a text follow-up extends the cache', (s.metas.at(-1) ?? '').slice(0, 90))
     // reload: the session comes back with its picture, and continues without the encoder

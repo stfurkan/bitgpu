@@ -31,7 +31,7 @@ let fail = 0
 const check = (name, ok, detail = '') => { console.log(`  [${ok ? 'PASS' : 'FAIL'}] ${name}${detail ? '  ' + detail : ''}`); if (!ok) fail++ }
 
 // ---- 1. bundles ----
-const KERNELS = ['vit_linear', 'vit_norm', 'vit_split', 'vit_scores', 'vit_smax', 'vit_sexp', 'vit_mix']
+const KERNELS = ['vit_linear', 'vit_norm', 'vit_split', 'vit_scores', 'vit_smax', 'vit_sexp', 'vit_mix', 'vit_mixr']
 const dist = (f) => readFileSync(join(REPO, 'dist', f), 'utf8')
 const chunksOf = (f) => [...dist(f).matchAll(/from\s*["']\.\/([^"']+)["']/g)].map((m) => m[1])
 for (const f of ['index.js', 'chat.js', 'gguf.js']) {
@@ -71,7 +71,9 @@ async function inPage({ params }) {
       const want = await rawImage(`${im.name}.rgb`)
       const got = globalThis.__VIT_RGB
       let diff = 0; for (let i = 0; i < want.data.length; i++) if (want.data[i] !== got.data[i]) diff++
+      globalThis.__VIT_BUDGET_MS = 1 // other block sizes and submissions: the bits must not follow the timing
       const e2 = await vision.encode(raw)
+      delete globalThis.__VIT_BUDGET_MS
       const gold = await f32(`${im.name}.emb`, 8)
       // the same pixels as RGBA, and through a canvas where there is one
       const rgba = new Uint8ClampedArray(raw.width * raw.height * 4); for (let i = 0, j = 0; i < raw.data.length; i += 3, j += 4) { rgba[j] = raw.data[i]; rgba[j + 1] = raw.data[i + 1]; rgba[j + 2] = raw.data[i + 2]; rgba[j + 3] = 255 }
@@ -176,7 +178,7 @@ check('size rule == reference', out.sizes.every((s) => s[4] === s[6] && s[5] ===
 for (const im of out.images) {
   check(`picture ${im.name}: resized to ${im.wantSize.join('x')}, pixels == Pillow`, im.size.join() === im.wantSize.join() && im.pixelsOff === 0, im.pixelsOff ? `${im.pixelsOff} values differ` : '')
   check(`picture ${im.name}: ${im.wantGrid.join('x')} tokens, embeddings == numpy`, im.grid.join() === im.wantGrid.join() && im.len && im.rel < 2e-4, `rel ${im.rel.toExponential(2)} max|d| ${im.max.toExponential(2)}`)
-  check(`picture ${im.name}: same bits when encoded again, from RGBA${im.viaCanvas === null ? '' : ', from a canvas, a PNG blob and an ImageBitmap'}`, im.again && im.rgba && im.viaCanvas !== false)
+  check(`picture ${im.name}: same bits when encoded again under another time budget, from RGBA${im.viaCanvas === null ? '' : ', from a canvas, a PNG blob and an ImageBitmap'}`, im.again && im.rgba && im.viaCanvas !== false)
 }
 check('prompt with two pictures: logits == numpy', out.prompt.len && out.prompt.rel < 2e-3 && out.prompt.argmax === params.argmax_last, `rel ${out.prompt.rel.toExponential(2)} max|d| ${out.prompt.max.toExponential(2)} argmax ${out.prompt.argmax} (numpy ${params.argmax_last})`)
 check('the grid of a picture changes the logits (positions are applied)', out.prompt.gridMatters)
