@@ -1,4 +1,5 @@
-"""Reference embeddings for a picture: Pillow for the resize, tools/vision_numpy.py for the tower.
+"""Reference embeddings for a picture: Pillow for the resize (horizontal pass, then vertical: see
+vision_numpy.resize_bicubic), tools/vision_numpy.py for the tower.
 
   python3 tools/reference-vision.py <mmproj.gguf> <image> <out-prefix> [--min-tokens N] [--max-tokens N]
 
@@ -14,7 +15,7 @@ import numpy as np
 from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).parent))
-from vision_numpy import forward, read_gguf, target_size  # noqa: E402
+from vision_numpy import forward, read_gguf, resize_bicubic, target_size  # noqa: E402
 
 args = sys.argv[1:]
 opt = {"--min-tokens": 8, "--max-tokens": 2116}
@@ -28,8 +29,7 @@ meta, W = read_gguf(mmproj)
 align = meta["clip.vision.patch_size"] * meta.get("clip.vision.spatial_merge_size", 2)
 im = Image.open(image).convert("RGB")
 tw, th = target_size(im.width, im.height, align, opt["--min-tokens"] * align * align, opt["--max-tokens"] * align * align)
-if (tw, th) != im.size:
-    im = im.resize((tw, th), Image.BICUBIC)
+im = resize_bicubic(im, tw, th)
 rgb = np.asarray(im, np.uint8)
 Path(prefix + ".rgb").write_bytes(struct.pack("<II", tw, th) + rgb.tobytes())
 emb, (nx, ny) = forward(meta, W, rgb)

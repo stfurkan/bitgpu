@@ -122,8 +122,10 @@ The computation follows llama.cpp's for these towers step by step (its Qwen3-VL 
 a picture gives the same tokens there and here:
 
 - the size rule above, in f32, rounding half to even;
-- Pillow's antialiased bicubic resize on 8-bit values in fixed point, ported value for value
-  (the browser's own scaler differs between browsers and is not used);
+- Pillow's antialiased bicubic resize on 8-bit values in fixed point, ported value for value,
+  the horizontal pass first (llama.cpp's order, and Pillow's own up to version 12; Pillow 13
+  picks the order per picture, which changes some values by 1 or 2). The browser's own scaler
+  differs between browsers and is not used;
 - patches of 16 x 16 in 2 x 2 blocks, the two patch kernels summed, the learned position table
   resized bilinearly to the patch grid, a two-dimensional RoPE inside the tower's attention,
   GELU in its tanh form, four patches joined per output row, two projector layers;

@@ -99,6 +99,18 @@ def target_size(width, height, align, min_px, max_px):
     return w, h
 
 
+def resize_bicubic(im, tw, th):
+    """Pillow's antialiased bicubic resize with the horizontal pass first, then the vertical one
+    (each on 8-bit values): the order llama.cpp's port of it has, and Pillow itself up to 12.
+    Pillow 13 picks the order per picture, so the two passes are asked for one at a time here."""
+    from PIL import Image
+    if im.width != tw:
+        im = im.resize((tw, im.height), Image.BICUBIC)
+    if im.height != th:
+        im = im.resize((tw, th), Image.BICUBIC)
+    return im
+
+
 def gelu(x):
     return 0.5 * x * (1.0 + np.tanh(0.7978845608028654 * x * (1.0 + 0.044715 * x * x)))
 

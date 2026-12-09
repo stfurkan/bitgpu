@@ -109,7 +109,7 @@ def write(model_dir, W, cfg, qn, hidden, vocab):
         raw = np.asarray(Image.fromarray(rs.randint(0, 256, (max(2, h // 7), max(2, w // 7), 3)).astype(np.uint8)).resize((w, h), Image.BILINEAR), np.uint8)
         tw, th = vn.target_size(w, h, align, 8 * align * align, 2116 * align * align)
         im = Image.fromarray(raw)
-        res = np.asarray(im.resize((tw, th), Image.BICUBIC) if (tw, th) != (w, h) else im, np.uint8)
+        res = np.asarray(vn.resize_bicubic(im, tw, th), np.uint8)
         emb, (nx, ny) = vn.forward(vmeta, VW, res)
         open(os.path.join(fx, f"{name}.raw"), "wb").write(struct.pack("<II", w, h) + raw.tobytes())
         open(os.path.join(fx, f"{name}.rgb"), "wb").write(struct.pack("<II", tw, th) + res.tobytes())
