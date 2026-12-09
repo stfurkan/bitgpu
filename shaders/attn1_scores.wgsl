@@ -28,6 +28,8 @@
 // outermost every query walked the whole cache again, and a long prefill was bound by memory
 // traffic: 4,096 cached positions x 256 queries on an M1, f32 cache, 78 -> 31 ms per layer for
 // the scores and 82 -> 13 ms for the value sum. A thread's own arithmetic is unchanged.
+// ROLL = 1 keeps the query outermost: with the rotation at read the new order measured slower in
+// Chrome on an M1 (4,000-token prefill 28 -> 33 s), the old one the same as before.
 //
 // Sum order: four key words per loop step, added as (a + b) + (c + d) before joining the running
 // sum, so the chain of dependent adds is a quarter as long. WebKit runs this stage 2-2.5x
@@ -49,8 +51,9 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
   let S = max(p.S, 1u);
   let Lm = p.L + S - 1u;                  // positions the last query sees: the row length of scores
   if (t >= S * Lm * p.KV) { return; }
-  let s = t % S;                          // the query innermost: see "Order" above
-  let r = t / S;                          // key row = position * KV + kv head
+  // the query innermost, except under ROLL: see "Order" above
+  let s = select(t % S, t / (Lm * p.KV), ROLL == 1u);
+  let r = select(t / S, t % (Lm * p.KV), ROLL == 1u); // key row = position * KV + kv head
   let j = r / p.KV;
   let k = r % p.KV;
   if (j >= p.L + s) { return; }           // causal: not visible to this query
