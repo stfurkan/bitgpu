@@ -377,6 +377,55 @@ slower there (Safari 27.2, M1: 0.58x on the 1.7B). Compiled with its inner loops
 it is 2.5 times faster than they are, so since 0.25 WebKit prefills in integer too, with
 every segment still sized to about one second (WebKit ends a GPU job at three).
 
+<a id="long-prompts"></a>
+#### Long prompts
+
+A prefill segment runs its rows through the decode step's attention kernels, S queries per
+dispatch. Up to 0.25 the query was the outermost index of those dispatches, so every query of
+a segment walked the whole K and V cache again and a long prefill was bound by memory traffic,
+not arithmetic: with the `'f32'` cache a 4000-token prompt on the 1.7B spent three quarters of
+its time in attention. Since 0.26 the query is the innermost index: the threads that read one
+key or value row sit next to each other and the row comes from memory once for all of them.
+Each thread's arithmetic is the same, so the values are bit for bit what they were (the kernel
+gate compares them), and the scratch buffers are sized as before (at most 32 MB each).
+
+The hybrid Ternary-Bonsai-2 models used a serial kernel for the attention of a segment (one
+workgroup per query, walking the positions with a workgroup reduction each). Their segments
+now take the same staged kernels as their decode steps, so the six attention layers of the 2B
+no longer dominate a long prefill.
+
+Prefill time in seconds, MacBook Air M1, default `activation`, 0.25 -> 0.26 (random token
+ids; the greedy tokens after the prompt are the same on both versions in every cell):
+
+| Chrome 159 | 1000 tokens | 4000 tokens | 8000 tokens |
+| --- | --- | --- | --- |
+| Bonsai 1.7B, `'f32'` | | 38.2 -> **19.6** | |
+| Bonsai 1.7B, `'f16'` | 3.1 -> 3.1 | 21.4 -> **19.2** | 86.7 -> **57.3** |
+| Bonsai 1.7B, `'q8'` | 3.1 -> 3.1 | 20.6 -> 20.0 | 71.8 -> **60.6** |
+| Ternary-Bonsai-2 2B, `'f16'` | 5.4 -> **4.3** | 38.4 -> **18.5** | 125.7 -> **41.2** |
+| Ternary-Bonsai-2 2B, `'q8'` | 5.5 -> **4.2** | 42.4 -> **18.8** | 133.4 -> **40.6** |
+
+| Safari 27.2 | 1000 tokens | 4000 tokens | 8000 tokens |
+| --- | --- | --- | --- |
+| Bonsai 1.7B, `'f16'` | 3.4 -> 3.5 | 27.9 -> **20.4** | 106.2 -> **62.4** |
+| Bonsai 1.7B, `'q8'` | 3.5 -> 3.5 | 28.6 -> **22.7** | 101 -> **73** |
+| Ternary-Bonsai-2 2B, `'f16'` | 5.6 -> **4.5** | 38.4 -> **19.4** | 125.9 -> **42.6** |
+| Ternary-Bonsai-2 2B, `'q8'` | 5.9 -> **4.5** | 44.7 -> **19.6** | 152.1 -> **44.1** |
+
+The `'f32'` and `'f16'` caches gain the most because they are the largest; `'q8'` on the 1.7B
+still fitted the GPU's caches at 4000 tokens and gains from 8000 on. What is left on the 1.7B
+is the arithmetic itself, which grows with the square of the prompt. In Safari no waited
+segment took longer than 1.2 s in any of these runs (WebKit ends a GPU job at three). The
+fused form NVIDIA adapters run (`attn1_flash`) keeps its order: it has not been measured.
+
+The thread-per-row scores kernel (`attn1_scores`: WebKit's form of the stage at every depth,
+and the short form elsewhere) also adds four key words per loop step, as (a + b) + (c + d),
+before they join the running sum. The chain of dependent adds is a quarter as long, and
+WebKit runs the stage 2 to 2.5 times faster (per layer, any cache mode). A decode step deep
+into a conversation in Safari, 1.7B: 34 -> 38-40 tok/s at 4000 tokens, 24 -> 27-30 at 8000.
+The sums differ from 0.25's in the last bit; prefill and decode use the same kernel, so a
+prefilled row still equals the decode step's.
+
 <a id="webkit"></a>
 #### WebKit
 

@@ -29,9 +29,11 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
   let Lm = p.L + S - 1u;
   let chunks = (Lm + P - 1u) / P;
   if (wg >= S * chunks * p.KV) { return; }
-  let k = wg % p.KV;
-  let ch = (wg / p.KV) % chunks;
-  let s = wg / (p.KV * chunks);
+  // the query innermost: the workgroups that read one chunk of value rows run next to each
+  // other (see "Order" in attn1_scores.wgsl)
+  let s = wg % S;
+  let k = (wg / S) % p.KV;
+  let ch = wg / (S * p.KV);
   let Ls = p.L + s;                       // positions this query sees
   if (ch * P >= Ls) { return; }           // a chunk past this query's positions: nothing to add, never read
   let c = lid.x % D4;

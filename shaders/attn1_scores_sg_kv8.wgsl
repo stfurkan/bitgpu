@@ -42,9 +42,11 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
   // no early return: the subgroup reduction below needs every thread (a padded grid computes
   // on clamped indices and writes nothing)
   let live = wg < S * chunks * p.KV;
-  let k = wg % p.KV;
-  let ch = (wg / p.KV) % chunks;
-  let s = min(wg / (p.KV * chunks), S - 1u);
+  // the query innermost: the workgroups that read one chunk of key rows run next to each other
+  // (see "Order" in attn1_scores.wgsl)
+  let s = wg % S;
+  let k = (wg / S) % p.KV;
+  let ch = wg / (S * p.KV);
   let Ls = p.L + s;                       // positions this query sees
   let D4 = p.D / 4u;
   let c0 = lid.x;

@@ -252,11 +252,14 @@ export function createHybridLayer(env: LayerEnv) {
       appendKV(pass, vv, 1, li, S * KV, posBase * KV)
       const att = actBuf(S * H * Dh)
       const aP: Array<['u' | 'f', number]> = [['u', S], ['u', H], ['u', KV], ['u', Dh], ['f', 1 / Math.sqrt(Dh)], ['u', posBase], ['u', 0], ['u', 0]]
-      if (S === 1 && !rt.FORCE_SLOW && (globalThis as { __ATTN1?: boolean }).__ATTN1 !== false) {
-        // a decode step: every cached position its own thread (attn1_scores), then softmax and
-        // the weighted sum of V (attn1_mix) - two short dispatches whose time does not grow with
-        // the context, where the online kernel below walks the positions in series
-        attn1(pass, qr, li, posBase + 1, att)
+      const hook = globalThis as { __ATTN1?: boolean; __ATT_ROWS?: boolean }
+      if (!rt.FORCE_SLOW && hook.__ATTN1 !== false && (S === 1 || hook.__ATT_ROWS !== false)) {
+        // the staged kernels (attn1_*): every cached position its own thread, so a decode step's
+        // time does not grow with the context, and the S rows of a prefill segment in the same
+        // dispatches, each computed as the decode step computes it. The online kernel below
+        // walks the positions in series, one workgroup reduction per position: at 4,000 tokens
+        // it was most of the prefill (globalThis.__ATT_ROWS = false keeps it for S > 1).
+        attn1(pass, qr, li, posBase + 1, att, S)
       } else if (kv8) runN(pass, 'attention_online_cache_kv8', aP, [qr, Kc[li], Ksc[li], Vc[li], Vsc[li]], att, S * H)
       else runN(pass, 'attention_online_cache', aP, [qr, Kc[li], Vc[li]], att, S * H)
       // output gate: att * sigmoid(gate), the gate being the second half of the doubled q

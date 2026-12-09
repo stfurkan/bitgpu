@@ -23,6 +23,16 @@
 // [positions, D/2]; with ROLL = 0 they are bound to any buffer and not read.
 //
 // The subgroup form of this stage is attn1_scores_sg.wgsl (faster where subgroups exist).
+//
+// Order: the S queries are the innermost index, so the threads that read one key row (S > 1) sit
+// next to each other and the row comes from memory once for all of them. With the query
+// outermost every query walked the whole cache again, and a long prefill was bound by memory
+// traffic: 4,096 cached positions x 256 queries on an M1, f32 cache, 78 -> 31 ms per layer for
+// the scores and 82 -> 13 ms for the value sum. A thread's own arithmetic is unchanged.
+//
+// Sum order: four key words per loop step, added as (a + b) + (c + d) before joining the running
+// sum, so the chain of dependent adds is a quarter as long. WebKit runs this stage 2-2.5x
+// faster that way (one thread per key row is its form of the stage at every depth).
 override ROLL: u32 = 0u;
 override G: u32 = 1u;         // query heads per kv head (H / KV), at most 8
 struct Params { H: u32, KV: u32, D: u32, L: u32, scale: f32, S: u32, R0: u32, _2: u32 };
@@ -40,8 +50,8 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
   let S = max(p.S, 1u);
   let Lm = p.L + S - 1u;                  // positions the last query sees: the row length of scores
   if (t >= S * Lm * p.KV) { return; }
-  let s = t / (Lm * p.KV);
-  let r = t % (Lm * p.KV);                // key row = position * KV + kv head
+  let s = t % S;                          // the query innermost: see "Order" above
+  let r = t / S;                          // key row = position * KV + kv head
   let j = r / p.KV;
   let k = r % p.KV;
   if (j >= p.L + s) { return; }           // causal: not visible to this query
@@ -54,9 +64,15 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
     for (var b = 0u; b < p.D / 32u; b = b + 1u) {
       var blk: array<f32, 8>;
       for (var g = 0u; g < G; g = g + 1u) { blk[g] = 0.0; }   // by hand: see `la` in matmul_pop.wgsl
-      for (var i = b * 8u; i < b * 8u + 8u; i = i + 1u) {
-        let kk = unpack4x8snorm(kcQ[kb + i]);
-        for (var g = 0u; g < G; g = g + 1u) { blk[g] = blk[g] + dot(q[qb + g * D4 + i], kk); }
+      for (var i = b * 8u; i < b * 8u + 8u; i = i + 4u) {
+        let k0 = unpack4x8snorm(kcQ[kb + i]);
+        let k1 = unpack4x8snorm(kcQ[kb + i + 1u]);
+        let k2 = unpack4x8snorm(kcQ[kb + i + 2u]);
+        let k3 = unpack4x8snorm(kcQ[kb + i + 3u]);
+        for (var g = 0u; g < G; g = g + 1u) {
+          let o = qb + g * D4 + i;
+          blk[g] = blk[g] + ((dot(q[o], k0) + dot(q[o + 1u], k1)) + (dot(q[o + 2u], k2) + dot(q[o + 3u], k3)));
+        }
       }
       let sc = kcS[ks + b];
       for (var g = 0u; g < G; g = g + 1u) { acc[g] = acc[g] + blk[g] * sc; }

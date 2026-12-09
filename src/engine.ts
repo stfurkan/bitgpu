@@ -311,6 +311,8 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   const plan = planWeights(manifest, headShared)
   let needBind = plan.needBind // largest single storage buffer/binding the loader will create
   const weightBytes = plan.weightBytes // total weight VRAM, for the OOM message
+  // attn1_scores reads a key row four vec4 at a time
+  if (A.head_dim % 16 !== 0) throw new Error(`bitgpu: head_dim must be divisible by 16 (got ${A.head_dim})`)
   if (kv8 && A.head_dim % 32 !== 0)
     throw new Error(`bitgpu: kvCache 'q8' needs head_dim divisible by 32 (got ${A.head_dim}); use 'f16' or 'f32' for this model`)
   // Non-weight bindings that also count against the limit: a per-layer KV buffer at full
