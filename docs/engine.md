@@ -417,6 +417,8 @@ still fitted the GPU's caches at 4000 tokens and gains from 8000 on. What is lef
 is the arithmetic itself, which grows with the square of the prompt. In Safari no waited
 segment took longer than 1.2 s in any of these runs (WebKit ends a GPU job at three). The
 fused form NVIDIA adapters run (`attn1_flash`) keeps its order: it has not been measured.
+Sink mode (`overflow: 'sinks'`) keeps the old order in the scores kernel too: with the key
+rotation at read the new one measured slower, so its prefill is as fast as on 0.25.
 
 The thread-per-row scores kernel (`attn1_scores`: WebKit's form of the stage at every depth,
 and the short form elsewhere) also adds four key words per loop step, as (a + b) + (c + d),
