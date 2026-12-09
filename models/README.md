@@ -19,6 +19,11 @@ convert.
 | `ternary-bonsai-2.5-27b-ptq1_0-gguf` | 5120 / 64 | 5.99 GB | [prism-ml/Ternary-Bonsai-2.5-27B-GGUF](https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF) (`Ternary-Bonsai-2.5-27B-PTQ1_0.gguf`; same architecture as the 2 27B, checked the same way) |
 | `ternary-bonsai-2-{2b,4b,9b}-ptq1_0-gguf` | same | 429 MB / 950 MB / 2.0 GB | the same repos' `...-PTQ1_0.gguf`: the same weights in 17% fewer bytes, about 1-2 s more load time (see the [README](../docs/models.md#any-supported-gguf-zero-steps-bitgpugguf)) |
 
+The manifests of the Ternary-Bonsai-2 models and the 27B models also name the model's vision
+file (`vision.mmproj`: `...-mmproj-Q8_0.gguf` in the same Hub repo, 0.36 GB for the 2B and 4B,
+0.62 GB for the 9B and 27B). Nothing fetches it unless an app calls `createVision(engine)` from
+[`bitgpu/vision`](../docs/vision.md).
+
 GGUF is the only weight container (format: [docs/FORMAT.md](../docs/FORMAT.md)). The
 ONNX-derived directories (`bonsai-1.7b`, `bonsai-4b`, `bonsai-8b`) were removed in 0.20.0; the
 `-gguf` directories carry the same weights.

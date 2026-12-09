@@ -1,0 +1,199 @@
+// Weight-free gate for image input (`npm run test:vision`): the built `bitgpu/vision` encoder and
+// the engine's embedding rows, on the synthetic hybrid model and a synthetic vision file in the
+// real mmproj format (tools/synth_vision.py; Q8_0 matrices and an F16 `ffn_down`, as the 9B / 27B
+// towers have). The references are numpy (tools/vision_numpy.py, tools/qwen35_numpy.py) and
+// Pillow, none of which shares code with the kernels.
+//
+//   1. the bundles: dist/index.js, chat.js and gguf.js hold no vision kernel; vision.js holds them
+//   2. the size rule == the reference's on a list of picture sizes (both pixel limits)
+//   3. the resize == Pillow's bicubic, value for value
+//   4. embeddings == numpy on three pictures (one needs a pixel resize, two a resized position
+//      table), and encoding twice gives the same bits; a raw-pixel source == the same PNG as a Blob
+//   5. a prompt with two pictures: forward() logits == numpy (rows injected, multi-axis positions)
+//   6. state: a picture turn then reuseCache == the whole conversation cold; restore of a
+//      snapshot == the live conversation; after resetCache, an aborted prefill and a stop-token
+//      turn the next text-only prompt == a fresh engine; text-only logits are not touched by the
+//      code path (== an engine that never saw a picture, bit for bit)
+//   7. errors: a vision file for another hidden size, embeds on a dense model shape
+//
+//   python3 tools/gen-synth-qwen35.py && npm run build && node scripts/verify-vision.mjs
+// Needs system Chrome + WebGPU. BROWSER=safari runs it through safaridriver.
+import { existsSync, readFileSync, statSync } from 'node:fs'
+import { join } from 'node:path'
+import { REPO, runInBrowser, serve } from './vision-driver.mjs'
+
+const FX = join(REPO, 'test-fixtures', 'vision-synth')
+const MODEL = join(REPO, 'examples', 'model-synth-qwen35')
+if (!existsSync(join(MODEL, 'mmproj-synth.gguf'))) { console.log('stage the fixtures first: python3 tools/gen-synth-qwen35.py'); process.exit(1) }
+if (!existsSync(join(REPO, 'dist', 'vision.js'))) { console.log('build first: npm run build'); process.exit(1) }
+const params = JSON.parse(readFileSync(join(FX, 'params.json'), 'utf8'))
+let fail = 0
+const check = (name, ok, detail = '') => { console.log(`  [${ok ? 'PASS' : 'FAIL'}] ${name}${detail ? '  ' + detail : ''}`); if (!ok) fail++ }
+
+// ---- 1. bundles ----
+const KERNELS = ['vit_linear', 'vit_norm', 'vit_split', 'vit_scores', 'vit_smax', 'vit_sexp', 'vit_mix']
+const dist = (f) => readFileSync(join(REPO, 'dist', f), 'utf8')
+const chunksOf = (f) => [...dist(f).matchAll(/from\s*["']\.\/([^"']+)["']/g)].map((m) => m[1])
+for (const f of ['index.js', 'chat.js', 'gguf.js']) {
+  const text = [f, ...chunksOf(f)].map(dist).join('\n')
+  check(`dist/${f} holds no vision kernel`, !KERNELS.some((k) => text.includes(k)) && !/vision/i.test(chunksOf(f).join(' ')), `(${(statSync(join(REPO, 'dist', f)).size / 1024).toFixed(0)} KB${chunksOf(f).length ? ', imports ' + chunksOf(f).join(', ') : ''})`)
+}
+check('dist/vision.js holds the vision kernels', KERNELS.every((k) => dist('vision.js').includes(k)), `(${(statSync(join(REPO, 'dist', 'vision.js')).size / 1024).toFixed(0)} KB)`)
+check('dist/index.js does not import dist/vision.js', !/vision/.test(chunksOf('index.js').join(' ')) && !dist('index.js').includes("vision.js"))
+
+// ---- the in-page part ----
+async function inPage({ params }) {
+  const out = { ua: navigator.userAgent.replace(/.*(Chrome|Version)\/(\d+[.\d]*).*/, '$1 $2') }
+  try {
+    const { createEngine } = await import('/dist/index.js')
+    const { createVision } = await import('/dist/vision.js')
+    const dir = '/examples/model-synth-qwen35'
+    const bin = async (n) => new Uint8Array(await (await fetch(`/test-fixtures/vision-synth/${n}`)).arrayBuffer())
+    const rawImage = async (n) => { const b = await bin(n); const dv = new DataView(b.buffer); return { width: dv.getUint32(0, true), height: dv.getUint32(4, true), data: b.slice(8) } }
+    const f32 = async (n, skip) => new Float32Array((await bin(n)).buffer.slice(skip))
+    const bits = (a) => { let h = 2166136261; const u = new Uint32Array(a.buffer, a.byteOffset, a.length); for (let i = 0; i < u.length; i++) h = Math.imul(h ^ u[i], 16777619) >>> 0; return h }
+    const cmp = (a, b) => { let d2 = 0, n2 = 0, mx = 0; for (let i = 0; i < b.length; i++) { d2 += (a[i] - b[i]) ** 2; n2 += b[i] ** 2; mx = Math.max(mx, Math.abs(a[i] - b[i])) } return { rel: Math.sqrt(d2 / n2), max: mx, len: a.length === b.length } }
+    const mk = (o = {}) => createEngine({ modelUrl: dir, activation: 'f32', ...o })
+    const engine = await mk()
+    const vision = await createVision(engine, { mmprojUrl: `${dir}/mmproj-synth.gguf` })
+    out.info = vision.info
+
+    // 2. size rule
+    out.sizes = params.sizes.map(([w, h, lo, hi, tw, th]) => { const p = vision.plan(w, h, { minTokens: lo, maxTokens: hi }); return [w, h, lo, hi, tw, th, p.width, p.height, p.tokens] })
+
+    // 3 + 4. resize and embeddings
+    out.images = []
+    const emb = {}
+    globalThis.__VIT_KEEP_RGB = true
+    for (const im of params.images) {
+      const raw = await rawImage(`${im.name}.raw`)
+      const e = await vision.encode(raw)
+      const want = await rawImage(`${im.name}.rgb`)
+      const got = globalThis.__VIT_RGB
+      let diff = 0; for (let i = 0; i < want.data.length; i++) if (want.data[i] !== got.data[i]) diff++
+      const e2 = await vision.encode(raw)
+      const gold = await f32(`${im.name}.emb`, 8)
+      // the same pixels as RGBA, and through a canvas where there is one
+      const rgba = new Uint8ClampedArray(raw.width * raw.height * 4); for (let i = 0, j = 0; i < raw.data.length; i += 3, j += 4) { rgba[j] = raw.data[i]; rgba[j + 1] = raw.data[i + 1]; rgba[j + 2] = raw.data[i + 2]; rgba[j + 3] = 255 }
+      const e3 = await vision.encode({ width: raw.width, height: raw.height, data: rgba })
+      let viaCanvas = null
+      if (typeof OffscreenCanvas !== 'undefined') {
+        const cv = new OffscreenCanvas(raw.width, raw.height); cv.getContext('2d').putImageData(new ImageData(rgba, raw.width, raw.height), 0, 0)
+        const e4 = await vision.encode(cv); const e5 = await vision.encode(await cv.convertToBlob({ type: 'image/png' })); const e6 = await vision.encode(await createImageBitmap(cv))
+        viaCanvas = bits(e4.rows) === bits(e.rows) && bits(e5.rows) === bits(e.rows) && bits(e6.rows) === bits(e.rows)
+      }
+      out.images.push({ name: im.name, size: [got.width, got.height], wantSize: [want.width, want.height], pixelsOff: diff, grid: e.grid, wantGrid: [im.nx, im.ny], tokens: e.tokens, ...cmp(e.rows, gold), again: bits(e.rows) === bits(e2.rows), rgba: bits(e.rows) === bits(e3.rows), viaCanvas })
+      emb[im.name] = e
+    }
+    delete globalThis.__VIT_KEEP_RGB
+
+    // 5. two pictures in a prompt
+    const embeds = params.embeds.map((x) => ({ at: x.at, rows: emb[x.image].rows, grid: emb[x.image].grid }))
+    const fw = await engine.forward(params.ids, { embeds })
+    const last = fw.logits.slice((params.ids.length - 1) * fw.vocab)
+    out.prompt = { ...cmp(last, await f32('logits-last.bin', 0)), argmax: last.indexOf(Math.max(...last)) }
+    // the positions matter: the same rows on another grid give other logits
+    const e0 = embeds[0], swapped = [{ at: e0.at, rows: e0.rows, grid: [e0.grid[0] * e0.grid[1], 1] }, embeds[1]]
+    const fw2 = await engine.forward(params.ids, { embeds: swapped })
+    out.prompt.gridMatters = bits(fw2.logits.slice((params.ids.length - 1) * fw.vocab)) !== bits(last)
+
+    // 6. state
+    const ids = params.ids, N = 12
+    const cut = embeds[1].at - 1 // turn 1: text + picture a + text; turn 2: the rest (picture b + text)
+    const turn2 = ids.slice(cut), emb2 = [{ ...embeds[1], at: embeds[1].at - cut }]
+    const gen = async (e, a, o) => (await e.generate(a, { maxTokens: N, ...o })).tokens.join(',')
+    const cold = await gen(engine, ids, { embeds })
+    await engine.generate(ids.slice(0, cut), { maxTokens: 0, embeds: [embeds[0]] })
+    const reuse = await gen(engine, turn2, { embeds: emb2, reuseCache: true })
+    // prefill() + reuse
+    await engine.prefill(ids.slice(0, cut), { embeds: [embeds[0]] })
+    const reuseP = await gen(engine, turn2, { embeds: emb2, reuseCache: true })
+    // snapshot after turn 1, restored into another engine; a third turn of text on both
+    await engine.generate(ids.slice(0, cut), { maxTokens: 0, embeds: [embeds[0]] })
+    const snap = await engine.saveCache()
+    const live2 = await gen(engine, turn2, { embeds: emb2, reuseCache: true })
+    const more = [11, 12, 13, 14, 15]
+    const live3 = await gen(engine, more, { reuseCache: true })
+    const e2 = await mk()
+    await e2.restoreCache(structuredClone(snap))
+    const rest2 = await gen(e2, turn2, { embeds: emb2, reuseCache: true })
+    const rest3 = await gen(e2, more, { reuseCache: true })
+    // a second snapshot, taken with both pictures and generated tokens in the cache
+    const snapB = await e2.saveCache()
+    const e3 = await mk()
+    await e3.restoreCache(snapB)
+    const tail = [21, 22, 23]
+    const restB = await gen(e3, tail, { reuseCache: true }), liveB = await gen(e2, tail, { reuseCache: true })
+    out.state = { cold, reuse, reuseP, live2, rest2, live3, rest3, restB, liveB, snapEmbeds: snap.embeds?.length ?? 0, snapBEmbeds: snapB.embeds?.map((x) => x.at) }
+
+    // text-only after pictures == a fresh engine, bit for bit
+    const text = ids.filter((t) => t !== 7).slice(0, 24)
+    const fresh = await mk()
+    const hashOf = async (e) => bits((await e.forward(text)).logits)
+    const want = { logits: await hashOf(fresh), gen: await gen(fresh, text, {}) }
+    const afterPictures = { logits: await hashOf(engine), gen: await gen(engine, text, {}) }
+    await engine.generate(ids, { maxTokens: 4, embeds }); engine.resetCache()
+    const afterReset = { gen: await gen(engine, text, {}), reuse: await gen(engine, text, { reuseCache: true }) } // reuse with nothing cached = a full prefill
+    // an aborted prefill of a picture prompt (pinned 4-row segments so the abort lands mid-prompt)
+    globalThis.__SEG = 4
+    const ac = new AbortController()
+    const pending = engine.generate(ids, { maxTokens: 4, embeds, signal: ac.signal })
+    setTimeout(() => ac.abort(), 0)
+    const aborted = (await pending).tokens.length
+    delete globalThis.__SEG
+    const afterAbort = { gen: await gen(engine, text, { reuseCache: true }) }
+    // a stop-token turn with pictures, then text appended == the conversation cold
+    const first = (await engine.generate(ids, { maxTokens: 6, embeds })).tokens
+    const stopped = (await engine.generate(ids, { maxTokens: 6, embeds, stopTokens: [first[3]] })).tokens
+    const afterStop = await gen(engine, [first[3], ...more], { reuseCache: true })
+    const coldStop = await gen(fresh, [...ids, ...stopped, first[3], ...more], { embeds })
+    // a failed call (bad embeds) leaves the conversation usable
+    await engine.generate(ids.slice(0, cut), { maxTokens: 0, embeds: [embeds[0]] })
+    let threw = ''
+    try { await engine.generate(turn2, { reuseCache: true, embeds: [{ at: 0, rows: new Float32Array(3), grid: [1, 1] }] }) } catch (e) { threw = String(e.message) }
+    const afterThrow = await gen(engine, turn2, { embeds: emb2, reuseCache: true })
+    out.text = { want, afterPictures, afterReset, afterAbort, aborted, stoppedAt: stopped.length, afterStop, coldStop, threw, afterThrow }
+
+    // 7. errors
+    out.errors = {}
+    try { await createVision(await createEngine({ modelUrl: '/examples/model-synth-qwen35', overflow: 'sinks' }).catch((e) => { throw new Error('ENGINE ' + e.message) }), { mmprojUrl: `${dir}/mmproj-synth.gguf` }); out.errors.sinks = 'no error' } catch (e) { out.errors.sinks = String(e.message) }
+    try { await engine.generate([1, 2, 3], { embeds: [{ at: 1, rows: new Float32Array(params.hidden * 4), grid: [2, 2] }] }); out.errors.fit = 'no error' } catch (e) { out.errors.fit = String(e.message) }
+    try { await createVision(engine); out.errors.noUrl = 'no error' } catch (e) { out.errors.noUrl = String(e.message) }
+    vision.dispose()
+    try { await vision.encode(await rawImage('c.raw')); out.errors.disposed = 'no error' } catch (e) { out.errors.disposed = String(e.message) }
+    out.ok = true
+  } catch (e) { out.err = String((e && e.stack) || e) }
+  return out
+}
+
+const srv = await serve()
+const out = await runInBrowser(srv.base, inPage, { params })
+srv.close()
+if (!out?.ok) { console.log('ERROR:', out?.err ?? 'no result'); process.exit(1) }
+console.log(`${out.ua}: tower ${out.info.blocks} blocks x ${out.info.C}, ${(out.info.gpuBytes / 1024).toFixed(0)} KB on the GPU`)
+
+check('size rule == reference', out.sizes.every((s) => s[4] === s[6] && s[5] === s[7]), out.sizes.filter((s) => s[4] !== s[6] || s[5] !== s[7]).map((s) => `${s[0]}x${s[1]} [${s[2]},${s[3]}]: want ${s[4]}x${s[5]} got ${s[6]}x${s[7]}`).join('; ') || `(${out.sizes.length} sizes)`)
+for (const im of out.images) {
+  check(`picture ${im.name}: resized to ${im.wantSize.join('x')}, pixels == Pillow`, im.size.join() === im.wantSize.join() && im.pixelsOff === 0, im.pixelsOff ? `${im.pixelsOff} values differ` : '')
+  check(`picture ${im.name}: ${im.wantGrid.join('x')} tokens, embeddings == numpy`, im.grid.join() === im.wantGrid.join() && im.len && im.rel < 2e-4, `rel ${im.rel.toExponential(2)} max|d| ${im.max.toExponential(2)}`)
+  check(`picture ${im.name}: same bits when encoded again, from RGBA${im.viaCanvas === null ? '' : ', from a canvas, a PNG blob and an ImageBitmap'}`, im.again && im.rgba && im.viaCanvas !== false)
+}
+check('prompt with two pictures: logits == numpy', out.prompt.len && out.prompt.rel < 2e-3 && out.prompt.argmax === params.argmax_last, `rel ${out.prompt.rel.toExponential(2)} max|d| ${out.prompt.max.toExponential(2)} argmax ${out.prompt.argmax} (numpy ${params.argmax_last})`)
+check('the grid of a picture changes the logits (positions are applied)', out.prompt.gridMatters)
+const s = out.state, t = out.text
+check('picture turn, then reuseCache == the conversation cold', s.reuse === s.cold, s.reuse === s.cold ? '' : `${s.reuse} vs ${s.cold}`)
+check('prefill() with a picture, then reuseCache == cold', s.reuseP === s.cold)
+check('snapshot carries the picture rows', s.snapEmbeds === 1 && s.snapBEmbeds?.length === 2)
+check('restore == live: next picture turn, then a text turn', s.rest2 === s.live2 && s.rest3 === s.live3 && s.live2 === s.cold)
+check('restore of a snapshot with two pictures and generated tokens == live', s.restB === s.liveB)
+check('text-only after picture turns == a fresh engine (logits bit for bit, tokens)', t.afterPictures.logits === t.want.logits && t.afterPictures.gen === t.want.gen)
+check('after resetCache: text-only == fresh', t.afterReset.gen === t.want.gen && t.afterReset.reuse === t.want.gen)
+check('after an aborted picture prefill: text-only == fresh', t.afterAbort.gen === t.want.gen, `(aborted turn gave ${t.aborted} tokens)`)
+check('stop-token turn with pictures, then reuseCache == cold', t.afterStop === t.coldStop, `(stopped after ${t.stoppedAt} tokens)`)
+check('a rejected call leaves the conversation as it was', /embeds/.test(t.threw) && t.afterThrow === s.cold, t.threw.slice(0, 80))
+check("createVision refuses overflow: 'sinks'", /hybrid|sinks/.test(out.errors.sinks), out.errors.sinks.slice(0, 90))
+check('embeds that do not fit the prompt are refused', /does not fit/.test(out.errors.fit))
+check('createVision without a URL or a manifest entry says so', /mmprojUrl/.test(out.errors.noUrl))
+check('encode after dispose is refused', /dispose/.test(out.errors.disposed))
+console.log(fail ? `\nVISION GATE: ${fail} FAILED` : '\nVISION GATE PASS')
+process.exit(fail ? 1 : 0)

@@ -35,7 +35,7 @@ permissions: {}
 
 jobs:
   gpu-smoke:
-    # Same two weight-free gates as CI's gpu-smoke job (see ci.yml), repeated here so a tag
+    # Same three weight-free gates as CI's gpu-smoke job (see ci.yml), repeated here so a tag
     # cannot publish unless they pass on the exact commit being released.
     runs-on: macos-latest
     timeout-minutes: 15
@@ -52,10 +52,11 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
-      - run: pip install numpy
+      - run: pip install numpy pillow
       - run: npm ci --ignore-scripts
       - run: npm run test:kernels
       - run: npm run test:hybrid
+      - run: npm run test:vision
 
   model-gate:
     # The full gate on every model, on the exact commit being released.

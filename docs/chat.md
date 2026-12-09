@@ -181,6 +181,37 @@ and responses) are verified byte-exact against transformers.js (`npm run test:ch
 GPU gate proves the reuse paths bit-exact on real hardware. Prefer your own tokenizer? Skip
 `bitgpu/chat` entirely - the engine API is unchanged.
 
+## Pictures in messages
+
+With a model that has a vision file and an encoder from [`bitgpu/vision`](vision.md), a
+message's `content` can be a list of text and image parts instead of a string:
+
+```ts
+import { createVision } from 'bitgpu/vision'
+
+const vision = await createVision(engine)          // fetched and compiled here, not before
+const chat = await createChat(engine, { modelUrl, vision })
+const photo = await (await fetch('/cat.jpg')).blob()
+const first = { role: 'user', content: [{ type: 'image', image: photo }, { type: 'text', text: 'What is this?' }] }
+const r = await chat.send([first])
+await chat.send([first, { role: 'assistant', content: r.text }, { role: 'user', content: 'What colour is it?' }]) // extends the cache
+```
+
+- An image part takes anything the encoder does (a `Blob` or `File`, an `ImageBitmap`, an
+  `<img>`, a canvas, raw pixels) or an already encoded picture (`await vision.encode(x)`).
+- A source is encoded once and remembered by object identity: pass the same object on later
+  turns and the follow-up extends the KV cache. A different object with the same pixels is
+  encoded again and still extends the cache (the rows are compared by value).
+- Several pictures per message and per conversation work; they are rendered where they stand in
+  the list. System messages cannot hold pictures (the template refuses).
+- `chat.save()` keeps the encoded pictures in the snapshot, and `chat.restore()` brings them
+  back: a restored conversation continues without the encoder being loaded at all.
+- `chat.countTokens()` counts a picture's image tokens once it has been encoded.
+- The message text must not contain the placeholder token `<|image_pad|>` itself.
+
+Without `vision`, only already encoded pictures are accepted. `bitgpu/chat` contains no vision
+code: the encoder is a separate entry that an app imports only if it wants pictures.
+
 ## Ternary-Bonsai-2: thinking, sampling, reasoning effort
 
 The Ternary-Bonsai-2 models reason by default in other runtimes; here `think` is off unless you

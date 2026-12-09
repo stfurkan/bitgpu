@@ -9,6 +9,9 @@
 //       ternary-bonsai-2-2b-gguf/Ternary-Bonsai-2-2B-PTQ1_0.gguf
 //     each with its tokenizer.json and tokenizer_config.json. Requests the page makes to the
 //     Hugging Face Hub are answered from there, so nothing is downloaded.
+//     With ternary-bonsai-2-2b-gguf/Ternary-Bonsai-2-2B-mmproj-Q8_0.gguf there too, the picture
+//     checks run: attach, a reply about the picture, the encoder fetched only then, and a
+//     reloaded session that continues without it.
 import { chromium } from 'playwright-core'
 import { createServer } from 'node:http'
 import { createReadStream, existsSync, statSync } from 'node:fs'
@@ -45,6 +48,8 @@ try {
   const page = await browser.newPage()
   const errors = []
   page.on('pageerror', (e) => errors.push(e.message))
+  const visionRequests = [] // the vision bundle and the vision file: nothing asks for them until a picture is sent
+  page.on('request', (r) => { if (/mmproj|\/vision(\.js)?(\?|$)/.test(r.url())) visionRequests.push(r.url()) })
   // A deployed (https) copy cannot be redirected to this http server, so it downloads for real.
   if (!process.env.DEMO_URL) await page.route('https://huggingface.co/**', (route) => {
     const u = route.request().url()
@@ -59,6 +64,8 @@ try {
     load: document.getElementById('load').textContent, loadOff: document.getElementById('load').disabled,
     modelOff: document.getElementById('model').disabled, promptOff: document.getElementById('prompt').disabled,
     send: document.getElementById('send').textContent, thinkOff: document.getElementById('thinkMode').disabled,
+    attachHidden: document.getElementById('attach').hidden, pics: document.querySelectorAll('#log .msg.user img.pic').length,
+    metas: [...document.querySelectorAll('#log .msg .meta')].map((m) => m.textContent),
     bubbles: [...document.querySelectorAll('#log .msg')].map((b) => [b.className.replace('msg ', ''), b.textContent.slice(0, 160)]),
     options: [...document.getElementById('model').options].map((o) => o.textContent),
   }))
@@ -81,6 +88,7 @@ try {
   let s = await state()
   check(/ready/.test(s.status) && /int8 decode/.test(s.status), 'loads, status shows the decode mode', s.status.slice(0, 110))
   check(s.load === 'Loaded' && s.loadOff && !s.modelOff, 'Load reads "Loaded"; the model list stays usable')
+  check(s.attachHidden, 'a model without a vision file offers no picture button')
   await page.check('#toolMode')
   s = await ask('What is 12.5% of 4,832? Use the calculator.')
   check(noError(s) && s.bubbles.some(([c]) => c.includes('toolcall')), 'tool call round trip', JSON.stringify(s.bubbles.filter(([c]) => c.includes('toolcall'))[0] ?? s.bubbles.at(-1)).slice(0, 150))
@@ -112,6 +120,35 @@ try {
   s = await ask('search internet get me hacker news latest')
   check(noError(s), 'a request no tool covers: answered without an error', JSON.stringify(s.bubbles.at(-1)).slice(0, 160))
   await page.uncheck('#toolMode')
+
+  if (existsSync(join(dir, 'ternary-bonsai-2-2b-gguf', 'Ternary-Bonsai-2-2B-mmproj-Q8_0.gguf'))) {
+    console.log('pictures (Ternary Bonsai 2 2B)')
+    const pick = async () => { await page.selectOption('#model', 'ternary-bonsai-2-2b-ptq1_0-gguf'); await page.click('#load'); await waitReady() }
+    await page.click('#clear')
+    await page.waitForFunction(() => /chat cleared/.test(document.getElementById('status').textContent), null, { timeout: 30000 })
+    s = await state()
+    check(!s.attachHidden, 'a model with a vision file offers the picture button')
+    check(visionRequests.length === 0, 'text-only use requested no vision code and no vision file', visionRequests.slice(0, 2).join(' '))
+    await page.setInputFiles('#file', join(root, 'test-fixtures', 'vision', 'shapes-640x480.png'))
+    check(await page.evaluate(() => !document.getElementById('attachment').hidden && document.getElementById('attThumb').src.startsWith('blob:')), 'a chosen picture shows as an attachment')
+    s = await ask('Which shapes are in this picture, and what colours are they?')
+    check(noError(s) && s.pics === 1 && /rectangle|square|circle|red|blue/i.test(s.bubbles.at(-1)[1]), 'a reply about the picture', JSON.stringify(s.bubbles.at(-1)).slice(0, 170))
+    check(/picture 300 tokens/.test(s.metas.at(-1) ?? ''), 'the reply reports the picture as 300 tokens', (s.metas.at(-1) ?? '').slice(0, 110))
+    check(visionRequests.some((u) => /mmproj/.test(u)) && visionRequests.filter((u) => /mmproj/.test(u)).length === 1, 'the vision file was fetched once, when the picture was sent')
+    s = await ask('Is the circle on the left or on the right?')
+    check(noError(s) && /cache reused/.test(s.metas.at(-1) ?? ''), 'a text follow-up extends the cache', (s.metas.at(-1) ?? '').slice(0, 90))
+    // reload: the session comes back with its picture, and continues without the encoder
+    await page.waitForTimeout(1500) // the session save is fire-and-forget
+    visionRequests.length = 0
+    await page.reload({ waitUntil: 'load' })
+    await pick()
+    s = await state()
+    check(/session restored/.test(s.status) && s.pics === 1 && s.bubbles.length === 4, 'after a reload the conversation is restored with its picture', `${s.bubbles.length} bubbles, ${s.pics} picture(s); ${s.status.slice(0, 50)}`)
+    s = await ask('And which shape is red?')
+    check(noError(s) && /cache reused/.test(s.metas.at(-1) ?? '') && visionRequests.length === 0, 'the restored conversation continues on the saved cache, without loading the encoder', `${(s.metas.at(-1) ?? '').slice(0, 80)}; ${visionRequests.length} vision requests`)
+    await page.click('#clear')
+    await page.waitForFunction(() => /chat cleared/.test(document.getElementById('status').textContent), null, { timeout: 30000 })
+  } else console.log('  [skip] pictures: no Ternary-Bonsai-2-2B-mmproj-Q8_0.gguf in the models directory')
 
   console.log('remove the downloads, switch back')
   s = await state()

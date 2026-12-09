@@ -18,6 +18,11 @@
 //   8. other packings of the same weights, when the files are staged next to it (they are not on
 //      CI): Q2_0 through fromGguf == the llama.cpp tokens; PTQ1_0 (expanded to 2-bit at load)
 //      == the PQ2_0 logits bit for bit
+//   9. pictures, when the model's vision file is staged and the fixture has a vision.json (the
+//      2B): bitgpu/vision's embeddings of a small picture == the numpy reference, the greedy
+//      reply about it == llama.cpp's, a follow-up extends the cache, and at the engine level
+//      (token ids and rows) a split prompt through reuseCache == the same prompt cold.
+//      scripts/verify-vision-live.mjs is the full local version and writes this fixture
 //
 //   node scripts/verify-t2.mjs [tag]        default tag: t2-2b-gguf
 // Needs system Chrome + WebGPU and a staged model (node scripts/stage-model.mjs <tag>).
@@ -42,6 +47,9 @@ const sibling = (pack) => manifest.data_file.replace(/-(PQ2_0|Q2_0|PTQ1_0)\.gguf
 // the chat check needs the tokenizer next to the manifest (stage-model.mjs puts it there)
 const question = existsSync(join(modelDir, 'tokenizer.json')) ? (/<\|im_start\|>user\n([\s\S]*?)<\|im_end\|>/.exec(params.prompt ?? '')?.[1] ?? null) : null
 const extra = ['Q2_0', 'PTQ1_0'].map(sibling).filter((f) => f !== manifest.data_file && existsSync(join(modelDir, f)))
+// the picture checks: a recorded fixture, the vision file the manifest names, and the tokenizer
+const visionFx = existsSync(join(fx, 'vision.json')) ? JSON.parse(readFileSync(join(fx, 'vision.json'), 'utf8')) : null
+const vision = visionFx && question !== null && manifest.vision?.mmproj && existsSync(join(modelDir, manifest.vision.mmproj)) ? visionFx : null
 
 const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.json': 'application/json' }
 const server = createServer((req, res) => {
@@ -66,7 +74,7 @@ await new Promise((r) => server.listen(0, '127.0.0.1', r))
 const base = `http://127.0.0.1:${server.address().port}`
 
 // Runs in the page. One engine alive at a time (the gate also runs on 7 GB hosted runners).
-const pageRun = async ({ base, tag, ids, nGen, extra, question }) => {
+const pageRun = async ({ base, tag, ids, nGen, extra, question, vision }) => {
   const errors = []
   let stage = 'load' // what the run is doing, for the failure message
   try {
@@ -212,7 +220,7 @@ const pageRun = async ({ base, tag, ids, nGen, extra, question }) => {
     stage = 'fromGguf engine'
     // the same file through fromGguf (header parse in the page): manifest + aux, and an engine
     const m = await (await fetch(`${url}/manifest.json`)).json()
-    const parsed = await fromGguf(`${url}/${m.data_file}`)
+    const parsed = await fromGguf(`${url}/${m.data_file}`, { mmproj: m.vision?.mmproj })
     out.ggufManifestEq = JSON.stringify(parsed.manifest) === JSON.stringify(m)
     const auxWant = new Uint8Array(await (await fetch(`${url}/${m.aux_file}`)).arrayBuffer())
     out.ggufAuxEq = parsed.aux.length === auxWant.length && parsed.aux.every((v, i) => v === auxWant[i])
@@ -236,12 +244,39 @@ const pageRun = async ({ base, tag, ids, nGen, extra, question }) => {
         think: t1.thinkText, thinkVisible: t1.text, sameSeed: JSON.stringify(t1.tokens) === JSON.stringify(t1b.tokens), open,
         sampling: eG.capabilities.sampling ?? null }
     }
+    stage = 'vision'
+    if (vision) {
+      const { createVision } = await import(`${base}/dist/vision.js`)
+      const { createChat } = await import(`${base}/dist/chat.js`)
+      const v = await createVision(eG) // no URL: the manifest names the file, next to the weights
+      const blob = await (await fetch(`${base}/test-fixtures/vision/${vision.image}`)).blob()
+      const e = await v.encode(blob)
+      const gold = new Float32Array((await (await fetch(`${base}/test-fixtures/forward-${tag}/${vision.emb}`)).arrayBuffer()).slice(8))
+      let d2 = 0, n2 = 0
+      for (let i = 0; i < gold.length; i++) { d2 += (e.rows[i] - gold[i]) ** 2; n2 += gold[i] ** 2 }
+      const chat = await createChat(eG, { modelUrl: url, vision: v })
+      const u = { role: 'user', content: [{ type: 'image', image: blob }, { type: 'text', text: vision.question }] }
+      const r1 = await chat.send([u], { maxTokens: 40 })
+      const conv = [u, { role: 'assistant', content: r1.text }, { role: 'user', content: 'What colors are in it?' }]
+      const r2 = await chat.send(conv, { maxTokens: 24 })
+      // The engine's own invariant, on the prompt the chat built: the rows of the picture and the
+      // text after it prefilled in two calls == in one. (A chat follow-up is not compared with a
+      // cold render: the template writes a past assistant turn differently from a live one.)
+      const pad = chat.tokenizer.tokenToId('<|image_pad|>'), pids = r1.inputTokenIds, at = pids.indexOf(pad)
+      const embeds = [{ at, rows: e.rows, grid: e.grid }], cut = at + e.tokens + 2
+      const cold = (await eG.generate(pids, { embeds, maxTokens: 12 })).tokens
+      await eG.generate(pids.slice(0, cut), { embeds, maxTokens: 0 })
+      const split = (await eG.generate(pids.slice(cut), { reuseCache: true, maxTokens: 12 })).tokens
+      out.vision = { grid: e.grid, len: e.rows.length === gold.length, rel: Math.sqrt(d2 / n2), ms: e.ms, slowest: e.stats.slowestMs, text: r1.text, promptTokens: r1.inputTokenIds.length,
+        reused: r2.reusedCache, splitEqCold: JSON.stringify(split) === JSON.stringify(cold), text2: r2.text, url: v.info.url, activation: eG.capabilities.activation }
+      v.dispose()
+    }
     eG.dispose()
     stage = 'other packings'
     // other packings of the same weights
     out.extra = []
     for (const f of extra) {
-      const p = await fromGguf(`${url}/${f}`)
+      const p = await fromGguf(`${url}/${f}`, { mmproj: m.vision?.mmproj })
       const asBuilt = JSON.stringify(p.manifest) // before the engine sees it
       const eX = await createEngine({ ...p })
       watch(eX)
@@ -266,7 +301,7 @@ try {
   page.on('pageerror', (e) => console.log('  [pageerror]', String(e)))
   await page.goto(`${base}/blank.html`)
   const KG = params.known_good
-  const t = await page.evaluate(pageRun, { base, tag, ids: params.ids, nGen: KG.length, extra, question })
+  const t = await page.evaluate(pageRun, { base, tag, ids: params.ids, nGen: KG.length, extra, question, vision })
   const A = manifest.arch
   console.log(`===== ${tag}: ${manifest.data_file} (${manifest.tensors.embed_tokens.container}, ${A.layers} layers, hidden ${A.hidden}, Hadamard v${A.hadamard?.version} block ${A.hadamard?.block_size}) =====`)
   if (!t.ok) {
@@ -325,6 +360,15 @@ try {
       else check(`${x.file} (${x.container}): greedy decode == llama.cpp`, lead(x.gen) === KG.length, `${lead(x.gen)}/${KG.length}`)
     }
     if (extra.length === 0) console.log('  [skip] no other packings staged beside the gated file (Q2_0 / PTQ1_0 run locally)')
+    if (t.vision) {
+      const v = t.vision, want = vision.known_good_text.trim(), got = v.text.trim()
+      console.log(`  picture ${vision.image}: ${v.grid.join('x')} tokens in ${(v.ms / 1000).toFixed(2)} s (longest submission ${Math.round(v.slowest)} ms), ${v.promptTokens} prompt tokens, ${v.activation} decode`)
+      check('vision: the manifest names the vision file next to the weights', v.url.endsWith(`/${manifest.vision.mmproj}`))
+      check('vision: embeddings == numpy', v.len && v.grid.join() === vision.grid.join() && v.rel < 5e-4, `rel ${v.rel.toExponential(2)}`)
+      check('vision: greedy reply about the picture == llama.cpp', got.length > 20 && (got === want || want.startsWith(got) || got.startsWith(want)), got === want ? JSON.stringify(got.slice(0, 90)) : `ours ${JSON.stringify(got.slice(0, 110))} / reference ${JSON.stringify(want.slice(0, 110))}`)
+      check('vision: a follow-up extends the cache and answers about the picture', v.reused && /red|blue|white/i.test(v.text2), JSON.stringify(v.text2.slice(0, 80)))
+      check('vision: picture prompt prefilled in two calls (reuseCache) == in one', v.splitEqCold)
+    } else if (visionFx) console.log(`  [skip] pictures: ${manifest.vision?.mmproj ?? 'the vision file'} is not staged beside the model`)
     check('no uncaptured WebGPU error', t.errors.length === 0, t.errors.slice(0, 3).join(' | '))
   }
 } finally {

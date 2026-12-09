@@ -336,3 +336,8 @@ print(f"{NAME}: {LAYERS} layers ({layer_types}) hidden={HID} vocab={VOCAB} rep={
 print(f"  data.bin={len(data)}B  manifest tensors={len(tensors)}  ids={ids.tolist()}")
 print(f"  golden argmax(last)={int(ck['logits'][-1].argmax())}  logits |mean|={float(np.abs(ck['logits']).mean()):.4f}")
 print(f"  wrote {OUT} + fixtures {fx}")
+if not VARIANT:
+    # the vision gate's fixtures: a synthetic tower in the mmproj format, and this model's logits
+    # for a prompt with two pictures (see tools/synth_vision.py)
+    import synth_vision
+    synth_vision.write(OUT, W, C, qn, HID, VOCAB)

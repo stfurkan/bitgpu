@@ -56,7 +56,11 @@ export const MODELS = {
     // the PTQ1_0 packing of the same weights (what the demo page loads): the gate checks it
     // against its own committed manifest and requires logits bit-identical to PQ2_0
     extra: [{ repo: 'prism-ml/Ternary-Bonsai-2-2B-gguf', rev: 'a6032a5089ac27e96be3a80c7b42d1ad0bd89887', path: 'Ternary-Bonsai-2-2B-PTQ1_0.gguf',
-      size: 429183456, sha256: '36061ad406df8a4903a6db005be350c50fabfaf717f9ef0acf4b76adcd9929fa' }] },
+      size: 429183456, sha256: '36061ad406df8a4903a6db005be350c50fabfaf717f9ef0acf4b76adcd9929fa' },
+      // the vision file (the tower and projector the manifest's `vision.mmproj` names): the
+      // gate's picture checks run when it is there
+      { repo: 'prism-ml/Ternary-Bonsai-2-2B-gguf', rev: 'a6032a5089ac27e96be3a80c7b42d1ad0bd89887', path: 'Ternary-Bonsai-2-2B-mmproj-Q8_0.gguf',
+        size: 364664352, sha256: 'ac9934e8d7966d0d62442c202ec8fdad99a045dea79366c1a4a246a46f5c0533' }] },
   // 4B: tied head like the 2B, plus the value-head regroup (value heads != key heads)
   't2-4b-gguf': { repo: 'prism-ml/Ternary-Bonsai-2-4B-gguf', rev: '50ebba61be85e5be07e8083db468ace0fc1bac43', path: 'Ternary-Bonsai-2-4B-PQ2_0.gguf',
     size: 1146465120, sha256: 'd406b1e912c0d2a4c124ad10bf38a76ae662fdc4d24b176451403dc7b7f30409', dir: 'ternary-bonsai-2-4b-gguf', gate: 'ternary', tokenizer: TOKENIZER_T2 },

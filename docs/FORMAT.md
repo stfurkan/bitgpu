@@ -33,6 +33,7 @@ the parsed manifest and requires bit-exact known-good ids.
   "aux_file": "Bonsai-1.7B-Q1_0.aux.bin",    // filename of the aux file
   "sampling": { "temperature": 0.5, "topK": 20, "topP": 0.85, "minP": 0 },  // optional, informational
   "arch": { /* architecture contract, below */ },
+  "vision": { "mmproj": "Ternary-Bonsai-2-2B-mmproj-Q8_0.gguf" },  // optional: the model's vision file
   "luts": { "tgt2": <ref>, "tgt4": <ref> },
   "tensors": { "<logical name>": <tensor>, ... }
 }
@@ -41,6 +42,12 @@ the parsed manifest and requires bit-exact known-good ids.
 `sampling` is the publisher's recommended sampling from the GGUF header (`general.sampling.*`,
 present only for the keys the header has). The engine exposes it as
 `engine.capabilities.sampling` and never applies it.
+
+`vision.mmproj` names the model's vision file (a GGUF `mmproj`: the picture tower and its
+projector), relative to the weights file. The engine never opens it; `createVision(engine)`
+from `bitgpu/vision` does, when an app asks for picture input ([pictures](vision.md)). A GGUF
+header does not name its vision file, so the converter takes it as `--mmproj <file>` and
+`fromGguf` as `{ mmproj }`.
 
 ### Refs
 
@@ -130,6 +137,12 @@ GGUF files bake no rope tables, so the manifest carries the parameters - `arch.r
 plus `arch.max_positions` (the model's context length, which caps `maxSeqLen`) - and the engine
 synthesizes the f32 tables for exactly `maxSeqLen` positions at load. `tools/reference.py`
 implements the identical recipe, so generated fixtures check the math the engine actually runs.
+
+The hybrid models rotate with three positions per token (time, line, column): `arch.hybrid.
+mrope_sections` (GGUF `rope.dimension_sections`, `[11, 11, 10]` for 64 rotary dims) says how
+many rotary pairs read each. Pair k reads the time position when `k % 3 == 0`, the line when
+`k % 3 == 1`, the column when `k % 3 == 2`. A text token has the same value on all three, which
+is plain RoPE, and is all the engine computes until a prompt carries picture rows.
 
 ### Logical names (the engine looks these up literally)
 

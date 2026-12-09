@@ -1168,7 +1168,7 @@
         const { fromGguf } = await import('../dist/gguf.js');
         const served = await (await fetch(`${MODEL_DIR}/manifest.json`)).json();
         const dataUrl = new URL(`${MODEL_DIR}/${served.data_file}`, location.href).href;
-        const parsed = await fromGguf(dataUrl);
+        const parsed = await fromGguf(dataUrl, { mmproj: served.vision?.mmproj });
         const canon = (v) => JSON.stringify(v, (_, x) => (x && typeof x === 'object' && !Array.isArray(x)) ? Object.fromEntries(Object.keys(x).sort().map(k => [k, x[k]])) : x);
         const mEq = canon({ ...parsed.manifest, data_file: served.data_file }) === canon(served);
         ok = ok && mEq;

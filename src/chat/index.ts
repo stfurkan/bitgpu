@@ -9,14 +9,14 @@
 // The two text libraries (@huggingface/tokenizers, @huggingface/jinja - pure JS, Apache-2.0)
 // are inlined into dist/chat.js at build time, the same way the engine inlines its WGSL:
 // `bitgpu` stays a zero-dependency package, and importing plain `bitgpu` never loads chat code.
-import type { Engine, GenerateOptions, GenerateResult, KvSnapshot, TokenLogprobs } from '../types'
-import { ChatTokenizer, type ChatMessage, type DecoderStream, type ReasoningEffort } from './tokenizer'
+import type { Engine, GenerateOptions, GenerateResult, KvSnapshot, PromptEmbeds, TokenLogprobs } from '../types'
+import { ChatTokenizer, type ChatImage, type ChatMessage, type DecoderStream, type ReasoningEffort } from './tokenizer'
 import { ThinkSplitter, StopScanner, ThinkBudget } from './think'
 import { makeJsonFilter, TokenByteTable, validateJsonSchema, type JsonSchema } from './json'
 import { makeToolFilter, parseToolCall, parseToolCallXml, ToolCallSplitter, validateTools, type ChatTool, type PreparedTools, type ToolCall, type ToolChoice } from './tools'
 
 export { ChatTokenizer } from './tokenizer'
-export type { ChatMessage, DecoderStream, ReasoningEffort, TemplateOptions } from './tokenizer'
+export type { ChatContentPart, ChatImage, ChatMessage, DecoderStream, ReasoningEffort, TemplateOptions } from './tokenizer'
 export { ThinkSplitter, StopScanner, ThinkBudget } from './think'
 export { JsonMachine, validateJsonSchema } from './json'
 export type { JsonSchema } from './json'
@@ -49,6 +49,15 @@ export interface ChatOptions {
   tokenizer?: { json: unknown; config: Record<string, unknown> }
   /** Override fetching (custom caching / retries). Defaults to fetch + res.json(). */
   fetchJson?: (url: string) => Promise<unknown>
+  /** The picture encoder for messages with image parts: what `createVision(engine)` from
+   *  `bitgpu/vision` returns. Without it only already encoded images ({@link ChatImage}) are
+   *  accepted. bitgpu/chat itself contains no vision code. */
+  vision?: ChatVision
+}
+
+/** The part of `bitgpu/vision`'s `Vision` the chat layer uses. */
+export interface ChatVision {
+  encode(image: never, options?: { signal?: AbortSignal }): Promise<ChatImage>
 }
 
 /** Per-turn options. Sampling fields pass through to the engine (same semantics as
@@ -192,6 +201,9 @@ export interface ChatSnapshot {
   cacheEndsAtEos: boolean
   /** Canonical JSON of the tools list the conversation was rendered with (null = no tools). */
   toolsKey: string | null
+  /** The encoded pictures of each committed message, in order (absent: no pictures). After a
+   *  restore a later turn extends the cache only if its pictures encode to the same values. */
+  images?: ChatImage[][]
 }
 
 export interface Chat {
@@ -269,8 +281,22 @@ function deriveChatWrap(tk: ChatTokenizer): ChatWrap | null {
 // extra `raw` field) back into the transcript still counts as the same message.
 const tcKey = (tcs: ChatMessage['tool_calls']): string => JSON.stringify(tcs?.map((t) => [t.name, t.arguments]) ?? null)
 
+// A message as the rest of this module handles it: its content one string, each picture
+// replaced by the template's image marker; the encoded pictures hang on the object (imgsOf).
+type Msg = ChatMessage & { content: string }
+const imgsOf = new WeakMap<ChatMessage, ChatImage[]>()
+const NO_IMAGES: ChatImage[] = []
+const imgEq = (a: ChatImage, b: ChatImage): boolean => {
+  if (a === b || a.rows === b.rows) return true
+  if (a.grid[0] !== b.grid[0] || a.grid[1] !== b.grid[1] || a.rows.length !== b.rows.length) return false
+  for (let i = 0; i < a.rows.length; i++) if (a.rows[i] !== b.rows[i]) return false
+  return true
+}
+
 function msgEq(a: ChatMessage, b: ChatMessage): boolean {
-  return a.role === b.role && a.content === b.content && tcKey(a.tool_calls) === tcKey(b.tool_calls)
+  if (a.role !== b.role || a.content !== b.content || tcKey(a.tool_calls) !== tcKey(b.tool_calls)) return false
+  const ia = imgsOf.get(a) ?? NO_IMAGES, ib = imgsOf.get(b) ?? NO_IMAGES
+  return ia.length === ib.length && ia.every((x, i) => imgEq(x, ib[i]))
 }
 
 /** True iff `next` is exactly `committed` plus one new trailing user turn - a clean append, so the
@@ -329,6 +355,79 @@ export async function createChat(engine: Engine, options: ChatOptions): Promise<
       return false
     }
   })()
+
+  // ── pictures ──
+  // The template writes a picture as a marker with ONE placeholder token; the engine wants one
+  // placeholder per image token and the picture's rows in their place. `lower` turns a message
+  // list into string contents (pictures encoded, markers in their place), `expand` widens the
+  // placeholders of a token sequence and builds the engine's `embeds`.
+  const imageMarker = ((): { text: string; pad: number } | null => {
+    const pad = tk.tokenToId('<|image_pad|>')
+    if (pad === undefined || !tk.hasChatTemplate) return null
+    try {
+      const SENT = 'BITGPUSENTINEL'
+      const r = tk.applyChatTemplate([{ role: 'user', content: [{ type: 'text', text: SENT }, { type: 'image', image: null }, { type: 'text', text: SENT }] }], { addGenerationPrompt: false })
+      const a = r.indexOf(SENT), b = r.lastIndexOf(SENT)
+      const text = a >= 0 && b > a ? r.slice(a + SENT.length, b) : ''
+      return tk.encode(text).filter((t) => t === pad).length === 1 ? { text, pad } : null
+    } catch {
+      return null
+    }
+  })()
+  const encoded = new WeakMap<object, ChatImage>() // source object -> its encoding
+  const isEncoded = (v: unknown): v is ChatImage => typeof v === 'object' && v !== null && (v as ChatImage).rows instanceof Float32Array && Array.isArray((v as ChatImage).grid)
+  /** null = a source that has not been encoded yet */
+  const knownImage = (image: unknown): ChatImage | null => (isEncoded(image) ? image : typeof image === 'object' && image !== null ? (encoded.get(image) ?? null) : null)
+  async function lower(messages: readonly ChatMessage[], signal?: AbortSignal): Promise<Msg[]> {
+    const out: Msg[] = []
+    for (const m of messages) {
+      if (typeof m.content === 'string') {
+        out.push(m as Msg)
+        continue
+      }
+      let text = ''
+      const imgs: ChatImage[] = []
+      for (const part of m.content) {
+        if (part.type === 'text') text += part.text
+        else if (part.type === 'image') {
+          if (!imageMarker) throw new Error("bitgpu/chat: this model's tokenizer and template have no image placeholder (it takes no pictures)")
+          let img = knownImage(part.image)
+          if (!img) {
+            if (typeof part.image !== 'object' || part.image === null) throw new Error('bitgpu/chat: an image part needs an image source or an encoded image')
+            if (!options.vision) throw new Error("bitgpu/chat: a message holds a picture but the chat has no encoder: createChat(engine, { vision: await createVision(engine) }) from 'bitgpu/vision'")
+            img = await options.vision.encode(part.image as never, { signal })
+            encoded.set(part.image, img)
+          }
+          imgs.push(img)
+          text += imageMarker.text
+        } else throw new Error(`bitgpu/chat: unknown content part type '${(part as { type: string }).type}'`)
+      }
+      const lowered = { ...m, content: text } as Msg
+      if (imgs.length) imgsOf.set(lowered, imgs)
+      out.push(lowered)
+    }
+    return out
+  }
+  function expand(ids: number[], msgs: readonly ChatMessage[]): { ids: number[]; embeds: PromptEmbeds[] | undefined } {
+    const imgs = msgs.flatMap((m) => imgsOf.get(m) ?? NO_IMAGES)
+    const pads = imageMarker ? ids.reduce((n, t) => n + (t === imageMarker.pad ? 1 : 0), 0) : 0
+    if (pads !== imgs.length) throw new Error(`bitgpu/chat: the prompt holds ${pads} image placeholder token(s) for ${imgs.length} picture(s) (message text must not contain the placeholder itself)`)
+    if (imgs.length === 0) return { ids, embeds: undefined }
+    const out: number[] = []
+    const embeds: PromptEmbeds[] = []
+    let k = 0
+    for (const t of ids) {
+      if (t !== imageMarker!.pad) {
+        out.push(t)
+        continue
+      }
+      const img = imgs[k++]
+      const n = img.grid[0] * img.grid[1]
+      embeds.push({ at: out.length, rows: img.rows, grid: [img.grid[0], img.grid[1]] })
+      for (let i = 0; i < n; i++) out.push(t)
+    }
+    return { ids: out, embeds }
+  }
 
   // ── conversation state ──
   // `committed` mirrors what the engine's KV cache holds, as messages; null = cache not usable.
@@ -416,8 +515,9 @@ export async function createChat(engine: Engine, options: ChatOptions): Promise<
     return (dryBreakerIds = [...ids])
   }
 
-  async function sendImpl(messages: ChatMessage[], o: ChatSendOptions = {}): Promise<ChatResult> {
-    if (messages.length === 0) throw new Error('bitgpu/chat: no messages')
+  async function sendImpl(input: ChatMessage[], o: ChatSendOptions = {}): Promise<ChatResult> {
+    if (input.length === 0) throw new Error('bitgpu/chat: no messages')
+    const messages = await lower(input, o.signal)
     const json = o.format !== undefined
     const schema = typeof o.format === 'object' ? (o.format.json.schema ?? null) : null
     if (schema) validateJsonSchema(schema) // throws on anything outside the enforceable subset
@@ -435,7 +535,9 @@ export async function createChat(engine: Engine, options: ChatOptions): Promise<
     let canReuse = userAppend || toolAppend
 
     let inputTokenIds: number[]
+    let promptMsgs: readonly ChatMessage[] = messages // the messages whose pictures the prompt (or delta) holds
     if (userAppend) {
+      promptMsgs = messages.slice(-1)
       const w = wrap as ChatWrap
       const userText = messages[messages.length - 1].content
       // Reconstruct exactly what a cold render of [committed..., user] appends after the cached
@@ -447,6 +549,7 @@ export async function createChat(engine: Engine, options: ChatOptions): Promise<
       // The continuation leg of a tool round trip: everything appended after the cached assistant
       // turn is the tool messages plus the generation prompt.
       const toolMsgs = messages.slice((committed as ChatMessage[]).length)
+      promptMsgs = toolMsgs
       let deltaStr: string | null = null
       try {
         // Fast path: the tool turns rendered standalone (the template wraps them in a user turn),
@@ -470,12 +573,16 @@ export async function createChat(engine: Engine, options: ChatOptions): Promise<
         // Neither reconstruction is valid: full-prefill the conversation (correct, no cache reuse).
         dropCache()
         canReuse = false
+        promptMsgs = messages
         inputTokenIds = tk.encode(tk.applyChatTemplate(messages, { addGenerationPrompt: true, enableThinking: think, tools: prep?.tools, ...tmplExtra }), false)
       }
     } else {
       dropCache()
       inputTokenIds = tk.encode(tk.applyChatTemplate(messages, { addGenerationPrompt: true, enableThinking: think, tools: prep?.tools, ...tmplExtra }), false)
     }
+
+    const expanded = expand(inputTokenIds, promptMsgs)
+    inputTokenIds = expanded.ids
 
     const decoder: DecoderStream = tk.createDecoderStream(true)
     const splitter = new ThinkSplitter('<think>', '</think>', think && thinkPreopened)
@@ -564,6 +671,7 @@ export async function createChat(engine: Engine, options: ChatOptions): Promise<
         promptLookup: json || prep ? false : o.promptLookup,
         stopTokens: [tk.eosTokenId, ...(o.stopTokens ?? [])],
         reuseCache: canReuse,
+        embeds: expanded.embeds,
         signal,
         candidateFilter:
           jf || tf || tb
@@ -643,16 +751,17 @@ export async function createChat(engine: Engine, options: ChatOptions): Promise<
 
   const send = serialize(sendImpl)
 
-  async function prewarmImpl(messages: ChatMessage[], opts: { tools?: ChatTool[] } = {}): Promise<void> {
+  async function prewarmImpl(input: ChatMessage[], opts: { tools?: ChatTool[] } = {}): Promise<void> {
     if (wrap === null) return // no ChatML wrappers -> reuse is disabled anyway, nothing to warm
+    const messages = await lower(input)
     const prep = opts.tools?.length ? prepareTools(opts.tools, 'auto') : null
     // Render WITHOUT the generation prompt and drop the trailing newline so the cache ends exactly
     // at the eos token; the standard reuse delta (which begins with "\n") then reconstructs the
     // next prompt token-for-token.
     const str = tk.applyChatTemplate(messages, { addGenerationPrompt: false, enableThinking: false, tools: prep?.tools }).replace(/\n$/, '')
-    const toks = tk.encode(str, false)
+    const { ids: toks, embeds } = expand(tk.encode(str, false), messages)
     const epoch0 = resetEpoch
-    await engine.prefill(toks)
+    await engine.prefill(toks, embeds ? { embeds } : undefined)
     if (resetEpoch !== epoch0) return // a reset() landed mid-prefill: stay forgotten
     committed = [...messages]
     committedToolsKey = prep ? JSON.stringify(prep.tools) : null
@@ -708,8 +817,20 @@ export async function createChat(engine: Engine, options: ChatOptions): Promise<
       return gen()
     },
     prewarm: serialize(prewarmImpl),
-    countTokens: (messages: ChatMessage[], opts?: { addGenerationPrompt?: boolean; think?: boolean; tools?: ChatTool[]; reasoningEffort?: ReasoningEffort; preserveThinking?: boolean }): number =>
-      tk.encode(tk.applyChatTemplate(messages, { addGenerationPrompt: opts?.addGenerationPrompt ?? true, enableThinking: opts?.think ?? false, tools: opts?.tools, reasoningEffort: opts?.reasoningEffort, preserveThinking: opts?.preserveThinking }), false).length,
+    countTokens: (messages: ChatMessage[], opts?: { addGenerationPrompt?: boolean; think?: boolean; tools?: ChatTool[]; reasoningEffort?: ReasoningEffort; preserveThinking?: boolean }): number => {
+      // a picture counts its image tokens (the template's single placeholder stands for all of
+      // them); it has to be encoded already - by an earlier turn, or passed in encoded
+      let extra = 0
+      for (const m of messages)
+        if (typeof m.content !== 'string')
+          for (const part of m.content)
+            if (part.type === 'image') {
+              const img = knownImage(part.image)
+              if (!img) throw new Error('bitgpu/chat: countTokens needs pictures that are already encoded (send them once, or pass vision.encode results)')
+              extra += img.grid[0] * img.grid[1] - 1
+            }
+      return extra + tk.encode(tk.applyChatTemplate(messages, { addGenerationPrompt: opts?.addGenerationPrompt ?? true, enableThinking: opts?.think ?? false, tools: opts?.tools, reasoningEffort: opts?.reasoningEffort, preserveThinking: opts?.preserveThinking }), false).length
+    },
     reset: (): void => {
       // Synchronous like engine.resetCache(); a turn in flight sees the epoch bump and will not
       // commit, so the next turn starts from the cleared transcript (a clean full prefill).
@@ -732,6 +853,7 @@ export async function createChat(engine: Engine, options: ChatOptions): Promise<
         committed: JSON.parse(JSON.stringify(committed)) as ChatMessage[],
         cacheEndsAtEos,
         toolsKey: committedToolsKey,
+        ...(committed.some((m) => imgsOf.has(m)) ? { images: committed.map((m) => (imgsOf.get(m) ?? NO_IMAGES).map((g) => ({ rows: g.rows, grid: [g.grid[0], g.grid[1]] as [number, number] }))) } : {}),
       }
     }),
     restore: serialize(async (snap: ChatSnapshot): Promise<void> => {
@@ -744,6 +866,7 @@ export async function createChat(engine: Engine, options: ChatOptions): Promise<
       await engine.restoreCache(snap.engine) // validates model + kvCache mode + delta prefix
       resetEpoch++ // same hazard as reset(): a raced turn must not commit over the restored state
       committed = JSON.parse(JSON.stringify(snap.committed)) as ChatMessage[]
+      snap.images?.forEach((imgs, i) => void (imgs.length && committed![i] && imgsOf.set(committed![i], imgs)))
       committedToolsKey = snap.toolsKey ?? null
       cacheEndsAtEos = !!snap.cacheEndsAtEos
       if (!snap.engine.base) prewarmLen = 0

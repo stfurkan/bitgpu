@@ -96,6 +96,11 @@ export interface HybridArch {
   /** Rotary dims actually rotated in the full-attention layers (partial RoPE, GGUF `rope.dimension_count`);
    *  the remaining `head_dim - rotary_dim` dims pass through unrotated. */
   rotary_dim: number
+  /** Multi-axis RoPE sections (GGUF `rope.dimension_sections`, [time, row, column]): rotary pair k
+   *  takes the time index when `k % 3 == 0`, the row when `k % 3 == 1`, the column when
+   *  `k % 3 == 2`, each while `k < 3 * section`. Text tokens carry the same value on all three,
+   *  which is plain RoPE; image rows ({@link PromptEmbeds}) differ. Absent = the even split. */
+  mrope_sections?: number[]
 }
 /** The small model-description file bitgpu loads (see docs/FORMAT.md). Usually fetched as
  *  `manifest.json`; `bitgpu/gguf` builds one in memory straight from a GGUF header. */
@@ -116,6 +121,9 @@ export interface Manifest {
   /** Publisher-recommended sampling, when the GGUF header carries it. */
   sampling?: ManifestSampling
   arch: ManifestArch
+  /** The model's optional vision file (a GGUF `mmproj`), named relative to the weights file.
+   *  Nothing reads it unless `bitgpu/vision`'s `createVision` is called. */
+  vision?: { mmproj: string }
   luts: Record<string, ManifestRef>
   tensors: Record<string, ManifestTensor>
 }
@@ -281,6 +289,10 @@ export interface GenerateOptions {
   onToken?: (tokenId: number) => void
   /** Aborts generation when signaled (checked at each step). */
   signal?: AbortSignal
+  /** Embedding rows that replace placeholder tokens of this call's prompt (image input; see
+   *  {@link PromptEmbeds}). Kept with the conversation: later `reuseCache` turns and snapshots
+   *  carry them. */
+  embeds?: PromptEmbeds[]
   /** Softmax temperature. Any value above 0 enables sampling, including `1` (the unscaled
    *  distribution, which several model cards recommend); `0` or unset is greedy. Up to 0.20 a
    *  value of exactly `1` was treated as greedy. */
@@ -378,6 +390,21 @@ export interface GenerateOptions {
    *  per-token candidate readback); sampled turns pay nothing extra. Use it to expose model
    *  confidence: a low top-1 logprob or a flat top-N is the model guessing. Default off. */
   logprobs?: number
+}
+
+/** Rows of precomputed embeddings that stand in for prompt tokens: the image tokens of
+ *  `bitgpu/vision`. The prompt holds one placeholder token id per row at `[at, at + columns *
+ *  rows)`; the engine feeds `rows` there instead of the placeholders' embeddings and gives the
+ *  rows two-dimensional positions (multi-axis RoPE): row i sits at line `i / columns`, column
+ *  `i % columns`, and the whole block advances the text position by `max(columns, lines)`.
+ *  Hybrid (Qwen3.5) models only. */
+export interface PromptEmbeds {
+  /** Index of the first placeholder in the token ids passed to the call. */
+  at: number
+  /** `[columns * lines, hidden]` values, row-major. Not copied: do not change it afterwards. */
+  rows: Float32Array
+  /** `[columns, lines]` of the block. */
+  grid: [number, number]
 }
 
 /** One emitted token's logprob record (see {@link GenerateOptions.logprobs}). */
@@ -481,6 +508,8 @@ export interface KvSnapshot {
    *  full snapshot (all positions in `data`). Restore validates the target is exactly at the base
    *  boundary with a matching token prefix. */
   base?: number
+  /** Embedding rows of the conversation ({@link PromptEmbeds}, `at` counted in `ids`). */
+  embeds?: PromptEmbeds[]
   /** Packed cached K/V bytes (and q8 block scales) for the stored positions, per KV-bearing layer;
    *  for the qwen3_5 hybrid the DeltaNet recurrent + conv state of each linear layer is appended. */
   data: ArrayBuffer
@@ -494,9 +523,9 @@ export interface Engine {
    *  `generate(delta, { reuseCache: true })` continues from it. Use to warm a static system prompt
    *  at load time so the first real turn is a cheap cache-append, not a full prefill. Resets any
    *  existing cache (the prefix becomes the whole history). Returns the prefill wall-time. */
-  prefill(promptTokenIds: number[]): Promise<{ prefillMs: number }>
+  prefill(promptTokenIds: number[], options?: { embeds?: PromptEmbeds[] }): Promise<{ prefillMs: number }>
   /** Run a single forward pass and return hidden states + logits (diagnostic / correctness checks). */
-  forward(tokenIds: number[]): Promise<ForwardResult>
+  forward(tokenIds: number[], options?: { embeds?: PromptEmbeds[] }): Promise<ForwardResult>
   /** Clear the cross-turn KV cache and token history (start a fresh conversation). */
   resetCache(): void
   /** Snapshot the current conversation - KV cache contents + token history - as a

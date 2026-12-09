@@ -20,8 +20,9 @@ const engine = await createEngine({
 
 The Qwen3.5 hybrid **Bonsai-27B** loads exactly the same way - `fromGguf` on
 `prism-ml/Bonsai-27B-gguf/resolve/main/Bonsai-27B-Q1_0.gguf` with `kvCache: 'q8'` and, say,
-`maxSeqLen: 4096` - or via its [committed manifest](../models/) like the dense models. bitgpu runs its
-**text trunk** (the model is multimodal; the vision path is out of scope). Text chat AND tool calling
+`maxSeqLen: 4096` - or via its [committed manifest](../models/) like the dense models. Its vision
+file is read by the separate [`bitgpu/vision`](vision.md) entry (checked on the 2B; this model's
+tower against a numpy reference only). Text chat AND tool calling
 work through `bitgpu/chat` unchanged - the Qwen3.5 template's XML tool protocol is auto-detected and
 enforced like the dense models' JSON protocol (verified end-to-end on the real 27B) - but the GGUF
 repo ships no tokenizer, so point `createChat` at
@@ -73,6 +74,10 @@ unchanged, so it can keep streaming from wherever it already lives (e.g. the Hug
 ```sh
 npm run convert:gguf -- --gguf <a 1-bit Q1_0 .gguf, or its URL>   # the .gguf itself stays the data file
 ```
+
+`--mmproj <file>` records the name of the model's vision file in the manifest (`vision.mmproj`,
+relative to the weights file), which is where `createVision(engine)` looks; `fromGguf(url,
+{ mmproj })` does the same in the browser.
 
 Host the two small files anywhere (they're static), point `createEngine` at them, done:
 

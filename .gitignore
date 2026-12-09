@@ -10,3 +10,5 @@ __pycache__
 *.gguf
 .DS_Store
 test-fixtures/forward-synth-qwen35-*
+src/vision/shaders.generated.ts
+test-fixtures/.vision-live

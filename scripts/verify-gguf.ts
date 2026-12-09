@@ -111,7 +111,7 @@ for (const dir of readdirSync(join(root, 'models'), { withFileTypes: true })) {
   }
   staged++
   const { fetchRange, calls } = fileRange(gguf)
-  const { manifest, aux, dataUrl } = await fromGguf(`https://example.test/${committed.data_file}`, { fetchRange })
+  const { manifest, aux, dataUrl } = await fromGguf(`https://example.test/${committed.data_file}`, { fetchRange, mmproj: committed.vision?.mmproj })
   const diff = deepEq(manifest, committed)
   check(`${dir.name} manifest deep-equal`, diff === null, diff ?? `(${Object.keys(manifest.tensors).length} tensors, ${calls.length} fetch${calls.length > 1 ? 'es' : ''})`)
   check(`${dir.name} manifest.json byte-identical`, manifestJson(manifest) === readFileSync(join(root, 'models', dir.name, 'manifest.json'), 'utf8'))

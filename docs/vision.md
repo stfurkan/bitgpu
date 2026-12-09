@@ -1,0 +1,161 @@
+# Pictures (`bitgpu/vision`)
+
+Picture input for the models that ship a vision file. Back to the [README](../README.md).
+
+The Ternary-Bonsai-2 models (2B, 4B, 9B, 27B, 2.5 27B) and the 27B Bonsai models are
+vision-language models: next to the weights, their Hub repos hold an `mmproj` GGUF with a
+picture tower and a projector. `bitgpu/vision` reads that file and turns a picture into rows
+the language model takes in place of tokens. The dense Bonsai 1.7B / 4B / 8B have no vision
+file.
+
+It is opt-in and separate. Nothing of it is in the `bitgpu`, `bitgpu/chat` or `bitgpu/gguf`
+entries: an app that never imports `bitgpu/vision` downloads no vision weights, compiles no
+vision kernel and allocates no vision memory (a release check reads the built files for this).
+
+## Use
+
+With the chat layer:
+
+```ts
+import { createEngine } from 'bitgpu'
+import { createChat } from 'bitgpu/chat'
+import { createVision } from 'bitgpu/vision'
+
+const engine = await createEngine({ manifestUrl, auxUrl, dataUrl })
+const vision = await createVision(engine)            // downloads the vision file, compiles its kernels
+const chat = await createChat(engine, { tokenizerJsonUrl, tokenizerConfigUrl, vision })
+
+const reply = await chat.send([
+  { role: 'user', content: [{ type: 'image', image: file }, { type: 'text', text: 'What is in this picture?' }] },
+])
+```
+
+`createVision(engine)` finds the vision file through the manifest (`vision.mmproj`, a file name
+next to the weights file; the manifests under [`models/`](../models/) carry it). Pass
+`{ mmprojUrl }` to name it yourself, `fetchStream` to read it from a cache, `onProgress` for a
+download bar. Load it when the first picture arrives, not at start: until then a visitor has
+paid for nothing.
+
+What the chat layer does with image parts (several per turn, follow-up turns on the cache,
+snapshots) is in [the chat guide](chat.md#pictures-in-messages).
+
+Without the chat layer, a picture is rows plus a grid, and the prompt holds one placeholder
+token per row:
+
+```ts
+const image = await vision.encode(blob)              // { rows, grid: [columns, lines], tokens, ... }
+// ids: ... <|vision_start|>, image.tokens x <|image_pad|>, <|vision_end|> ...
+const out = await engine.generate(ids, { embeds: [{ at: indexOfFirstPad, rows: image.rows, grid: image.grid }] })
+```
+
+`generate`, `prefill` and `forward` take `embeds`. The rows stay with the conversation: a later
+`reuseCache` turn, `saveCache()` and `restoreCache()` carry them, and `resetCache()`, an aborted
+prefill or a failed call drop them together with the token history.
+
+### What `encode` accepts
+
+`Blob` / `File`, `ImageBitmap`, `HTMLImageElement`, `HTMLCanvasElement`, `OffscreenCanvas`, or raw
+pixels `{ width, height, data }` (RGBA or RGB bytes). Everything but raw pixels goes through
+`createImageBitmap` and an `OffscreenCanvas`, so the whole path works in a worker. Alpha is
+dropped, not blended. EXIF orientation is applied by the browser's decoder.
+
+### Size and tokens
+
+A picture is scaled so that both sides are multiples of 32 pixels (the aspect ratio kept as
+far as that allows) and its area is inside the token limits; one token is 32 x 32 pixels.
+
+| picture | runs at | tokens |
+| --- | --- | --- |
+| 256 x 192 | as is | 48 |
+| 500 x 333 | 512 x 320 | 160 |
+| 640 x 480 | as is | 300 |
+| 768 x 768 | as is | 576 |
+| 1920 x 1080 | as is (1920 x 1088) | 2040 |
+| 4000 x 3000 (a phone photo) | 1696 x 1248 | 2067 |
+
+`minTokens` (default 8) and `maxTokens` (default 2116, llama.cpp's default) set the limits, on
+`createVision` or per `encode` call. `vision.plan(width, height)` returns the size and token
+count without encoding. Time and memory grow with the token count, the attention part with its
+square, so **set `maxTokens` to what the page can wait for**: the demo uses 576. The model
+cards note that small or dense text in a picture wants more tokens (`minTokens: 1024`).
+
+## Cost
+
+| | 2B, 4B | 9B, 27B |
+| --- | --- | --- |
+| vision file (`mmproj-Q8_0`) | 0.36 GB | 0.62 - 0.63 GB |
+| on the GPU while loaded | 355 MB | about 600 MB |
+| tower | 24 blocks, width 1024 | 27 blocks, width 1152 |
+
+The file streams into GPU buffers tensor by tensor (the page never holds more than 18 MB of it
+besides the GPU copy). `vision.dispose()` frees the weights; pictures already encoded stay
+usable, so a page short of memory can encode and then drop the encoder.
+
+Time per picture, Ternary-Bonsai-2 2B's tower, MacBook Air M1:
+
+| tokens | Chrome 159 | llama.cpp (Metal), for scale |
+| --- | --- | --- |
+| 48 (256 x 192) | 0.34 s | |
+| 160 (512 x 320) | 1.2 s | |
+| 300 (640 x 480) | 2.5 s | 0.83 s |
+| 576 (768 x 768) | 5.8 s | 1.7 s |
+
+Then the language model prefills the picture's tokens like any prompt (1.4 s for the 300-token
+picture on the 2B).
+
+While it encodes, working memory is six times the patch rows (patches x width x 4 bytes each)
+plus at most 32 MB of attention scores and some scratch: about 120 MB for 576 tokens, about
+300 MB at the 2,116-token ceiling, freed when the picture is done. Work is submitted to the GPU in pieces sized by time (about 0.6 s each),
+because one long submission makes WebKit drop the GPU device and stalls everything else on the
+machine; the longest submission in the runs above was 0.7 s.
+
+## How it is computed, and checked
+
+The computation follows llama.cpp's for these towers step by step (its Qwen3-VL path), so that
+a picture gives the same tokens there and here:
+
+- the size rule above, in f32, rounding half to even;
+- Pillow's antialiased bicubic resize on 8-bit values in fixed point, ported value for value
+  (the browser's own scaler differs between browsers and is not used);
+- patches of 16 x 16 in 2 x 2 blocks, the two patch kernels summed, the learned position table
+  resized bilinearly to the patch grid, a two-dimensional RoPE inside the tower's attention,
+  GELU in its tanh form, four patches joined per output row, two projector layers;
+- in the language model the rows get three positions each (time, line, column: llama.cpp's
+  interleaved multi-axis RoPE), and a picture advances the text position by the larger side of
+  its grid, not by its token count.
+
+It is checked against two references that share no code with the kernels:
+
+- **numpy** (`tools/vision_numpy.py`, float64, weights read straight from the GGUF) and Pillow.
+  The resized pixels are identical; the embeddings differ by 0.5 to 2.4 parts in 100,000
+  (relative error) on the 2B's tower, and the 4B, 9B and 27B towers are checked the same way.
+- **llama.cpp** (build 11960), Ternary-Bonsai-2 2B with the `Q2_0` weights:
+  - embeddings against its Metal backend: cosine 0.99974 to 0.99999 on four pictures. llama.cpp
+    rounds to f16 in several places; its own CPU and Metal backends agree with each other less
+    well (cosine 0.977 to 0.997) than either does with numpy, which is why the tight check is
+    the numpy one;
+  - greedy text for a picture and a question, 96 tokens in thinking mode: identical on a
+    300-token picture, identical up to token 93 on a 576-token one (llama.cpp's own two encoder
+    backends part ways earlier than that on the first picture);
+  - a two-turn conversation (picture, reply, a second question) against `llama-server`: the
+    second reply is identical.
+
+State is checked on a synthetic model in CI (`npm run test:vision`) and on the 2B: a picture
+prompt prefilled in two calls (`reuseCache`) gives the tokens of the same prompt prefilled in
+one; a restored snapshot
+continues as the live conversation does; and after pictures, after `resetCache()`, after an
+aborted picture prefill and after a stop-token turn, a text-only prompt gives the logits of an
+engine that never saw a picture, bit for bit. Text-only use does not touch the new code path.
+
+## Limits
+
+- Qwen3.5 (hybrid) models only, and not under `overflow: 'sinks'`.
+- Pictures only: no video.
+- The `mmproj-Q8_0` files are read (`Q8_0`, `F16` and `F32` tensors). The `BF16` files are
+  refused with a message; PrismML recommends the `Q8_0` file as well.
+- End to end against llama.cpp on the 2B only. The 4B has the same tower with another last
+  projector layer; the 9B and 27B towers are checked against numpy but their language models
+  have not been run with pictures here (they need 16 to 24 GB).
+- A conversation keeps its pictures' rows in memory (tokens x hidden x 4 bytes: 2.4 MB for a
+  300-token picture on the 2B), and so does a snapshot.
+- Not yet run in Safari: see the release notes of the version you use.

@@ -74,9 +74,18 @@ def rmsnorm(x, g, eps):
     return (x * (1.0 / np.sqrt((x * x).mean(-1, keepdims=True) + eps)) * (1.0 + g)).astype(f32)
 
 
-def _rope_tables(C: Qwen35Cfg, S: int):
+def _rope_tables(C: Qwen35Cfg, S: int, pos3=None, sections=None):
+    """pos3: [S, 3] (time, line, column) positions for multi-axis RoPE (image rows); rotary pair k
+    reads axis k % 3 while k < 3 * sections[k % 3] (llama.cpp's interleaved mrope). None = the
+    plain positions 0..S-1 on every axis."""
     inv = 1.0 / (C.rope_theta ** (np.arange(0, C.rot_dim, 2, dtype=np.float64) / C.rot_dim))
-    frq = np.outer(np.arange(S, dtype=np.float64), inv)      # [S, rot/2]
+    if pos3 is None:
+        frq = np.outer(np.arange(S, dtype=np.float64), inv)      # [S, rot/2]
+    else:
+        n = C.rot_dim // 2
+        sec = sections or [(n + 2) // 3, (n + 1) // 3, n // 3]
+        p = np.asarray(pos3, np.float64)
+        frq = np.stack([(p[:, k % 3] if k < 3 * sec[k % 3] else 0.0 * p[:, 0]) * inv[k] for k in range(n)], -1)
     emb = np.concatenate([frq, frq], -1)                     # [S, rot]
     return np.cos(emb).astype(f32), np.sin(emb).astype(f32)
 
@@ -213,14 +222,16 @@ def _linear_attention(x, d, C: Qwen35Cfg, delta, repeat="interleave"):
     return normed.reshape(S, VDIM) @ d["out"].T
 
 
-def forward(W, C: Qwen35Cfg, ids, delta="chunk", repeat="interleave"):
+def forward(W, C: Qwen35Cfg, ids, delta="chunk", repeat="interleave", embeds=None, pos3=None):
     """Full text forward. W: {'embed','final_norm','lm_head','layers':[...]}. Returns per-stage dict.
     repeat: q/k-vs-value head pairing - "interleave" for HF-layout weights (golden-qwen35, Modal),
     "tile" for GGUF/bitgpu-layout weights (gen-synth, the engine); see _linear_attention."""
     ids = np.asarray(ids, np.int64)
     S = len(ids)
-    cos, sin = _rope_tables(C, S)
+    cos, sin = _rope_tables(C, S, pos3)
     h = W["embed"][ids].astype(np.float32)
+    for at, rows in embeds or []:  # rows that stand in for tokens (image embeddings)
+        h[at:at + len(rows)] = rows
     ckpt = {"embed": h.copy(), "layers": []}
     for d in W["layers"]:
         res = h

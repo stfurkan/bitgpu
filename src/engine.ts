@@ -33,6 +33,7 @@ import type {
   GenerateResult,
   KvSnapshot,
   Manifest,
+  PromptEmbeds,
   TokenLogprobs,
 } from './types'
 
@@ -66,6 +67,9 @@ interface RawGenResult {
 interface EngineInternal extends Engine {
   device: GPUDevice
   adapter: GPUAdapter
+  /** What bitgpu/vision needs from the engine: the width of an embedding row, and the URL of
+   *  the model's vision file when the manifest names one (resolved next to the weights). */
+  visionHost: { hidden: number; mmprojUrl: string | null; ok: boolean }
   /** Raw decode with the per-kernel profiling switch (`full`) and sync depth exposed. */
   profileDecode(ids: number[], nTokens: number, full?: Set<string> | null, syncN?: number): Promise<RawGenResult>
   /** Differential debug: one decode step through the fast and slow paths, checkpoint by checkpoint. */
@@ -466,6 +470,53 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   // this is true for; the next reuse turn, or a snapshot, rebuilds the state first. Anything that
   // starts a new conversation installs a new history array, which clears it by itself.
   let staleFor: number[] | null = null
+  // Embedding rows that stand in for prompt tokens (PromptEmbeds: image tokens). A block is
+  // {at: its first cache row = history index, nx, ny, rows}; a conversation's blocks hang on its
+  // history ARRAY (spansOf), so whatever replaces or drops that array - resetCache, an aborted
+  // prefill, a throw, a new prompt - drops them with it and the two cannot drift apart. `live`
+  // is the list of the operation that is running (set by generate / prefill / rebuildState,
+  // empty otherwise): embedBatch and ropeBufs read it, by cache row.
+  // Positions: a block of nx x ny rows advances the text position by max(nx, ny) only, so after
+  // one the RoPE position of a row is no longer its cache row (rowPos). Text rows rotate by
+  // (p, p, p), which is plain RoPE at p; a block's row i by (p0, p0 + i / nx, p0 + i % nx).
+  interface Span { at: number; nx: number; ny: number; rows: Float32Array }
+  const NO_SPANS: Span[] = []
+  const spansOf = new WeakMap<number[], Span[]>()
+  let live: Span[] = NO_SPANS
+  const MROPE = A.hybrid?.mrope_sections ?? null
+  const toSpans = (embeds: PromptEmbeds[] | undefined, n: number, shift: number, what: string): Span[] => {
+    if (!embeds || embeds.length === 0) return NO_SPANS
+    if (!A.hybrid) throw new Error(`${what}: embeds need a Qwen3.5 (hybrid) model`)
+    if (roll) throw new Error(`${what}: embeds are not supported under overflow 'sinks'`)
+    const out: Span[] = []
+    let end = 0
+    for (const e of [...embeds].sort((a, b) => a.at - b.at)) {
+      const [nx, ny] = e.grid ?? [0, 0]
+      if (!Number.isInteger(nx) || !Number.isInteger(ny) || nx < 1 || ny < 1) throw new Error(`${what}: embeds grid must be [columns, lines] of positive integers`)
+      if (!(e.rows instanceof Float32Array) || e.rows.length !== nx * ny * A.hidden) throw new Error(`${what}: embeds rows must hold ${nx * ny} x ${A.hidden} values (got ${e.rows?.length})`)
+      if (!Number.isInteger(e.at) || e.at < end || e.at + nx * ny > n) throw new Error(`${what}: embeds at ${e.at} (${nx * ny} rows) does not fit the ${n} prompt tokens, or overlaps another block`)
+      end = e.at + nx * ny
+      out.push({ at: e.at + shift, nx, ny, rows: e.rows })
+    }
+    return out
+  }
+  // [time, line, column] position of cache row r
+  const rowPos = (r: number, out: [number, number, number]): void => {
+    let shift = 0
+    for (const sp of live) {
+      const n = sp.nx * sp.ny
+      if (r < sp.at) break
+      if (r < sp.at + n) {
+        const p0 = sp.at - shift, i = r - sp.at
+        out[0] = p0
+        out[1] = p0 + Math.floor(i / sp.nx)
+        out[2] = p0 + (i % sp.nx)
+        return
+      }
+      shift += n - Math.max(sp.nx, sp.ny)
+    }
+    out[0] = out[1] = out[2] = r - shift
+  }
   const resetCache = (): void => {
     fullHistory = []
     cacheLen = 0
@@ -530,12 +581,20 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   // GPU embedding gather for a batch of prompt tokens: upload S u32 ids (bytes, not S*H floats)
   // and dequantize the rows on the GPU (embed_gather_batch.wgsl - same math as the decode
   // gather). The returned activation holds [S, H] and belongs to the caller's transient scope.
-  function embedBatch(enc: GPUCommandEncoder, ids: number[]): GPUBuffer {
+  // `row0` is the cache row of ids[0]: rows inside a block of `live` are then overwritten with
+  // the block's values (after the gather, in the plain basis the layers read).
+  function embedBatch(enc: GPUCommandEncoder, ids: number[], row0 = 0): GPUBuffer {
     const idBuf = upload(new Uint32Array(ids))
     const out = actBuf(ids.length * Hd)
     const pass = enc.beginComputePass()
     gatherBatch(pass, idBuf, ids.length, out)
     pass.end()
+    for (const sp of live) {
+      const a = Math.max(row0, sp.at), b = Math.min(row0 + ids.length, sp.at + sp.nx * sp.ny)
+      if (a >= b) continue
+      const src = upload(sp.rows.subarray((a - sp.at) * Hd, (b - sp.at) * Hd), S_ | CD | CS)
+      enc.copyBufferToBuffer(src, 0, out, (a - row0) * Hd * 4, (b - a) * Hd * 4)
+    }
     return out
   }
   function ropeBufs(posBase: number, S: number): { cos: GPUBuffer; sin: GPUBuffer } {
@@ -543,11 +602,27 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
       R = D / 2, // rotary halves: caches store [seq, D/2]; the full vector is concat(half, half)
       cos = new Float32Array(S * D),
       sin = new Float32Array(S * D)
-    for (let s = 0; s < S; s++)
-      for (let d = 0; d < D; d++) {
-        cos[s * D + d] = cosCache[(posBase + s) * R + (d % R)]
-        sin[s * D + d] = sinCache[(posBase + s) * R + (d % R)]
+    if (live.length === 0) {
+      for (let s = 0; s < S; s++)
+        for (let d = 0; d < D; d++) {
+          cos[s * D + d] = cosCache[(posBase + s) * R + (d % R)]
+          sin[s * D + d] = sinCache[(posBase + s) * R + (d % R)]
+        }
+    } else {
+      // rows of a conversation with embedding blocks: each rotary pair k reads the table at the
+      // time, line or column position of its row (see `live`); a text row reads one position
+      const sec = MROPE ?? [Math.ceil(R / 3), Math.ceil((R - 1) / 3), Math.ceil((R - 2) / 3)]
+      const pos: [number, number, number] = [0, 0, 0]
+      for (let s = 0; s < S; s++) {
+        rowPos(posBase + s, pos)
+        for (let d = 0; d < D; d++) {
+          const k = d % R, ax = k % 3
+          const p = k < 3 * sec[ax] ? pos[ax] : 0
+          cos[s * D + d] = cosCache[p * R + k]
+          sin[s * D + d] = sinCache[p * R + k]
+        }
       }
+    }
     const cb = actBuf(S * D),
       sb = actBuf(S * D)
     device.queue.writeBuffer(cb, 0, cos)
@@ -796,12 +871,15 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   }
 
   // forward() is the reference path: float kernels for any row count (rt.FLOAT).
-  async function forward(ids: number[]): Promise<ForwardResult> {
+  async function forward(ids: number[], o?: { embeds?: PromptEmbeds[] }): Promise<ForwardResult> {
+    const spans = toSpans(o?.embeds, ids.length, 0, 'forward')
     rt.FLOAT = true
     try {
+      live = spans
       return await forwardFloat(ids)
     } finally {
       rt.FLOAT = false
+      live = NO_SPANS
     }
   }
   async function forwardFloat(ids: number[]): Promise<ForwardResult> {
@@ -834,7 +912,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
         const seg = ids.slice(off, off + prefillSeg)
         const tSeg = performance.now()
         const enc = device.createCommandEncoder()
-        const embedOut = embedBatch(enc, seg)
+        const embedOut = embedBatch(enc, seg, off)
         const { fn, layer0: l0 } = stack(enc, embedOut, seg.length, off)
         const lg = device.createBuffer({ size: seg.length * vocab * 4, usage: S_ | CS })
         rt.transients.push(lg)
@@ -926,7 +1004,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
       const tSeg = performance.now()
       device.pushErrorScope('out-of-memory')
       const enc = device.createCommandEncoder()
-      fn = stack(enc, embedBatch(enc, seg), seg.length, posBase + off).fn
+      fn = stack(enc, embedBatch(enc, seg, posBase + off), seg.length, posBase + off).fn
       lastRow = seg.length - 1
       device.queue.submit([enc.finish()])
       const oom = await device.popErrorScope()
@@ -2094,6 +2172,9 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
     // legitimately starts a new conversation either way.
     const hist = reuse ? fullHistory : [...promptTokenIds]
     if (prefillTokens.length === 0) throw new Error('generate: no tokens to process')
+    // this call's embedding blocks, at their cache rows (a reuse turn's delta starts at history.length)
+    const added = toSpans(genOpts.embeds, promptTokenIds.length, reuse ? fullHistory.length : 0, 'generate')
+    const spans = reuse ? [...(spansOf.get(hist) ?? NO_SPANS), ...added] : added
     if (roll && posBase + prefillTokens.length + 1 > maxSeqLen) {
       if (SINKS + prefillTokens.length + 1 > maxSeqLen)
         throw new Error(`generate: prompt length ${prefillTokens.length} exceeds the rolling window (maxSeqLen ${maxSeqLen} minus ${SINKS} sinks); trim the prompt`)
@@ -2107,6 +2188,8 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
     const maxTokens = roll ? (genOpts.maxTokens ?? 256) : Math.min(genOpts.maxTokens ?? 256, room) // clamp instead of throwing: fill the window, stop there
     if (reuse) hist.push(...promptTokenIds) // the delta is now part of the conversation (last token already present)
     else fullHistory = hist
+    if (spans.length) spansOf.set(hist, spans)
+    live = spans
     // From here on the conversation state is mutated: any THROW below (scratch/KV OOM mid-
     // prefill, a GPU validation failure) may leave hist ahead of the K/V actually written.
     // Invalidate the cache so a caller that catches cannot silently reuse poisoned state
@@ -2235,6 +2318,8 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
       fullHistory = []
       cacheLen = 0
       throw e
+    } finally {
+      live = NO_SPANS
     }
   }
 
@@ -2247,9 +2332,10 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   // overwrite) but WRONG for the hybrid backbone, whose cumulative DeltaNet recurrence would
   // apply that token twice (once here, once on the re-feed) and silently diverge from a cold
   // full prefill for the rest of the conversation.
-  async function prefill(ids: number[]): Promise<{ prefillMs: number }> {
+  async function prefill(ids: number[], o?: { embeds?: PromptEmbeds[] }): Promise<{ prefillMs: number }> {
     if (ids.length === 0) throw new Error('prefill: no tokens to process')
     if (ids.length > maxSeqLen) throw new Error(`prefill: sequence length ${ids.length} exceeds maxSeqLen ${maxSeqLen}`)
+    const spans = toSpans(o?.embeds, ids.length, 0, 'prefill')
     // Invalidate BEFORE touching the cache: a mid-prefill throw (e.g. scratch OOM) must not leave
     // the old history pointing at partially overwritten K/V rows. Same guard as forward().
     fullHistory = []
@@ -2259,13 +2345,16 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
     try {
       const t0 = performance.now()
       if (ids.length > 1) {
+        live = spans
         await runPrefill(ids.slice(0, -1), 0) // posBase 0: fresh prefix (segmented)
         await device.queue.onSubmittedWorkDone()
       }
       fullHistory = [...ids]
+      if (spans.length) spansOf.set(fullHistory, spans)
       cacheLen = ids.length - 1 // positions actually fed/written; the last token re-feeds on reuse
       return { prefillMs: performance.now() - t0 }
     } finally {
+      live = NO_SPANS
       flushTransients()
       rt.transients = null
     }
@@ -2298,10 +2387,12 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
     rt.transients = []
     try {
       if (hist.length > 1) {
+        live = spansOf.get(hist) ?? NO_SPANS
         await runPrefill(hist.slice(0, -1), 0)
         await device.queue.onSubmittedWorkDone()
       }
     } finally {
+      live = NO_SPANS
       flushTransients()
       rt.transients = null
     }
@@ -2377,6 +2468,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
       ids: [...fullHistory],
       ...(base > 0 ? { base } : {}),
       ...(roll ? { roll: { sinkTokens: SINKS, cacheLen } } : {}),
+      ...(spansOf.has(fullHistory) ? { embeds: spansOf.get(fullHistory)!.map((sp) => ({ at: sp.at, rows: sp.rows, grid: [sp.nx, sp.ny] as [number, number] })) } : {}),
       data,
     }
   }
@@ -2397,6 +2489,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
     if (!m || m.layers !== A.layers || m.kvHeads !== KV || m.headDim !== Dh || m.hidden !== Hd || m.vocab !== A.vocab)
       throw new Error('restoreCache: snapshot is from a different model (architecture mismatch)')
     if (!Array.isArray(snap.ids) || snap.ids.length === 0) throw new Error('restoreCache: snapshot holds no tokens')
+    const snapSpans = toSpans(snap.embeds, snap.ids.length, 0, 'restoreCache')
     const len = snap.version === 2 ? snap.roll!.cacheLen : snap.ids.length - 1
     // DELTA restore: `data` holds only positions [base, len); [0, base) must already be present
     // (a fresh prewarm of the same prefix). Splice the delta on top of it. base=0 = full restore.
@@ -2444,6 +2537,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
     }
     if (hybrid) hybrid.st.par = 0
     fullHistory = [...snap.ids]
+    if (snapSpans.length) spansOf.set(fullHistory, snapSpans)
     cacheLen = len
   }
 
@@ -2479,6 +2573,11 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
     dispose: () => device.destroy(),
     device,
     adapter,
+    visionHost: {
+      hidden: Hd,
+      ok: !!A.hybrid && !roll,
+      mmprojUrl: manifest.vision?.mmproj ? new URL(manifest.vision.mmproj, new URL(dataUrl, globalThis.location?.href ?? 'http://localhost/')).href : null,
+    },
     // The debug/profile trio overwrites K/V from position 0 and shares every flag and buffer the
     // main ops use - serialized like them so a queued generate can never interleave, and each one
     // invalidates fullHistory so a later reuse/save cannot touch the clobbered cache.

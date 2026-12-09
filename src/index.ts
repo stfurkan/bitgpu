@@ -14,5 +14,6 @@ export type {
   ManifestArch,
   ManifestRef,
   ManifestTensor,
+  PromptEmbeds,
   TokenLogprobs,
 } from './types'

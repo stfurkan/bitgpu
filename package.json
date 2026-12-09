@@ -42,6 +42,10 @@
     "./gguf": {
       "types": "./dist/gguf.d.ts",
       "default": "./dist/gguf.js"
+    },
+    "./vision": {
+      "types": "./dist/vision.d.ts",
+      "default": "./dist/vision.js"
     }
   },
   "scripts": {
@@ -67,6 +71,8 @@
     "test:27b": "npm run build && node scripts/verify-27b-live.mjs",
     "test:demo": "npm run build && node scripts/verify-demo.mjs",
     "test:t2": "npm run build && node scripts/verify-t2.mjs",
+    "test:vision": "python3 tools/gen-synth-qwen35.py && npm run build && node scripts/verify-vision.mjs",
+    "test:vision:live": "npm run build && node scripts/verify-vision-live.mjs",
     "profile": "node scripts/profile.mjs",
     "bench": "node scripts/benchmark.mjs"
   },

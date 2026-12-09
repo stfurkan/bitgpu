@@ -10,9 +10,23 @@
 import { Tokenizer } from '@huggingface/tokenizers'
 import { Template } from '@huggingface/jinja'
 
+/** An encoded picture: what `bitgpu/vision`'s `encode` returns (rows of the model's hidden
+ *  width, one per image token, on a `[columns, lines]` grid). */
+export interface ChatImage {
+  rows: Float32Array
+  grid: [number, number]
+}
+/** One piece of a message that mixes text and pictures. An image is either already encoded
+ *  ({@link ChatImage}) or any source the chat's `vision` encoder accepts (a Blob, an
+ *  ImageBitmap, a canvas, an <img>, raw pixels); a source is encoded once and remembered by
+ *  object identity, so pass the same object on later turns. */
+export type ChatContentPart = { type: 'text'; text: string } | { type: 'image'; image: unknown }
+
 export interface ChatMessage {
   role: 'system' | 'user' | 'assistant' | 'tool' | (string & {})
-  content: string
+  /** Text, or text and pictures in order (pictures need a model with a vision file and
+   *  `createChat(engine, { vision })`). */
+  content: string | ChatContentPart[]
   /** Tool calls made on a past assistant turn (the template renders them back as <tool_call>
    *  blocks). Feed a turn's calls back verbatim from {@link ChatResult.toolCalls} when
    *  continuing a tool round trip; a `tool` role message then carries each result. */

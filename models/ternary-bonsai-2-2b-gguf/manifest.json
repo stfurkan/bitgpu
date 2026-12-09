@@ -57,7 +57,12 @@
    "linear_value_heads": 16,
    "linear_head_dim": 128,
    "conv_kernel": 4,
-   "rotary_dim": 64
+   "rotary_dim": 64,
+   "mrope_sections": [
+    11,
+    11,
+    10
+   ]
   },
   "hadamard": {
    "version": 2,
@@ -83,6 +88,9 @@
     }
    }
   }
+ },
+ "vision": {
+  "mmproj": "Ternary-Bonsai-2-2B-mmproj-Q8_0.gguf"
  },
  "luts": {
   "tgt2": {

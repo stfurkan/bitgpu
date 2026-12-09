@@ -1,0 +1,12 @@
+{
+ "image": "shapes-256x192.png",
+ "grid": [
+  8,
+  6
+ ],
+ "question": "Describe this image in one sentence.",
+ "emb": "vision-emb.bin",
+ "emb_source": "tools/reference-vision.py (Pillow resize, float64 numpy tower) on Ternary-Bonsai-2-2B-mmproj-Q8_0.gguf; i32 tokens, i32 width, f32 rows",
+ "known_good_text": "This image displays a red rectangle on the left and a blue circle on the right, separated by a white background.",
+ "known_good_source": "llama.cpp build 11960 (llama-server, temperature 0, thinking off, 40 tokens), Ternary-Bonsai-2-2B-Q2_0.gguf + Ternary-Bonsai-2-2B-mmproj-Q8_0.gguf"
+}

@@ -18,6 +18,7 @@
 // embedding + lm_head in Q1_0 (ggml tensor type 41), F32 norms/conv/decay params, plain or YaRN
 // rope - the PrismML Bonsai 1-bit releases. Anything else fails loudly here, not as garbage output.
 import type { HadamardArch, Manifest, ManifestRef, ManifestSampling, ManifestTensor } from './types'
+import { OutOfData, parseHeader, type Header } from './gguf-header'
 
 export interface GgufModel {
   manifest: Manifest
@@ -32,6 +33,21 @@ export interface FromGgufOptions {
   fetchRange?: (url: string, off: number, len: number) => Promise<ArrayBuffer>
   /** Parse abort cap: headers larger than this fail loudly. Default 64 MiB. */
   maxHeaderBytes?: number
+  /** File name of the model's vision file (GGUF `mmproj`), relative to the weights file. Recorded
+   *  in the manifest as `vision.mmproj`, where `bitgpu/vision`'s `createVision(engine)` finds it.
+   *  A GGUF header does not name its vision file, so it has to be given here. */
+  mmproj?: string
+}
+
+/** `manifest` with `vision.mmproj` recorded (after `arch`, where the converter writes it). */
+function withVision(manifest: Manifest, mmproj: string | undefined): Manifest {
+  if (!mmproj) return manifest
+  const out: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(manifest)) {
+    out[k] = v
+    if (k === 'arch') out.vision = { mmproj }
+  }
+  return out as unknown as Manifest
 }
 
 const F32 = 0
@@ -62,106 +78,6 @@ const NORM: Record<string, string> = {
   ffn_norm: 'post_attention_layernorm',
   attn_q_norm: 'attn.q_norm',
   attn_k_norm: 'attn.k_norm',
-}
-
-/** Sentinel: the parse ran past the fetched prefix - fetch a bigger one and retry. */
-class OutOfData extends Error {}
-
-interface GTensor {
-  dims: number[]
-  type: number
-  off: number
-}
-interface Header {
-  meta: Record<string, unknown>
-  tensors: Record<string, GTensor>
-  dataStart: number
-}
-
-function u64ToNumber(v: bigint, what: string): number {
-  if (v > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error(`bitgpu/gguf: ${what} ${v} exceeds safe integer range`)
-  return Number(v)
-}
-
-/** Parse a GGUF v3 header from a fetched prefix; throws OutOfData if the prefix is too short. */
-function parseHeader(buf: ArrayBuffer): Header {
-  const dv = new DataView(buf)
-  const u8 = new Uint8Array(buf)
-  const td = new TextDecoder()
-  let pos = 0
-  const need = (n: number) => {
-    if (pos + n > buf.byteLength) throw new OutOfData()
-  }
-  const u32 = () => {
-    need(4)
-    const v = dv.getUint32(pos, true)
-    pos += 4
-    return v
-  }
-  const u64 = (what: string) => {
-    need(8)
-    const v = dv.getBigUint64(pos, true)
-    pos += 8
-    return u64ToNumber(v, what)
-  }
-  const gstr = () => {
-    const n = u64('string length')
-    need(n)
-    const s = td.decode(u8.subarray(pos, pos + n))
-    pos += n
-    return s
-  }
-  const value = (t: number): unknown => {
-    switch (t) {
-      case 0: need(1); return u8[pos++]
-      case 1: need(1); return dv.getInt8(pos++)
-      case 2: need(2); { const v = dv.getUint16(pos, true); pos += 2; return v }
-      case 3: need(2); { const v = dv.getInt16(pos, true); pos += 2; return v }
-      case 4: return u32()
-      case 5: need(4); { const v = dv.getInt32(pos, true); pos += 4; return v }
-      case 6: need(4); { const v = dv.getFloat32(pos, true); pos += 4; return v }
-      case 7: need(1); return u8[pos++] !== 0
-      case 8: return gstr()
-      case 9: {
-        const et = u32()
-        const n = u64('array length')
-        const out = new Array(n)
-        for (let i = 0; i < n; i++) out[i] = value(et)
-        return out
-      }
-      case 10: return u64('u64 value')
-      case 11: need(8); { const v = dv.getBigInt64(pos, true); pos += 8; if (v > BigInt(Number.MAX_SAFE_INTEGER) || v < -BigInt(Number.MAX_SAFE_INTEGER)) throw new Error(`bitgpu/gguf: i64 value ${v} exceeds safe integer range`); return Number(v) }
-      case 12: need(8); { const v = dv.getFloat64(pos, true); pos += 8; return v }
-      default: throw new Error(`bitgpu/gguf: unknown GGUF value type ${t}`)
-    }
-  }
-
-  need(4)
-  if (td.decode(u8.subarray(0, 4)) !== 'GGUF') throw new Error('bitgpu/gguf: not a GGUF file (bad magic)')
-  pos = 4
-  const version = u32()
-  if (version !== 3) throw new Error(`bitgpu/gguf: unsupported GGUF version ${version} (this parser implements v3)`)
-  const nTensors = u64('tensor count')
-  const nKv = u64('kv count')
-  const meta: Record<string, unknown> = {}
-  for (let i = 0; i < nKv; i++) {
-    const k = gstr()
-    const t = u32()
-    meta[k] = value(t)
-  }
-  const tensors: Record<string, GTensor> = {}
-  for (let i = 0; i < nTensors; i++) {
-    const name = gstr()
-    const nd = u32()
-    const dims: number[] = []
-    for (let d = 0; d < nd; d++) dims.push(u64('tensor dim'))
-    const type = u32()
-    const off = u64('tensor offset')
-    tensors[name] = { dims, type, off }
-  }
-  const align = Number(meta['general.alignment'] ?? 32)
-  const dataStart = Math.ceil(pos / align) * align
-  return { meta, tensors, dataStart }
 }
 
 /** Default ranged fetch. Servers that ignore `Range` (HTTP 200) are handled by reading the
@@ -585,6 +501,7 @@ function buildQwen35Manifest(h: Header, dataFile: string): { manifest: Manifest;
       hybrid: {
         layer_types, linear_key_heads: nkHeads, linear_value_heads: nvHeads,
         linear_head_dim: stateDim, conv_kernel: convK, rotary_dim: rotaryDim,
+        ...(Array.isArray(meta['qwen35.rope.dimension_sections']) ? { mrope_sections: (meta['qwen35.rope.dimension_sections'] as unknown[]).slice(0, 3).map(Number) } : {}),
       },
       ...(hadamard ? { hadamard } : {}),
     },
@@ -599,9 +516,10 @@ function buildQwen35Manifest(h: Header, dataFile: string): { manifest: Manifest;
 
 /** Parse a GGUF header already in memory (e.g. from a File). Grows nothing - the buffer must
  *  contain the full header (weights past it are not needed). */
-export function fromGgufBytes(buf: ArrayBuffer, dataFile: string): { manifest: Manifest; aux: Uint8Array } {
+export function fromGgufBytes(buf: ArrayBuffer, dataFile: string, mmproj?: string): { manifest: Manifest; aux: Uint8Array } {
   try {
-    return buildManifest(parseHeader(buf), dataFile)
+    const built = buildManifest(parseHeader(buf), dataFile)
+    return { manifest: withVision(built.manifest, mmproj), aux: built.aux }
   } catch (e) {
     if (e instanceof OutOfData) throw new Error('bitgpu/gguf: buffer ends inside the GGUF header (pass more bytes)')
     throw e
@@ -619,7 +537,8 @@ export async function fromGguf(url: string, options: FromGgufOptions = {}): Prom
   for (;;) {
     try {
       // `have` always owns its exactly-sized buffer (fresh Uint8Array per round)
-      return { ...buildManifest(parseHeader(have.buffer as ArrayBuffer), basename(url)), dataUrl: url }
+      const built = buildManifest(parseHeader(have.buffer as ArrayBuffer), basename(url))
+      return { manifest: withVision(built.manifest, options.mmproj), aux: built.aux, dataUrl: url }
     } catch (e) {
       if (!(e instanceof OutOfData)) throw e
       if (have.byteLength < size) throw new Error(`bitgpu/gguf: ${url} ends inside its own header (truncated file?)`)

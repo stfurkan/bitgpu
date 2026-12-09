@@ -138,7 +138,7 @@ function miniTokenizer(template: string = CHATML_TEMPLATE): { json: unknown; con
   // Specialness mirrors the real Qwen3 tokenizer: the ChatML markers are special (stripped from
   // decoded text) while <think>/</think> are NOT (they reach the decoder stream, where the
   // ThinkSplitter routes them - exactly how the real model behaves).
-  const specials = ['<|im_start|>', '<|im_end|>', '<think>', '</think>', '<tool_call>', '</tool_call>', '<|endoftext|>']
+  const specials = ['<|im_start|>', '<|im_end|>', '<think>', '</think>', '<tool_call>', '</tool_call>', '<|endoftext|>', '<|vision_start|>', '<|vision_end|>', '<|image_pad|>']
   const added = specials.map((content, i) => ({
     id: 256 + i,
     content,
@@ -1425,6 +1425,95 @@ await (async () => {
     check('27B: second turn extends the cache', b.reusedCache === true)
     check('27B: cached tokens == a cold render of the conversation', JSON.stringify(cached) === JSON.stringify(cold), `${cached.length} vs ${cold.length}`)
   }
+})()
+
+console.log('\n(M) pictures in messages')
+await (async () => {
+  const tmpl = readFileSync(join(root, 'test-fixtures', 'templates', 'ternary-bonsai-2.jinja'), 'utf8')
+  const { json, config } = miniTokenizer(tmpl)
+  const tk = new ChatTokenizer(json, config)
+  const PAD = tk.tokenToId('<|image_pad|>') as number
+  const HID = 4
+  // a stand-in encoder: a picture is {nx, ny}; its rows are filled with a value of its own
+  let encodes = 0
+  const vision = { encode: async (im: { nx: number; ny: number; v: number }) => (encodes++, { rows: new Float32Array(im.nx * im.ny * HID).fill(im.v), grid: [im.nx, im.ny] as [number, number], tokens: im.nx * im.ny }) }
+  const mk = async (withVision = true) => {
+    const engine = mockEngine(tk)
+    const opts: GenerateOptions[] = []
+    const gen = engine.generate.bind(engine)
+    engine.generate = (ids: number[], o: GenerateOptions = {}) => (opts.push(o), gen(ids, o))
+    const pre: Array<{ embeds?: unknown[] } | undefined> = []
+    const pf = engine.prefill.bind(engine)
+    engine.prefill = ((ids: number[], o?: { embeds?: unknown[] }) => (pre.push(o), pf(ids))) as never
+    return { engine, opts, pre, chat: await createChat(engine, { tokenizer: { json, config }, ...(withVision ? { vision: vision as never } : {}) }) }
+  }
+  const imgA = { nx: 3, ny: 2, v: 1 }, imgB = { nx: 2, ny: 2, v: 2 }
+  const withImg = (img: unknown, text: string): ChatMessage => ({ role: 'user', content: [{ type: 'image', image: img }, { type: 'text', text }] })
+  // what the template itself renders for a message with parts, placeholders widened by hand
+  const widen = (ids: number[], counts: number[]): number[] => { let k = 0; return ids.flatMap((t) => (t === PAD ? new Array(counts[k++]).fill(PAD) : [t])) }
+
+  const { engine, opts, chat } = await mk()
+  engine.script(['A red box.', 'Yes.', 'Two of them.', 'Fresh.'])
+  const u1 = withImg(imgA, 'What is this?')
+  const r1 = await chat.send([u1])
+  const native = tk.encode(tk.applyChatTemplate([u1], { enableThinking: false }), false)
+  check('a picture renders as the template renders it, one placeholder per image token', JSON.stringify(r1.inputTokenIds) === JSON.stringify(widen(native, [6])), `${r1.inputTokenIds.length} ids`)
+  const e1 = opts[0].embeds
+  check('the engine gets the rows at the first placeholder', e1?.length === 1 && r1.inputTokenIds[e1[0].at] === PAD && r1.inputTokenIds[e1[0].at - 1] !== PAD && e1[0].rows.length === 6 * HID && e1[0].grid.join() === '3,2')
+  check('countTokens counts the image tokens', chat.countTokens([u1]) === r1.inputTokenIds.length, `${chat.countTokens([u1])}`)
+
+  // a text follow-up extends the cache; the picture is not encoded again and not sent again
+  const a1: ChatMessage = { role: 'assistant', content: r1.text }
+  const r2 = await chat.send([u1, a1, { role: 'user', content: 'Sure?' }])
+  check('text follow-up: cache reused, no rows in the delta, one encode in all', r2.reusedCache && opts[1].embeds === undefined && encodes === 1)
+  // a second picture in the next user turn: rows placed relative to the delta
+  const a2: ChatMessage = { role: 'assistant', content: r2.text }
+  const u3 = withImg(imgB, 'And this?')
+  const r3 = await chat.send([u1, a1, { role: 'user', content: 'Sure?' }, a2, u3])
+  const e3 = opts[2].embeds
+  check('second picture in a follow-up: cache reused, rows placed inside the delta', r3.reusedCache && e3?.length === 1 && r3.inputTokenIds[e3[0].at] === PAD && r3.inputTokenIds.filter((t) => t === PAD).length === 4 && e3[0].rows[0] === 2 && encodes === 2)
+
+  // snapshot: the pictures travel with it; after a restore the same picture (encoded again by
+  // the caller's encoder, same values) still extends the cache
+  const snap = await chat.save()
+  check('snapshot lists the pictures per committed message', snap?.images?.map((x) => x.length).join() === '1,0,0,0,1,0')
+  const other = await mk()
+  await other.chat.restore(structuredClone(snap) as never)
+  other.engine.script(['Still two.'])
+  const conv4: ChatMessage[] = [u1, a1, { role: 'user', content: 'Sure?' }, a2, u3, { role: 'assistant', content: r3.text }, { role: 'user', content: 'Count?' }]
+  const r4 = await other.chat.send(conv4.map((m) => (m === u1 ? withImg({ ...imgA }, 'What is this?') : m)))
+  check('after restore: a picture with the same values extends the cache', r4.reusedCache === true)
+
+  // another picture where the first one was: not the same conversation
+  engine.script(['Fresh.'])
+  const r5 = await chat.send([withImg({ nx: 3, ny: 2, v: 9 }, 'What is this?'), a1, { role: 'user', content: 'Sure?' }])
+  check('a different picture in the history: full prefill with its rows', !r5.reusedCache && opts[3].embeds?.length === 1 && opts[3].embeds[0].rows[0] === 9)
+
+  // two pictures in one message, in order; prewarm passes rows too
+  const two = await mk()
+  two.engine.script(['Both.'])
+  const m2: ChatMessage = { role: 'user', content: [{ type: 'text', text: 'Compare ' }, { type: 'image', image: imgA }, { type: 'text', text: ' with ' }, { type: 'image', image: imgB }] }
+  const r6 = await two.chat.send([m2])
+  const e6 = two.opts[0].embeds
+  check('two pictures in one message keep their order', e6?.length === 2 && e6[0].rows[0] === 1 && e6[1].rows[0] === 2 && e6[1].at === e6[0].at + 6 + tk.encode('<|vision_end|> with <|vision_start|>', false).length, JSON.stringify(e6?.map((x) => x.at)))
+  check('two pictures: ids == the template render widened', JSON.stringify(r6.inputTokenIds) === JSON.stringify(widen(tk.encode(tk.applyChatTemplate([m2], { enableThinking: false }), false), [6, 4])))
+  await two.chat.prewarm([m2])
+  check('prewarm passes the rows', (two.pre[0]?.embeds?.length ?? 0) === 2 && two.engine.prefills[0].filter((t) => t === PAD).length === 10)
+
+  // an already encoded picture needs no encoder; a source does
+  const bare = await mk(false)
+  bare.engine.script(['Ok.'])
+  const enc = await vision.encode(imgA)
+  const r7 = await bare.chat.send([withImg(enc, 'Hi')])
+  check('an encoded picture works without an encoder', bare.opts[0].embeds?.[0].rows === enc.rows && r7.text === 'Ok.')
+  const throws = async (f: () => Promise<unknown>): Promise<string> => { try { await f(); return '' } catch (e) { return String((e as Error).message) } }
+  check('a picture source without an encoder is refused', /createVision/.test(await throws(() => bare.chat.send([withImg(imgA, 'Hi')]))))
+  check('the placeholder typed as text is refused', /placeholder/.test(await throws(() => chat.send([{ role: 'user', content: 'look <|image_pad|> here' }]))))
+  check('countTokens refuses a picture that was never encoded', /already encoded/.test((() => { try { chat.countTokens([withImg({ nx: 1, ny: 1, v: 0 }, 'x')]); return '' } catch (e) { return String((e as Error).message) } })()))
+  // a model without the placeholder token takes no pictures
+  const plain = miniTokenizer()
+  const plainChat = await createChat(mockEngine(new ChatTokenizer(plain.json, plain.config)), { tokenizer: plain, vision: vision as never })
+  check('a text-only template refuses pictures', /no image placeholder/.test(await throws(() => plainChat.send([withImg(imgA, 'Hi')]))))
 })()
 
 console.log(failures === 0 ? '\nALL CHAT CHECKS PASSED' : `\n${failures} CHAT CHECK(S) FAILED`)

@@ -1,6 +1,9 @@
 // Write a bitgpu model (manifest.json + the aux LUT file) for a 1-bit Q1_0 GGUF.
 //
-//   npm run convert:gguf -- --gguf <file.gguf | https://.../file.gguf> [--out <dir>] [--aux-name <name>.aux.bin] [--no-check]
+//   npm run convert:gguf -- --gguf <file.gguf | https://.../file.gguf> [--out <dir>] [--aux-name <name>.aux.bin] [--mmproj <file>] [--no-check]
+//
+// --mmproj names the model's vision file (next to the weights file) in the manifest, so that
+// bitgpu/vision's createVision(engine) finds it; nothing else reads the entry.
 //
 // The manifest is built by src/gguf.ts - the same code `fromGguf()` runs in the browser - so
 // there is one definition of how a GGUF maps to a manifest. This script only reads the header,
@@ -26,7 +29,7 @@ const opt = (name: string): string | undefined => {
 }
 const src = opt('--gguf') ?? ''
 if (!src) {
-  console.error('usage: npm run convert:gguf -- --gguf <file.gguf | url> [--out <dir>] [--aux-name <name>.aux.bin] [--no-check]')
+  console.error('usage: npm run convert:gguf -- --gguf <file.gguf | url> [--out <dir>] [--aux-name <name>.aux.bin] [--mmproj <file>] [--no-check]')
   process.exit(2)
 }
 const isUrl = /^https?:\/\//.test(src)
@@ -66,7 +69,7 @@ function selfCheck(path: string, manifest: Manifest): void {
   console.log(`self-check (${name} row 0, read back through the manifest): ${K} weights, ${K / 128} finite non-zero scales, ${ones} positive OK`)
 }
 
-const { manifest, aux } = await fromGguf(src, isUrl ? {} : { fetchRange: async (_url, off, len) => readAt(src, off, len).buffer as ArrayBuffer })
+const { manifest, aux } = await fromGguf(src, { mmproj: opt('--mmproj'), ...(isUrl ? {} : { fetchRange: async (_url: string, off: number, len: number) => readAt(src, off, len).buffer as ArrayBuffer }) })
 // fromGguf names the data file after the URL's last path segment; for a local path that is the
 // file's basename, which is what the manifest should carry.
 manifest.data_file = basename(isUrl ? new URL(src).pathname : src)
