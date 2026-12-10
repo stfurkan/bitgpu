@@ -108,6 +108,10 @@ makes the top of the range slow: a phone photo at the default ceiling takes abou
 encode on this machine. With `maxTokens: 1024` the same photo runs at 1152 x 864 (972 tokens)
 in 13 to 15 s, with 576 in about 6 s.
 
+On an NVIDIA L4 (Chrome 159 on Linux, Vulkan) the same tower takes 0.47 s for 300 tokens, 1.1 s
+for 576, 1.7 s for 768 and 10.4 s for 2040 (11.4 s for the phone photo), the longest submission
+0.68 s. The 9B / 27B tower takes 0.6 to 0.7 s and 1.6 s for 300 and 576 tokens there.
+
 While it encodes, working memory is six times the patch rows (patches x width x 4 bytes each)
 plus at most 32 MB of attention scores and some scratch: about 120 MB for 576 tokens, about
 300 MB at the 2,116-token ceiling, freed when the picture is done. Work is submitted to the GPU in pieces sized by time (about 0.6 s each),
@@ -149,7 +153,16 @@ It is checked against two references that share no code with the kernels:
   - a two-turn conversation (picture, reply, a second question) against `llama-server`: the
     second reply is identical.
 
-All of the above holds in Chrome 159 and Safari 27.2 with the same numbers. State is checked on
+All of the above holds in Chrome 159 and Safari 27.2 on the Mac with the same numbers, and on an
+NVIDIA L4 under Chrome's Vulkan backend (there the 576-token picture's text follows llama.cpp
+for 336 of 342 characters).
+
+The larger models were run with pictures on the L4, each through its committed manifest
+(`createVision(engine)` with no URL): Ternary-Bonsai-2 9B, Ternary-Bonsai-2 27B and Bonsai 27B.
+Their towers (with the `F16` layer) match numpy at 0.3 to 1.2 parts in 100,000; the greedy reply
+to a picture and a question is identical to llama.cpp's (a CPU build of commit f7c9e79, thinking
+off, 48 tokens) on all three; and the follow-up turn, the restored snapshot, the two-call
+prefill, a two-picture turn and a text-only prompt after a picture behave as on the 2B. State is checked on
 a synthetic model in CI (`npm run test:vision`) and on the 2B: a picture
 prompt prefilled in two calls (`reuseCache`) gives the tokens of the same prompt prefilled in
 one; a restored snapshot
@@ -163,9 +176,10 @@ engine that never saw a picture, bit for bit. Text-only use does not touch the n
 - Pictures only: no video.
 - The `mmproj-Q8_0` files are read (`Q8_0`, `F16` and `F32` tensors). The `BF16` files are
   refused with a message; PrismML recommends the `Q8_0` file as well.
-- End to end against llama.cpp on the 2B only. The 4B has the same tower with another last
-  projector layer; the 9B and 27B towers are checked against numpy but their language models
-  have not been run with pictures here (they need 16 to 24 GB).
+- End to end against llama.cpp on the 2B (Mac and NVIDIA) and, for one picture and question
+  each, on the 9B and the two 27B models (NVIDIA). The 4B has the 2B's tower with another last
+  projector layer and is checked against numpy only; Ternary-Bonsai-2.5 27B has not been run
+  with pictures.
 - A conversation keeps its pictures' rows in memory (tokens x hidden x 4 bytes: 2.4 MB for a
   300-token picture on the 2B), and so does a snapshot.
 - Encoding is about three times slower than llama.cpp's Metal backend on the same Mac, and the
