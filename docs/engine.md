@@ -102,7 +102,7 @@ GPUs); keep the default `'f32'` when bit-exact reproducibility is the point.
 <a id="integer-decode"></a>
 ### Integer decode (`activation: 'int8'`, the default)
 
-Every model except the 1-bit hybrid Bonsai-27B decodes with integer arithmetic by default, and
+Every model decodes with integer arithmetic by default, and
 prefills with it too ([integer prefill](#integer-prefill)). Two things to know
 before the details: a `reuseCache` turn is guaranteed token-identical to a cold prefill of the
 same conversation only on the dense 1-bit models with integer prefill, and the first load on a
@@ -345,7 +345,28 @@ gate's GPU. As with the ternary models that is a measurement, not a guarantee.
 
 The same two run-time checks guard it. With [integer prefill](#integer-prefill) a `reuseCache`
 turn equals a cold prefill on these models (in Safari too since 0.25).
-The 1-bit hybrid Bonsai-27B stays on the float kernels.
+
+The 1-bit hybrid Bonsai-27B (since 0.28) runs its 1-bit projections through the same integer
+kernels with no rotation, in decode and in prefill. The two small projections that set the
+DeltaNet decay and beta stay on the float kernels, because their outputs steer the recurrence
+state. A `reuseCache` turn is not guaranteed to equal a cold prefill on it. Its run is from an
+NVIDIA L4 (Chrome 159, Linux / Vulkan), same script and gates:
+
+| integer vs float decode, NVIDIA L4 | gate | Bonsai 27B |
+| --- | --- | --- |
+| signal-to-noise of every projection (worst) | >= 38 dB | 43.8 dB |
+| mean KL(float \|\| integer) | <= 0.002 | 0.00004 |
+| same top-1 token | >= 98.5 % | 99.64 % |
+| \|ln perplexity ratio\| | <= 0.005 | 0.00010 |
+| multiple-choice answers that flip (200) | <= 1.5 % | 1 |
+| forced tool calls valid, and identical to float (20) | no worse than float | 20, 20 |
+| JSON-schema replies valid, float vs integer (10) | no worse than float | 10 vs 10 |
+| fact recalled from a long prompt (5) | no worse than float | 5 |
+
+On that card integer decode runs at 23.7 tok/s against 13.0 with f32 activations, and a
+512-token prompt prefills in 3.7 s against 9.0 s. Greedy replies to four text questions and to
+a picture with a question are identical to llama.cpp's (a CPU build of commit 758aae5,
+thinking off) with integer and with float arithmetic.
 
 <a id="integer-prefill"></a>
 #### Integer prefill
@@ -530,8 +551,8 @@ falls back to f32 without them, so it is always safe to request. On GPUs with **
 (NVIDIA / AMD)** it is a real decode win; on Apple it is ~neutral (the 1-bit GEMV is unpack- not
 dot-bound), which is why it is opt-in rather than the default. It is measured **greedy-exact** against
 f32 on every model - dense **and** the qwen3.5 hybrid. Asking for it replaces integer decode
-(the default on the dense models, and about twice as fast as either float mode on Apple
-silicon), so today it is for the hybrid Bonsai-27B, which has no integer kernels:
+(the default, and about twice as fast as either float mode on Apple silicon), so it is
+for comparing against float arithmetic:
 
 ```ts
 const engine = await createEngine({ modelUrl /* Bonsai-27B */, activation: 'f16', kvCache: 'q8', maxSeqLen: 4096 })

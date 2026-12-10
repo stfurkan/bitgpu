@@ -161,7 +161,7 @@ The larger models were run with pictures on the L4, each through its committed m
 (`createVision(engine)` with no URL): Ternary-Bonsai-2 9B, Ternary-Bonsai-2 27B and Bonsai 27B.
 Their towers (with the `F16` layer) match numpy at 0.3 to 1.2 parts in 100,000; the greedy reply
 to a picture and a question is identical to llama.cpp's (a CPU build of commit f7c9e79, thinking
-off, 48 tokens) on all three; and the follow-up turn, the restored snapshot, the two-call
+off, 48 tokens) on all three (on Bonsai 27B with integer decode too, since 0.28); and the follow-up turn, the restored snapshot, the two-call
 prefill, a two-picture turn and a text-only prompt after a picture behave as on the 2B. State is checked on
 a synthetic model in CI (`npm run test:vision`) and on the 2B: a picture
 prompt prefilled in two calls (`reuseCache`) gives the tokens of the same prompt prefilled in

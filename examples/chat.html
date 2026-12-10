@@ -430,10 +430,7 @@
             // q8 KV: quarter-of-f32 cache memory on ANY adapter (no shader-f16 needed), which
             // pays for the 4096-token window and keeps session snapshots small.
             kvCache: 'q8',
-            // activation: the engine's default - integer decode on every model that has it (the
-            // Ternary-Bonsai-2 family and the dense 1-bit models). The 1-bit hybrid 27B has no
-            // integer kernels; it keeps f16 activations (falls back to f32 without shader-f16).
-            ...(key === 'bonsai-27b-gguf' ? { activation: 'f16' } : {}),
+            // activation: the engine's default, integer decode on every model.
             maxSeqLen: 4096,
             fetchJson, fetchArrayBuffer, fetchStream,
             onProgress: (p) => { if (p.total) $('prog').value = p.loaded / p.total; },

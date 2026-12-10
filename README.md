@@ -89,17 +89,18 @@ On NVIDIA (headless Chrome 158 on Linux / Vulkan, greedy, tok/s; integer decode 
 | Bonsai 1.7B / 4B / 8B | 230 / 113 / 70 | 257 / 142 / 108 |
 | Ternary-Bonsai-2 2B / 4B / 9B | 171 / 79 / 45 | 210 / 116 / 61 |
 | Ternary-Bonsai-2 27B / 2.5 27B | 15.4 / 15.2 | 20.0 / 21.7 |
+| Bonsai 27B (Chrome 159) | not run | 23.7 |
 
 ## Things to know
 
-Decode and prefill use integer arithmetic by default on every model except the 1-bit Bonsai
-27B. It is about twice as fast as float decode and is measured
-against it per model
+Decode and prefill use integer arithmetic by default on every model. It is about twice as
+fast as float decode and is measured against it per model
 ([numbers](docs/engine.md#integer-decode-activation-int8-the-default)), but it has three consequences:
 
 - Output can differ from float decode at near ties. `activation: 'f32'` selects float decode.
 - A turn that reuses the KV cache gives the same tokens as prefilling the whole conversation
-  again on the dense 1-bit models. On the Ternary-Bonsai-2 models that is not guaranteed.
+  again on the dense 1-bit models. On the Ternary-Bonsai-2 models and Bonsai 27B that is not
+  guaranteed.
   With float decode it always is.
 - The first load on a device takes one to two seconds longer outside Safari, because the
   kernel is timed and self-checked once (Safari only runs the check). The result is stored in
