@@ -8,7 +8,8 @@
 //   2. the size rule == the reference's on a list of picture sizes (both pixel limits)
 //   3. the resize == Pillow's bicubic, value for value
 //   4. embeddings == numpy on three pictures (one needs a pixel resize, two a resized position
-//      table), and encoding twice gives the same bits; a raw-pixel source == the same PNG as a Blob
+//      table), and encoding twice gives the same bits; a raw-pixel source == the same PNG as a Blob;
+//      the same in a module worker with its own engine (no DOM)
 //   5. a prompt with two pictures: forward() logits == numpy (rows injected, multi-axis positions)
 //   6. state: a picture turn then reuseCache == the whole conversation cold; restore of a
 //      snapshot == the live conversation; after resetCache, an aborted prefill and a stop-token
@@ -156,6 +157,30 @@ async function inPage({ params }) {
     const afterThrow = await gen(engine, turn2, { embeds: emb2, reuseCache: true })
     out.text = { want, afterPictures, afterReset, afterAbort, aborted, stoppedAt: stopped.length, afterStop, coldStop, threw, afterThrow }
 
+    // in a worker: its own engine and encoder, a PNG blob and raw pixels in, the same bits out
+    {
+      const src = `
+        import { createEngine } from '${location.origin}/dist/index.js'
+        import { createVision } from '${location.origin}/dist/vision.js'
+        const bits = (a) => { let h = 2166136261; const u = new Uint32Array(a.buffer, a.byteOffset, a.length); for (let i = 0; i < u.length; i++) h = Math.imul(h ^ u[i], 16777619) >>> 0; return h }
+        onmessage = async (ev) => {
+          try {
+            const engine = await createEngine({ modelUrl: '${location.origin}${dir}', activation: 'f32' })
+            const vision = await createVision(engine, { mmprojUrl: '${location.origin}${dir}/mmproj-synth.gguf' })
+            const a = await vision.encode(ev.data.raw), b = await vision.encode(ev.data.png)
+            postMessage({ raw: bits(a.rows), png: bits(b.rows), hasDom: typeof document !== 'undefined' })
+          } catch (e) { postMessage({ err: String((e && e.stack) || e) }) }
+        }`
+      const raw = await rawImage('c.raw')
+      const rgba = new Uint8ClampedArray(raw.width * raw.height * 4); for (let i = 0, j = 0; i < raw.data.length; i += 3, j += 4) { rgba[j] = raw.data[i]; rgba[j + 1] = raw.data[i + 1]; rgba[j + 2] = raw.data[i + 2]; rgba[j + 3] = 255 }
+      const cv = new OffscreenCanvas(raw.width, raw.height); cv.getContext('2d').putImageData(new ImageData(rgba, raw.width, raw.height), 0, 0)
+      const png = await cv.convertToBlob({ type: 'image/png' })
+      const w = new Worker(URL.createObjectURL(new Blob([src], { type: 'text/javascript' })), { type: 'module' })
+      const got = await new Promise((res) => { w.onmessage = (ev) => res(ev.data); w.onerror = (ev) => res({ err: String(ev.message) }); w.postMessage({ raw, png }) })
+      w.terminate()
+      out.worker = { ...got, want: bits(emb.c.rows) }
+    }
+
     // 7. errors
     out.errors = {}
     try { await createVision(await createEngine({ modelUrl: '/examples/model-synth-qwen35', overflow: 'sinks' }).catch((e) => { throw new Error('ENGINE ' + e.message) }), { mmprojUrl: `${dir}/mmproj-synth.gguf` }); out.errors.sinks = 'no error' } catch (e) { out.errors.sinks = String(e.message) }
@@ -180,6 +205,7 @@ for (const im of out.images) {
   check(`picture ${im.name}: ${im.wantGrid.join('x')} tokens, embeddings == numpy`, im.grid.join() === im.wantGrid.join() && im.len && im.rel < 2e-4, `rel ${im.rel.toExponential(2)} max|d| ${im.max.toExponential(2)}`)
   check(`picture ${im.name}: same bits when encoded again under another time budget, from RGBA${im.viaCanvas === null ? '' : ', from a canvas, a PNG blob and an ImageBitmap'}`, im.again && im.rgba && im.viaCanvas !== false)
 }
+check('in a worker (no DOM): a PNG blob and raw pixels encode to the main thread\'s bits', !out.worker.err && out.worker.hasDom === false && out.worker.raw === out.worker.want && out.worker.png === out.worker.want, out.worker.err?.slice(0, 160) ?? '')
 check('prompt with two pictures: logits == numpy', out.prompt.len && out.prompt.rel < 2e-3 && out.prompt.argmax === params.argmax_last, `rel ${out.prompt.rel.toExponential(2)} max|d| ${out.prompt.max.toExponential(2)} argmax ${out.prompt.argmax} (numpy ${params.argmax_last})`)
 check('the grid of a picture changes the logits (positions are applied)', out.prompt.gridMatters)
 const s = out.state, t = out.text
