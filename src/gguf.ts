@@ -61,6 +61,34 @@ const TERNARY: Record<number, { container: string; group: number; bytes: number 
   142: { container: 'pq2_0', group: 128, bytes: 34 }, // [f16 scale][32 code bytes]
   143: { container: 'ptq1_0', group: 128, bytes: 28 }, // [24 + 2 trit bytes][f16 scale]
 }
+
+/** Checks that a packed tensor occupies the bytes its type and dims call for: the distance from
+ *  its offset to the next tensor's must be `len` plus less than one alignment of padding. A file
+ *  whose packing differs from what its type number means here would otherwise be read as
+ *  fluent garbage. The known case: PrismML's first-generation `*-Q2_0.gguf` files carry ggml
+ *  type 42 with one scale per 128 weights (34 bytes), where upstream llama.cpp's Q2_0 (and the
+ *  `_g64` files of the same repos) has one per 64 (18 bytes). The last tensor of a file has no
+ *  successor and is not checked. */
+function spanChecker(h: Header): (gname: string, len: number, what: string) => void {
+  const align = Number(h.meta['general.alignment'] ?? 32)
+  const offs = Object.values(h.tensors).map((t) => t.off).sort((a, b) => a - b)
+  return (gname, len, what) => {
+    const off = h.tensors[gname].off
+    // the next distinct offset (binary search)
+    let lo = 0, hi = offs.length
+    while (lo < hi) { const mid = (lo + hi) >> 1; if (offs[mid] > off) hi = mid; else lo = mid + 1 }
+    if (lo === offs.length) return
+    const span = offs[lo] - off
+    if (span >= len && span < len + align) return
+    const legacy = h.tensors[gname].type === 42 && span >= (len / 36) * 34 && span < (len / 36) * 34 + align
+    throw new Error(
+      `bitgpu/gguf: ${gname} occupies ${span} bytes in the file, but ${what} of its shape takes ${len}` +
+        (legacy
+          ? ': this is the older type-42 layout with one scale per 128 weights (PrismML\'s first-generation Q2_0 files), which is not read. Use the PQ2_0 file of the same model.'
+          : ': the file does not use the packing its tensor type stands for, and is not read.'),
+    )
+  }
+}
 const LUT_BYTES = 512 + 1024 // tgt2 + tgt4 at the head of every aux file
 const FIRST_FETCH = 1 << 20 // 1 MiB - covers small headers in one round trip
 
@@ -164,6 +192,7 @@ function buildManifest(h: Header, dataFile: string): { manifest: Manifest; aux: 
 
 /** The dense `qwen3` backbone (Bonsai 1.7B / 4B / 8B): every projection Q1_0. */
 function buildQwen3Manifest(h: Header, dataFile: string): Manifest {
+  const spanOk = spanChecker(h)
   const { meta, tensors: gg, dataStart } = h
   const archName = meta['general.architecture'] as string
   if (archName !== 'qwen3')
@@ -200,6 +229,7 @@ function buildQwen3Manifest(h: Header, dataFile: string): Manifest {
     if (K % 128 !== 0) throw new Error(`bitgpu/gguf: ${gname}: K=${K} not a multiple of the 128-wide blocks`)
     const [gk, gn] = t.dims.length === 2 ? [t.dims[0], t.dims[1]] : [t.dims[0], 1]
     if (gk !== K || gn !== N) throw new Error(`bitgpu/gguf: ${gname}: dims [${t.dims}] do not match expected [${K}, ${N}]`)
+    spanOk(gname, N * (K / 128) * BLK, 'Q1_0')
     return { dtype: 'UINT8', shape: [N, (K / 128) * BLK], src: 'data', off: dataStart + t.off, len: N * (K / 128) * BLK }
   }
   const normRef = (gname: string, n: number): ManifestRef => {
@@ -282,6 +312,7 @@ function buildQwen3Manifest(h: Header, dataFile: string): Manifest {
  *    skips (`nextn_predict_layers`).
  *  Returns the manifest and its aux bytes (the LUTs, then the Hadamard sign vectors). */
 function buildQwen35Manifest(h: Header, dataFile: string): { manifest: Manifest; aux: Uint8Array } {
+  const spanOk = spanChecker(h)
   const { meta, tensors: gg, dataStart } = h
   const P = (k: string): unknown => {
     const v = meta[`qwen35.${k}`]
@@ -390,6 +421,7 @@ function buildQwen35Manifest(h: Header, dataFile: string): { manifest: Manifest;
     const [gk, gn] = t.dims.length === 2 ? [t.dims[0], t.dims[1]] : [t.dims[0], 1]
     if (gk !== K || gn !== N) throw new Error(`bitgpu/gguf: ${gname}: dims [${t.dims}] do not match expected [${K}, ${N}]`)
     const len = N * (K / pk.group) * pk.bytes
+    spanOk(gname, len, `${pk.container.toUpperCase()} (ggml type ${t.type}, one scale per ${pk.group} weights)`)
     return { container: pk.container, block: pk.group, ternary: t.type !== Q1_0, weight: { dtype: 'UINT8', shape: [N, (K / pk.group) * pk.bytes], src: 'data', off: dataStart + t.off, len } }
   }
   const f32Ref = (gname: string, dims: number[]): ManifestRef => {

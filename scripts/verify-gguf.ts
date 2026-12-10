@@ -177,6 +177,9 @@ interface SynthOpts {
   hadamard?: Record<string, unknown> | false
   /** extra trailing multi-token-prediction blocks */
   nextn?: number
+  /** lay type-42 tensors out with one scale per 128 weights (34 bytes), as PrismML's
+   *  first-generation Q2_0 files do, in place of upstream's one per 64 (18 bytes) */
+  legacy42?: boolean
   /** edit the tensor list before it is written */
   tweak?: (tn: Array<{ n: string; d: number[]; t: number }>) => void
 }
@@ -247,7 +250,19 @@ function synthQwen35(o: SynthOpts): ArrayBuffer {
   o.tweak?.(tn)
   enc.encode('GGUF').forEach((x) => u8(x)); u32(3); u64(tn.length); u64(kv.length)
   kv.forEach((f) => f())
-  tn.forEach((t, idx) => { str(t.n); u32(t.d.length); t.d.forEach((d) => u64(d)); u32(t.t); u64(idx * 32) }) // distinct offsets
+  // offsets as a GGUF writer lays them out: each tensor's bytes, padded to 32
+  const size = (t: { d: number[]; t: number }): number => {
+    const n = t.d.reduce((a, b) => a * b, 1)
+    if (t.t === 0) return n * 4
+    if (t.t === 30) return n * 2
+    if (t.t === 41) return (n / 128) * 18
+    if (t.t === 42) return o.legacy42 ? (n / 128) * 34 : (n / 64) * 18
+    if (t.t === 142) return (n / 128) * 34
+    if (t.t === 143) return (n / 128) * 28
+    return n // a type the reader does not know: any size
+  }
+  let at = 0
+  tn.forEach((t) => { str(t.n); u32(t.d.length); t.d.forEach((d) => u64(d)); u32(t.t); u64(at); at = Math.ceil((at + size(t)) / 32) * 32 })
   for (let i = 0; i < 64; i++) u8(0) // pad past the header
   return new Uint8Array(bytes).buffer as ArrayBuffer
 }
@@ -312,6 +327,10 @@ console.log('hybrid qwen35 parse, Ternary-Bonsai-2 layout (synthetic headers)...
   const mtp = fromGgufBytes(synthQwen35({ pack: 142, ab: 0, nextn: 1 }), 't.gguf').manifest
   check('MTP file: layers = block_count - nextn_predict_layers, extra block ignored', mtp.arch.layers === 4 && mtp.arch.hybrid?.layer_types.length === 4
     && mtp.tensors['layers.4.final_norm_layernorm'] !== undefined && !Object.keys(mtp.tensors).some((n) => n.startsWith('layers.4.mlp')))
+  // a type-42 file laid out with one scale per 128 weights (first-generation Q2_0): refused by
+  // its byte spans, with and without Hadamard metadata, and the message names the layout
+  check('rejects type 42 in the older 128-weight layout (byte spans)', rejects({ pack: 42, ab: 0, legacy42: true }, 'older type-42 layout') && rejects({ pack: 42, hadamard: false, legacy42: true }, 'one scale per 128 weights'))
+  check('upstream type 42 (one scale per 64 weights) still reads', (() => { try { fromGgufBytes(synthQwen35({ pack: 42, ab: 0 }), 't.gguf'); return true } catch { return false } })())
   // loud rejects: a rotated model read wrong generates fluent garbage, so nothing is guessed
   check('rejects an unknown Hadamard version', rejects({ pack: 142, ab: 0, hadamard: { version: 3 } }, 'version 3'))
   check('rejects version 2 with an untied head', rejects({ pack: 142, ab: 0, hadamard: { version: 2, tied_output: true } }, 'output.weight'))
