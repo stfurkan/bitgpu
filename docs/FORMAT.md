@@ -95,6 +95,12 @@ A ternary model packs every projection, the embedding and the head as `"kind": "
 | `pq2_0` | 142 | 34 bytes / 128 weights | f16 scale, then 32 bytes of 2-bit codes |
 | `ptq1_0` | 143 | 28 bytes / 128 weights | 26 bytes of base-3 digits (5 weights per byte), then the f16 scale |
 
+`bitgpu/gguf` checks each packed tensor's byte span in the file (the distance to the next
+tensor's offset) against its type and shape, and refuses a file where they disagree. The known
+case: the `*-Q2_0.gguf` files of PrismML's first-generation Ternary-Bonsai repos carry type 42
+with one scale per 128 weights (34 bytes, the `pq2_0` layout) in place of upstream's one per 64;
+the `PQ2_0` and `_g64` files of the same repos have the layouts of the table.
+
 A 2-bit code `c` is the weight `c - 1` (weight `j` of a block in bits `2 * (j % 4)` of byte
 `j / 4`). The loader splits `q2_0` / `pq2_0` regions into a code buffer and a scale buffer as
 they stream, and expands `ptq1_0` to the same 2-bit codes, so every packing becomes one layout
