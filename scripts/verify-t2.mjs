@@ -74,7 +74,7 @@ await new Promise((r) => server.listen(0, '127.0.0.1', r))
 const base = `http://127.0.0.1:${server.address().port}`
 
 // Runs in the page. One engine alive at a time (the gate also runs on 7 GB hosted runners).
-const pageRun = async ({ base, tag, ids, nGen, extra, question, vision }) => {
+const pageRun = async ({ base, tag, ids, nGen, extra, question, vision, KG }) => {
   const errors = []
   let stage = 'load' // what the run is doing, for the failure message
   try {
@@ -283,8 +283,26 @@ const pageRun = async ({ base, tag, ids, nGen, extra, question, vision }) => {
       const rx = await eX.forward(ids)
       eX.resetCache()
       const gx = (await eX.generate(ids, { maxTokens: nGen })).tokens
-      out.extra.push({ file: f, container: p.manifest.tensors.embed_tokens.container, hash: bits(rx.logits), gen: gx, manifest: asBuilt })
+      const x = { file: f, container: p.manifest.tensors.embed_tokens.container, hash: bits(rx.logits), gen: gx, manifest: asBuilt }
       eX.dispose()
+      if (x.container !== 'ptq1_0') {
+        // the float kernels on the same file, and where integer decode leaves the reference:
+        // the float logits of the two tokens at that step (teacher-forced on the reference)
+        const pf = await fromGguf(`${url}/${f}`, { mmproj: m.vision?.mmproj })
+        const eF = await createEngine({ ...pf, activation: 'f32' })
+        watch(eF)
+        x.f32Gen = (await eF.generate(ids, { maxTokens: nGen })).tokens
+        let n = 0
+        while (n < KG.length && gx[n] === KG[n]) n++
+        if (n < KG.length) {
+          eF.resetCache()
+          const seq = ids.concat(KG.slice(0, n))
+          const fr = await eF.forward(seq), V = fr.logits.length / seq.length, o = (seq.length - 1) * V
+          x.tie = { at: n, ref: KG[n], got: gx[n], lRef: fr.logits[o + KG[n]], lGot: fr.logits[o + gx[n]] }
+        }
+        eF.dispose()
+      }
+      out.extra.push(x)
     }
     return { ok: true, ...out }
   } catch (e) { await new Promise((r) => setTimeout(r, 200)); return { ok: false, error: `during "${stage}": ${String(e && e.stack || e)}`, errors } }
@@ -301,7 +319,7 @@ try {
   page.on('pageerror', (e) => console.log('  [pageerror]', String(e)))
   await page.goto(`${base}/blank.html`)
   const KG = params.known_good
-  const t = await page.evaluate(pageRun, { base, tag, ids: params.ids, nGen: KG.length, extra, question, vision })
+  const t = await page.evaluate(pageRun, { base, tag, ids: params.ids, nGen: KG.length, extra, question, vision, KG })
   const A = manifest.arch
   console.log(`===== ${tag}: ${manifest.data_file} (${manifest.tensors.embed_tokens.container}, ${A.layers} layers, hidden ${A.hidden}, Hadamard v${A.hadamard?.version} block ${A.hadamard?.block_size}) =====`)
   if (!t.ok) {
@@ -357,7 +375,18 @@ try {
       const own = join(root, 'models', x.file.replace(/\.gguf$/, '-gguf').toLowerCase(), 'manifest.json')
       if (existsSync(own)) check(`${x.file}: fromGguf == its committed manifest`, x.manifest === JSON.stringify(JSON.parse(readFileSync(own, 'utf8'))))
       if (x.container === 'ptq1_0') check(`${x.file}: trits expanded at load == PQ2_0 logits bit for bit, same tokens`, x.hash === t.logitsHash && JSON.stringify(x.gen) === JSON.stringify(t.gen))
-      else check(`${x.file} (${x.container}): greedy decode == llama.cpp`, lead(x.gen) === KG.length, `${lead(x.gen)}/${KG.length}`)
+      else {
+        // Float decode must give llama.cpp's tokens. Integer decode gives them too, or leaves
+        // them where the float logits of the two tokens are within NEAR_TIE of each other: the
+        // int8 rounding of the activations decides such a step, and on which side it falls
+        // differs between GPUs (this file and prompt: all 48 on Apple, token 22 on NVIDIA
+        // under Vulkan, where the two logits are 0.021 apart).
+        const NEAR_TIE = 0.05
+        check(`${x.file} (${x.container}): float decode == llama.cpp`, lead(x.f32Gen) === KG.length, `${lead(x.f32Gen)}/${KG.length}`)
+        const gap = x.tie ? Math.abs(x.tie.lRef - x.tie.lGot) : 0
+        check(`${x.file} (${x.container}): integer decode == llama.cpp, or leaves it at a near-tie (float logits within ${NEAR_TIE})`, lead(x.gen) === KG.length || gap <= NEAR_TIE,
+          x.tie ? `${lead(x.gen)}/${KG.length}: at token ${x.tie.at} the reference's ${x.tie.ref} has ${x.tie.lRef.toFixed(4)}, ours ${x.tie.got} has ${x.tie.lGot.toFixed(4)} (${gap.toFixed(4)} apart)` : `${lead(x.gen)}/${KG.length}`)
+      }
     }
     if (extra.length === 0) console.log('  [skip] no other packings staged beside the gated file (Q2_0 / PTQ1_0 run locally)')
     if (t.vision) {

@@ -28,7 +28,7 @@ export function hybridDims(A: ManifestArch) {
 }
 
 /** Transient scratch bytes one prefill token holds live (see HYBRID_SCRATCH_BUDGET in the engine). */
-export function hybridScratchPerTok(A: ManifestArch): number {
+export function hybridScratchPerTok(A: ManifestArch, planes1 = false): number {
   const { NV, KEYDIM, VALDIM, CONVDIM } = hybridDims(A)
   const KV = A.kv_heads,
     Dh = A.head_dim,
@@ -45,7 +45,11 @@ export function hybridScratchPerTok(A: ManifestArch): number {
     // With the prefill scratch ARENA, live scratch is ~2 layers' worth (the layer being encoded +
     // the not-yet-released previous hidden/pinned buffers), not sum-over-layers; 3x the largest
     // layer leaves margin for the protected buffers (embed batch, layer0, fn) and the KV appends.
-    return 3 * (shared + Math.max(linear, full)) * 4
+    // Integer arithmetic on a 1-bit hybrid also holds each projection input as bit planes: 11
+    // vec4 words per 128 values (176 bytes, 0.35 of the f32 copy) for the two normed hiddens,
+    // the SwiGLU output and the out_proj / o_proj input.
+    const planes = planes1 ? 0.35 * (2 * Hd + F + Math.max(VALDIM, H * Dh)) : 0
+    return Math.ceil(3 * (shared + Math.max(linear, full) + planes) * 4)
 }
 
 export function createHybridLayer(env: LayerEnv) {

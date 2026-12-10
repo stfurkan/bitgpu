@@ -644,7 +644,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   // Budget calibrated on the real Bonsai-27B on an 8GB M1 (segment sweep 2026-07-21): 32-seg
   // (~1.2 GB scratch) is correct and token-identical to 16-seg; 64-seg (~2.4 GB) corrupts.
   const HYBRID_SCRATCH_BUDGET = 1.25 * (1 << 30)
-  const hybridScratchPerTok = hybridScratchBytesPerTok(A)
+  const hybridScratchPerTok = hybridScratchBytesPerTok(A, pop !== null && pop.wbits === 1)
   const PREFILL_SEG_HY = A.hybrid ? Math.max(RECUR_FLUSH, Math.min(PREFILL_SEG, Math.floor(HYBRID_SCRATCH_BUDGET / hybridScratchPerTok / RECUR_FLUSH) * RECUR_FLUSH)) : PREFILL_SEG
   // The KV cache GROWS on demand (doubling, up to maxSeqLen) instead of pinning the full maxSeqLen
   // up front: a short conversation keeps a small cache (~KV_INITIAL positions), so idle VRAM stays
