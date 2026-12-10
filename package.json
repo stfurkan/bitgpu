@@ -1,6 +1,6 @@
 {
   "name": "bitgpu",
-  "version": "0.27.0",
+  "version": "0.28.0",
   "description": "Fast WebGPU runtime for 1-bit and ternary LLMs in the browser. Zero runtime dependencies.",
   "type": "module",
   "license": "MIT",
