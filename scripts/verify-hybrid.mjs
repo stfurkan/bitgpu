@@ -93,6 +93,7 @@ try {
       // engage on a shader-f16 adapter and stay greedy-exact vs f32 (one f16 rounding of the norm).
       const ef16 = await createEngine({ modelUrl: `${base}/examples/model-synth-qwen35`, activation: 'f16' })
       const af16mode = ef16.capabilities.activation
+      const hasF16 = !!(await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' }))?.features.has('shader-f16')
       const rf16 = await ef16.forward(ids)
       const genF16 = (await ef16.generate(ids.slice(0, K), { maxTokens: N })).tokens
       const s3 = ids.slice(0, K), refF16 = []
@@ -154,7 +155,7 @@ try {
       const pldAutoSkipped = rAuto.speculation === undefined
       let pldExplicitThrew = false
       try { await eAuto.generate([ids[0]], { maxTokens: 2, promptLookup: true }) } catch { pldExplicitThrew = true }
-      return { ok: true, budGen, budSegs, prefillReuse, pldAutoGen, pldAutoSkipped, pldExplicitThrew, embed: [...r.embed], layer0: [...r.layer0], finalnorm: [...r.finalnorm], logits: [...r.logits], gen, ref, sampGen, growGen, growRef, q8mode, q8logits: [...rq8.logits], genQ8, refQ8, af16mode, af16logits: [...rf16.logits], genF16, refF16, snapFull, snapRestored, reuseOnly, snapBytes: snap.data.byteLength, seg16logits: [...rSeg.logits], segGen }
+      return { ok: true, hasF16, budGen, budSegs, prefillReuse, pldAutoGen, pldAutoSkipped, pldExplicitThrew, embed: [...r.embed], layer0: [...r.layer0], finalnorm: [...r.finalnorm], logits: [...r.logits], gen, ref, sampGen, growGen, growRef, q8mode, q8logits: [...rq8.logits], genQ8, refQ8, af16mode, af16logits: [...rf16.logits], genF16, refF16, snapFull, snapRestored, reuseOnly, snapBytes: snap.data.byteLength, seg16logits: [...rSeg.logits], segGen }
     } catch (e) { return { ok: false, err: String((e && e.stack) || e) } }
   }, { base: `http://127.0.0.1:${port}`, ids: params.ids })
   if (!out.ok) { console.log('ENGINE ERROR:', out.err); process.exit(1) }
@@ -198,9 +199,14 @@ try {
   console.log(`  [${q8decOk ? 'PASS' : 'FAIL'}] q8 decode==prefill  gen=${JSON.stringify(out.genQ8)} ref=${JSON.stringify(out.refQ8)}`)
   if (!q8decOk) fail++
   // f16 activations for the hybrid decode
+  // (an adapter without shader-f16, NVIDIA under Chrome's Vulkan backend for one, runs f32: the
+  // two checks below then compare f32 with f32)
   const af16on = out.af16mode === 'f16'
-  console.log(`  [${af16on ? 'PASS' : 'FAIL'}] f16 activations engaged for hybrid (capabilities.activation=${out.af16mode}${af16on ? '' : ' - adapter lacks shader-f16, fell back to f32'})`)
-  if (!af16on) fail++
+  if (!out.hasF16 && out.af16mode === 'f32') console.log('  [skip] f16 activations for hybrid: no shader-f16 on this adapter, the engine fell back to f32')
+  else {
+    console.log(`  [${af16on ? 'PASS' : 'FAIL'}] f16 activations engaged for hybrid (capabilities.activation=${out.af16mode})`)
+    if (!af16on) fail++
+  }
   let afmad = 0, afdot = 0, afna = 0, afnb = 0, afArg = 0, gArg = 0
   for (let i = 0; i < golden.logits.length; i++) { afmad = Math.max(afmad, Math.abs(out.af16logits[i] - golden.logits[i])); afdot += out.af16logits[i] * golden.logits[i]; afna += out.af16logits[i] ** 2; afnb += golden.logits[i] ** 2; if (out.af16logits[i] > out.af16logits[afArg]) afArg = i; if (golden.logits[i] > golden.logits[gArg]) gArg = i }
   const afcos = afdot / (Math.sqrt(afna) * Math.sqrt(afnb) + 1e-9), afArgOk = afArg === gArg
