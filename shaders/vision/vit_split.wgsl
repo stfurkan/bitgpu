@@ -1,12 +1,12 @@
-// Vision encoder, attention stage 1 of 4: a block of fused qkv rows [N, 3C] (a scratch buffer,
-// row i is patch T0 + i) split into the three layouts the next stages read with unit stride:
+// Vision encoder, attention stage 1 of 2: a block of fused qkv rows [N, 3C] (a scratch buffer,
+// row i is patch T0 + i) split into the three layouts vit_flash reads with unit stride:
 //
 //   q, k  [H, T, D]      head-major, after the tower's two-dimensional RoPE: a head of D
 //                        values is D/2 pairs (i, i + D/2); the first half of the pairs rotates
 //                        by the patch's line, the second by its column (cos / sin tables
 //                        [T, D/2], built on the CPU from the patch grid)
-//   vt    [H, D/4, T]    the values transposed, four per word: the stream one thread of
-//                        vit_mix walks over the patches is then contiguous
+//   vt    [H, D/4, T]    the values transposed, four per word: the values of a tile of 16
+//                        consecutive patches are then 16 consecutive vec4 per column
 //
 // One thread per (row, head, part), part 0 = query, 1 = key, 2 = value.
 struct P { T: u32, C: u32, H: u32, D: u32, T0: u32, N: u32, _0: u32, _1: u32 };
