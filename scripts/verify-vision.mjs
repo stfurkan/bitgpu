@@ -1,15 +1,18 @@
 // Weight-free gate for image input (`npm run test:vision`): the built `bitgpu/vision` encoder and
 // the engine's embedding rows, on the synthetic hybrid model and a synthetic vision file in the
-// real mmproj format (tools/synth_vision.py; Q8_0 matrices and an F16 `ffn_down`, as the 9B / 27B
-// towers have). The references are numpy (tools/vision_numpy.py, tools/qwen35_numpy.py) and
-// Pillow, none of which shares code with the kernels.
+// real mmproj format (tools/synth_vision.py: the 9B / 27B layout, heads of 72 values, Q8_0
+// matrices, an `ffn_up` too narrow for the tiled kernel and an F16 `ffn_down`). The references are
+// numpy (tools/vision_numpy.py, tools/qwen35_numpy.py) and Pillow, none of which shares code with
+// the kernels.
 //
 //   1. the bundles: dist/index.js, chat.js and gguf.js hold no vision kernel; vision.js holds them
 //   2. the size rule == the reference's on a list of picture sizes (both pixel limits)
 //   3. the resize == Pillow's bicubic, value for value
 //   4. embeddings == numpy on three pictures (one needs a pixel resize, two a resized position
-//      table), and encoding twice gives the same bits; a raw-pixel source == the same PNG as a Blob;
-//      the same in a module worker with its own engine (no DOM)
+//      table), and encoding twice gives the same bits, also under another time budget (other
+//      block cuts); the tiled linear kernels (vit_lintq16 where the device has shader-f16, and
+//      vit_lintq) give vit_linear's bits; a raw-pixel source == the same PNG as a Blob; the same
+//      in a module worker with its own engine (no DOM)
 //   5. a prompt with two pictures: forward() logits == numpy (rows injected, multi-axis positions)
 //   6. state: a picture turn then reuseCache == the whole conversation cold; restore of a
 //      snapshot == the live conversation; after resetCache, an aborted prefill and a stop-token
@@ -32,14 +35,15 @@ let fail = 0
 const check = (name, ok, detail = '') => { console.log(`  [${ok ? 'PASS' : 'FAIL'}] ${name}${detail ? '  ' + detail : ''}`); if (!ok) fail++ }
 
 // ---- 1. bundles ----
-const KERNELS = ['vit_linear', 'vit_norm', 'vit_split', 'vit_scores', 'vit_smax', 'vit_sexp', 'vit_mix', 'vit_mixr']
+const KERNELS = ['vit_linear', 'vit_lintq', 'vit_lintq16', 'vit_norm', 'vit_split', 'vit_flash']
+const GONE = ['vit_scores', 'vit_smax', 'vit_sexp', 'vit_mix', 'vit_mixr'] // the attention vit_flash replaced
 const dist = (f) => readFileSync(join(REPO, 'dist', f), 'utf8')
 const chunksOf = (f) => [...dist(f).matchAll(/from\s*["']\.\/([^"']+)["']/g)].map((m) => m[1])
 for (const f of ['index.js', 'chat.js', 'gguf.js']) {
   const text = [f, ...chunksOf(f)].map(dist).join('\n')
-  check(`dist/${f} holds no vision kernel`, !KERNELS.some((k) => text.includes(k)) && !/vision/i.test(chunksOf(f).join(' ')), `(${(statSync(join(REPO, 'dist', f)).size / 1024).toFixed(0)} KB${chunksOf(f).length ? ', imports ' + chunksOf(f).join(', ') : ''})`)
+  check(`dist/${f} holds no vision kernel`, ![...KERNELS, ...GONE, 'vit_'].some((k) => text.includes(k)) && !/vision/i.test(chunksOf(f).join(' ')), `(${(statSync(join(REPO, 'dist', f)).size / 1024).toFixed(0)} KB${chunksOf(f).length ? ', imports ' + chunksOf(f).join(', ') : ''})`)
 }
-check('dist/vision.js holds the vision kernels', KERNELS.every((k) => dist('vision.js').includes(k)), `(${(statSync(join(REPO, 'dist', 'vision.js')).size / 1024).toFixed(0)} KB)`)
+check('dist/vision.js holds the vision kernels, and not the replaced ones', KERNELS.every((k) => dist('vision.js').includes(k)) && !GONE.some((k) => dist('vision.js').includes(k)), `(${(statSync(join(REPO, 'dist', 'vision.js')).size / 1024).toFixed(0)} KB)`)
 check('dist/index.js does not import dist/vision.js', !/vision/.test(chunksOf('index.js').join(' ')) && !dist('index.js').includes("vision.js"))
 
 // ---- the in-page part ----
@@ -58,6 +62,7 @@ async function inPage({ params }) {
     const engine = await mk()
     const vision = await createVision(engine, { mmprojUrl: `${dir}/mmproj-synth.gguf` })
     out.info = vision.info
+    out.f16 = engine.device.features.has('shader-f16')
 
     // 2. size rule
     out.sizes = params.sizes.map(([w, h, lo, hi, tw, th]) => { const p = vision.plan(w, h, { minTokens: lo, maxTokens: hi }); return [w, h, lo, hi, tw, th, p.width, p.height, p.tokens] })
@@ -75,6 +80,13 @@ async function inPage({ params }) {
       globalThis.__VIT_BUDGET_MS = 1 // other block sizes and submissions: the bits must not follow the timing
       const e2 = await vision.encode(raw)
       delete globalThis.__VIT_BUDGET_MS
+      // every tileable matrix through each linear kernel in turn: the same bits as the default
+      const lin = {}
+      for (const k of ['vit_linear', 'vit_lintq', ...(out.f16 ? ['vit_lintq16'] : [])]) {
+        globalThis.__VIT_LINEAR = k
+        lin[k] = bits((await vision.encode(raw)).rows) === bits(e.rows)
+      }
+      delete globalThis.__VIT_LINEAR
       const gold = await f32(`${im.name}.emb`, 8)
       // the same pixels as RGBA, and through a canvas where there is one
       const rgba = new Uint8ClampedArray(raw.width * raw.height * 4); for (let i = 0, j = 0; i < raw.data.length; i += 3, j += 4) { rgba[j] = raw.data[i]; rgba[j + 1] = raw.data[i + 1]; rgba[j + 2] = raw.data[i + 2]; rgba[j + 3] = 255 }
@@ -85,7 +97,7 @@ async function inPage({ params }) {
         const e4 = await vision.encode(cv); const e5 = await vision.encode(await cv.convertToBlob({ type: 'image/png' })); const e6 = await vision.encode(await createImageBitmap(cv))
         viaCanvas = bits(e4.rows) === bits(e.rows) && bits(e5.rows) === bits(e.rows) && bits(e6.rows) === bits(e.rows)
       }
-      out.images.push({ name: im.name, size: [got.width, got.height], wantSize: [want.width, want.height], pixelsOff: diff, grid: e.grid, wantGrid: [im.nx, im.ny], tokens: e.tokens, ...cmp(e.rows, gold), again: bits(e.rows) === bits(e2.rows), rgba: bits(e.rows) === bits(e3.rows), viaCanvas })
+      out.images.push({ name: im.name, size: [got.width, got.height], wantSize: [want.width, want.height], pixelsOff: diff, grid: e.grid, wantGrid: [im.nx, im.ny], tokens: e.tokens, ...cmp(e.rows, gold), again: bits(e.rows) === bits(e2.rows), lin, rgba: bits(e.rows) === bits(e3.rows), viaCanvas })
       emb[im.name] = e
     }
     delete globalThis.__VIT_KEEP_RGB
@@ -135,8 +147,12 @@ async function inPage({ params }) {
     const hashOf = async (e) => bits((await e.forward(text)).logits)
     const want = { logits: await hashOf(fresh), gen: await gen(fresh, text, {}) }
     const afterPictures = { logits: await hashOf(engine), gen: await gen(engine, text, {}) }
+    // (reuseCache appends to what is cached, so each of the two calls comes right after a reset:
+    // with nothing cached, reuse is a full prefill)
     await engine.generate(ids, { maxTokens: 4, embeds }); engine.resetCache()
-    const afterReset = { gen: await gen(engine, text, {}), reuse: await gen(engine, text, { reuseCache: true }) } // reuse with nothing cached = a full prefill
+    const reuseAfterReset = await gen(engine, text, { reuseCache: true })
+    await engine.generate(ids, { maxTokens: 4, embeds }); engine.resetCache()
+    const afterReset = { gen: await gen(engine, text, {}), reuse: reuseAfterReset }
     // an aborted prefill of a picture prompt (pinned 4-row segments so the abort lands mid-prompt)
     globalThis.__SEG = 4
     const ac = new AbortController()
@@ -197,13 +213,14 @@ const srv = await serve()
 const out = await runInBrowser(srv.base, inPage, { params })
 srv.close()
 if (!out?.ok) { console.log('ERROR:', out?.err ?? 'no result'); process.exit(1) }
-console.log(`${out.ua}: tower ${out.info.blocks} blocks x ${out.info.C}, ${(out.info.gpuBytes / 1024).toFixed(0)} KB on the GPU`)
+console.log(`${out.ua}: tower ${out.info.blocks} blocks x ${out.info.C}, ${out.info.heads} heads, ${(out.info.gpuBytes / 1024).toFixed(0)} KB on the GPU; shader-f16 ${out.f16 ? 'on (vit_lintq16)' : 'off (vit_lintq)'}`)
 
 check('size rule == reference', out.sizes.every((s) => s[4] === s[6] && s[5] === s[7]), out.sizes.filter((s) => s[4] !== s[6] || s[5] !== s[7]).map((s) => `${s[0]}x${s[1]} [${s[2]},${s[3]}]: want ${s[4]}x${s[5]} got ${s[6]}x${s[7]}`).join('; ') || `(${out.sizes.length} sizes)`)
 for (const im of out.images) {
   check(`picture ${im.name}: resized to ${im.wantSize.join('x')}, pixels == Pillow`, im.size.join() === im.wantSize.join() && im.pixelsOff === 0, im.pixelsOff ? `${im.pixelsOff} values differ` : '')
   check(`picture ${im.name}: ${im.wantGrid.join('x')} tokens, embeddings == numpy`, im.grid.join() === im.wantGrid.join() && im.len && im.rel < 2e-4, `rel ${im.rel.toExponential(2)} max|d| ${im.max.toExponential(2)}`)
   check(`picture ${im.name}: same bits when encoded again under another time budget, from RGBA${im.viaCanvas === null ? '' : ', from a canvas, a PNG blob and an ImageBitmap'}`, im.again && im.rgba && im.viaCanvas !== false)
+  check(`picture ${im.name}: ${Object.keys(im.lin).join(', ')} give the same bits`, Object.keys(im.lin).length === (out.f16 ? 3 : 2) && Object.values(im.lin).every(Boolean), JSON.stringify(im.lin))
 }
 check('in a worker (no DOM): a PNG blob and raw pixels encode to the main thread\'s bits', !out.worker.err && out.worker.hasDom === false && out.worker.raw === out.worker.want && out.worker.png === out.worker.want, out.worker.err?.slice(0, 160) ?? '')
 check('prompt with two pictures: logits == numpy', out.prompt.len && out.prompt.rel < 2e-3 && out.prompt.argmax === params.argmax_last, `rel ${out.prompt.rel.toExponential(2)} max|d| ${out.prompt.max.toExponential(2)} argmax ${out.prompt.argmax} (numpy ${params.argmax_last})`)
@@ -215,7 +232,7 @@ check('snapshot carries the picture rows', s.snapEmbeds === 1 && s.snapBEmbeds?.
 check('restore == live: next picture turn, then a text turn', s.rest2 === s.live2 && s.rest3 === s.live3 && s.live2 === s.cold)
 check('restore of a snapshot with two pictures and generated tokens == live', s.restB === s.liveB)
 check('text-only after picture turns == a fresh engine (logits bit for bit, tokens)', t.afterPictures.logits === t.want.logits && t.afterPictures.gen === t.want.gen)
-check('after resetCache: text-only == fresh', t.afterReset.gen === t.want.gen && t.afterReset.reuse === t.want.gen)
+check('after resetCache: text-only == fresh', t.afterReset.gen === t.want.gen && t.afterReset.reuse === t.want.gen, t.afterReset.gen === t.want.gen && t.afterReset.reuse === t.want.gen ? '' : `${t.afterReset.gen} / ${t.afterReset.reuse} vs ${t.want.gen}`)
 check('after an aborted picture prefill: text-only == fresh', t.afterAbort.gen === t.want.gen, `(aborted turn gave ${t.aborted} tokens)`)
 check('stop-token turn with pictures, then reuseCache == cold', t.afterStop === t.coldStop, `(stopped after ${t.stoppedAt} tokens)`)
 check('a rejected call leaves the conversation as it was', /embeds/.test(t.threw) && t.afterThrow === s.cold, t.threw.slice(0, 80))

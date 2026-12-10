@@ -19,7 +19,9 @@ from PIL import Image
 
 import vision_numpy as vn
 
-C, HEADS, BLOCKS, FFN, PATCH, SIDE = 64, 4, 2, 72, 16, 6
+# heads of 72 values and a 72-wide ffn: the 9B / 27B layout (vit_flash with 144 threads, an
+# `ffn_up` too narrow for the tiled linear kernel, an F16 `ffn_down`)
+C, HEADS, BLOCKS, FFN, PATCH, SIDE = 288, 4, 2, 72, 16, 6
 T_F32, T_F16, T_Q8_0 = 0, 1, 8
 
 
@@ -81,17 +83,18 @@ def write(model_dir, W, cfg, qn, hidden, vocab):
         "clip.vision.attention.layer_norm_epsilon": 1e-6, "clip.vision.is_deepstack_layers": [False] * BLOCKS,
     }
     r = lambda *shape, sc=1.0: (rs.randn(*shape) * sc).astype(np.float32)
+    k = (64 / C) ** 0.5  # the weight scales were set for a width of 64: keep the activations' size
     ts = []
     for i in range(BLOCKS):
         p = f"v.blk.{i}."
-        ts += [(p + "attn_qkv.weight", r(3 * C, C, sc=0.12), T_Q8_0), (p + "attn_qkv.bias", r(3 * C, sc=0.1), T_F32),
-               (p + "attn_out.weight", r(C, C, sc=0.12), T_Q8_0), (p + "attn_out.bias", r(C, sc=0.1), T_F32),
-               (p + "ffn_up.weight", r(FFN, C, sc=0.12), T_Q8_0), (p + "ffn_up.bias", r(FFN, sc=0.1), T_F32),
+        ts += [(p + "attn_qkv.weight", r(3 * C, C, sc=0.12 * k), T_Q8_0), (p + "attn_qkv.bias", r(3 * C, sc=0.1), T_F32),
+               (p + "attn_out.weight", r(C, C, sc=0.12 * k), T_Q8_0), (p + "attn_out.bias", r(C, sc=0.1), T_F32),
+               (p + "ffn_up.weight", r(FFN, C, sc=0.12 * k), T_Q8_0), (p + "ffn_up.bias", r(FFN, sc=0.1), T_F32),
                (p + "ffn_down.weight", r(C, FFN, sc=0.12), T_F16), (p + "ffn_down.bias", r(C, sc=0.1), T_F32),
                (p + "ln1.weight", 1 + r(C, sc=0.1), T_F32), (p + "ln1.bias", r(C, sc=0.1), T_F32),
                (p + "ln2.weight", 1 + r(C, sc=0.1), T_F32), (p + "ln2.bias", r(C, sc=0.1), T_F32)]
-    ts += [("mm.0.weight", r(4 * C, 4 * C, sc=0.06), T_Q8_0), ("mm.0.bias", r(4 * C, sc=0.1), T_F32),
-           ("mm.2.weight", r(hidden, 4 * C, sc=0.06), T_Q8_0), ("mm.2.bias", r(hidden, sc=0.1), T_F32),
+    ts += [("mm.0.weight", r(4 * C, 4 * C, sc=0.06 * k), T_Q8_0), ("mm.0.bias", r(4 * C, sc=0.1), T_F32),
+           ("mm.2.weight", r(hidden, 4 * C, sc=0.06 * k), T_Q8_0), ("mm.2.bias", r(hidden, sc=0.1), T_F32),
            ("v.post_ln.weight", 1 + r(C, sc=0.1), T_F32), ("v.post_ln.bias", r(C, sc=0.1), T_F32),
            ("v.patch_embd.bias", r(C, sc=0.1), T_F32), ("v.patch_embd.weight", r(C, 3, PATCH, PATCH, sc=0.03), T_F32),
            ("v.patch_embd.weight.1", r(C, 3, PATCH, PATCH, sc=0.03), T_F32), ("v.position_embd.weight", r(SIDE * SIDE, C, sc=0.3), T_F32)]
