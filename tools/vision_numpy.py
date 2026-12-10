@@ -121,8 +121,13 @@ def layer_norm(x, g, b, eps):
     return (x - m) / np.sqrt(v + eps) * g + b
 
 
-def forward(meta, W, rgb, taps=None):
-    """rgb: uint8 [H, W, 3] already at its target size -> [tokens, proj] float64, (nx, ny)"""
+def forward(meta, W, rgb, taps=None, rows=None):
+    """rgb: uint8 [H, W, 3] already at its target size -> [tokens, proj] float64, (nx, ny)
+
+    The attention takes `rows` query rows at a time (default: as many as keep the float64
+    scores [heads, rows, T] under 256 MB), so memory stays bounded at the token ceiling, where
+    the whole [heads, T, T] matrix would be 8.5 GB. Each row's softmax and weighted sum are the
+    same with any block size."""
     C = meta["clip.vision.embedding_length"]
     H = meta["clip.vision.attention.head_count"]
     L = meta["clip.vision.block_count"]
@@ -170,6 +175,8 @@ def forward(meta, W, rgb, taps=None):
         ang[i, :n // 2] = py * inv
         ang[i, n // 2:] = px * inv
     cos, sin = np.cos(ang)[:, None, :], np.sin(ang)[:, None, :]
+    if rows is None:
+        rows = max(1, (256 << 20) // (H * T * 8))
 
     def rope(v):  # [T, H, D]
         a, b = v[..., :n], v[..., n:]
@@ -182,10 +189,13 @@ def forward(meta, W, rgb, taps=None):
         q, k, v = (qkv[:, i * C:(i + 1) * C].reshape(T, H, D) for i in range(3))
         q, k = rope(q), rope(k)
         qh, kh, vh = (a.transpose(1, 0, 2) for a in (q, k, v))  # [H, T, D]
-        att = qh @ kh.transpose(0, 2, 1) / math.sqrt(D)  # [H, T, T]
-        att = np.exp(att - att.max(-1, keepdims=True))
-        att /= att.sum(-1, keepdims=True)
-        o = (att @ vh).transpose(1, 0, 2).reshape(T, C)
+        ov = np.empty((H, T, D))
+        for r0 in range(0, T, rows):  # a block of query rows at a time: [H, rows, T] scores
+            att = qh[:, r0:r0 + rows] @ kh.transpose(0, 2, 1) / math.sqrt(D)
+            att = np.exp(att - att.max(-1, keepdims=True))
+            att /= att.sum(-1, keepdims=True)
+            ov[:, r0:r0 + rows] = att @ vh
+        o = ov.transpose(1, 0, 2).reshape(T, C)
         h = h + o @ g(p + "attn_out.weight").T + g(p + "attn_out.bias")
         y = layer_norm(h, g(p + "ln2.weight"), g(p + "ln2.bias"), eps)
         y = gelu(y @ g(p + "ffn_up.weight").T + g(p + "ffn_up.bias"))
