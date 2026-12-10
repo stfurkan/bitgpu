@@ -43,7 +43,7 @@ try {
   const out = await page.evaluate(async ({ base, ids }) => {
     try {
       const { createEngine } = await import(`${base}/dist/index.js`)
-      const engine = await createEngine({ modelUrl: `${base}/examples/model-synth-qwen35` })
+      const engine = await createEngine({ modelUrl: `${base}/examples/model-synth-qwen35`, activation: 'f32' })
       const r = await engine.forward(ids)
       // decode gate: incremental stateful generate() must equal teacher-forced greedy via forward()
       const K = Math.max(1, Math.min(4, ids.length - 1)), N = Math.min(5, ids.length - K)
@@ -111,11 +111,11 @@ try {
       const g1 = (await engine.generate(sp, { maxTokens: 6 })).tokens
       const snap = await engine.saveCache()
       const hist = [...sp, ...g1]
-      const eFull = await createEngine({ modelUrl: `${base}/examples/model-synth-qwen35` })
+      const eFull = await createEngine({ modelUrl: `${base}/examples/model-synth-qwen35`, activation: 'f32' })
       const snapFull = (await eFull.generate([...hist, ...delta], { maxTokens: 5 })).tokens
       // reuse-only (no snapshot): continue THIS engine (still at [sp,g1] - saveCache doesn't mutate)
       const reuseOnly = (await engine.generate(delta, { reuseCache: true, maxTokens: 5 })).tokens
-      const eR = await createEngine({ modelUrl: `${base}/examples/model-synth-qwen35` })
+      const eR = await createEngine({ modelUrl: `${base}/examples/model-synth-qwen35`, activation: 'f32' })
       await eR.restoreCache(snap)
       const snapRestored = (await eR.generate(delta, { reuseCache: true, maxTokens: 5 })).tokens
       // seg-cadence equivalence: the full 256-token segment with the SUB-CHUNKED scan (current
@@ -123,7 +123,7 @@ try {
       // flush cadence by construction, so only GEMM batching rounding may differ. __SEG is the
       // engine's test hook (read per prefill call); cleared afterwards.
       globalThis.__SEG = 16
-      const eSeg = await createEngine({ modelUrl: `${base}/examples/model-synth-qwen35` })
+      const eSeg = await createEngine({ modelUrl: `${base}/examples/model-synth-qwen35`, activation: 'f32' })
       const rSeg = await eSeg.forward(ids)
       const segGen = (await eSeg.generate(pad, { maxTokens: GN })).tokens
       globalThis.__SEG = 0
@@ -145,11 +145,11 @@ try {
       // 0.19.1 regressions:
       // (a) prefill()+reuse == cold: prefill() must feed all-but-last so the reuse re-feed applies
       //     the last token to the DeltaNet recurrence exactly ONCE (it used to apply twice).
-      const eP = await createEngine({ modelUrl: `${base}/examples/model-synth-qwen35` })
+      const eP = await createEngine({ modelUrl: `${base}/examples/model-synth-qwen35`, activation: 'f32' })
       await eP.prefill([...hist])
       const prefillReuse = (await eP.generate(delta, { reuseCache: true, maxTokens: 5 })).tokens
       // (b) promptLookup on the hybrid: 'auto' silently skips speculation, explicit throws.
-      const eAuto = await createEngine({ modelUrl: `${base}/examples/model-synth-qwen35` })
+      const eAuto = await createEngine({ modelUrl: `${base}/examples/model-synth-qwen35`, activation: 'f32' })
       const rAuto = await eAuto.generate(ids.slice(0, K), { maxTokens: N, promptLookup: 'auto' })
       const pldAutoGen = rAuto.tokens
       const pldAutoSkipped = rAuto.speculation === undefined
@@ -252,18 +252,22 @@ try {
   // F32 and BF16 decay projections. The golden comes from the numpy oracle on UNROTATED weights
   // (W_f H D), so agreeing with it checks the engine's activation rotation, sign vectors,
   // embedding inverse and tied head against an independent formulation.
+  //
+  // The 1-bit model (the Bonsai-27B layout) runs the same checks, for its integer decode: the
+  // section above is its float path (activation 'f32').
   for (const [variant, what] of [
+    ['', '1-bit (the Bonsai-27B layout), no rotation, 1-bit a/b'],
     ['pq2', 'PQ2_0, Hadamard v1 (untied), block 128 (two passes), F32 a/b, gdn_v_grouped'],
     ['ptq1', 'PTQ1_0 (expanded at load), Hadamard v2 (tied head), block 256, BF16 a/b'],
     ['q2', 'Q2_0 (64 weights per scale), Hadamard v1, block 64 (one pass), F32 a/b'],
   ]) {
-    const name = `synth-qwen35-${variant}`
+    const name = variant ? `synth-qwen35-${variant}` : 'synth-qwen35'
     const fx = join(REPO, 'test-fixtures', `forward-${name}`)
     if (!existsSync(join(REPO, 'examples', `model-${name}`, 'manifest.json'))) { console.log(`  [FAIL] ${name}: not staged (python tools/gen-synth-qwen35.py --variant ${variant})`); fail++; continue }
     const tp = JSON.parse(readFileSync(join(fx, 'params.json'), 'utf8'))
     const tg = (n) => new Float32Array(readFileSync(join(fx, n)).buffer.slice(0))
     const gold = { embed: tg('embed.bin'), layer0: tg('layer0.bin'), finalnorm: tg('finalnorm.bin'), logits: tg('logits.bin') }
-    console.log(`\n===== ternary ${variant}: ${what} =====`)
+    console.log(`\n===== ${variant ? `ternary ${variant}` : 'integer decode, 1-bit hybrid'}: ${what} =====`)
     const t = await page.evaluate(async ({ base, name, ids }) => {
       try {
         const { createEngine } = await import(`${base}/dist/index.js`)
@@ -422,8 +426,8 @@ try {
     same('no-subgroup decode == subgroup decode', t.nosgGen, t.gen)
     same('q8 KV engaged', t.q8mode, 'q8')
     same('q8 decode == q8 prefill', t.q8Gen, t.q8Ref)
-    same("activation 'f16' falls back to f32 for ternary", [t.actMode, t.actGen], ['f32', t.gen])
-    same("integer decode engaged (activation 'int8' is the ternary default)", t.intMode, 'int8')
+    if (variant) same("activation 'f16' falls back to f32 for ternary", [t.actMode, t.actGen], ['f32', t.gen])
+    same("integer decode engaged (activation 'int8' is the default)", t.intMode, 'int8')
     same('integer decode is deterministic', t.intGen2, t.intGen)
     same('integer decode: sampled path == greedy', t.intSamp, t.intGen)
     same('integer decode: no-subgroup device == subgroup device', t.intNosg, t.intGen)
@@ -451,9 +455,9 @@ try {
   // token's state differs from a prefilled one by the int8 rounding, so the reference is the
   // plain way to reach the same point on the same kernels: the prompt decoded one batch at a
   // time up to the same number of tokens, then the same reuse turn.
-  for (const [name, mode] of [['synth-qwen35', 'f32'], ...['synth-qwen35-pq2', 'synth-qwen35-ptq1', 'synth-qwen35-q2'].flatMap((n) => [[n, 'f32'], [n, 'int8']])]) {
+  for (const [name, mode] of [['synth-qwen35', 'f32'], ['synth-qwen35', 'int8'], ...['synth-qwen35-pq2', 'synth-qwen35-ptq1', 'synth-qwen35-q2'].flatMap((n) => [[n, 'f32'], [n, 'int8']])]) {
     if (!existsSync(join(REPO, 'examples', `model-${name}`, 'manifest.json'))) { console.log(`  [FAIL] ${name}: not staged`); fail++; continue }
-    console.log(`\n===== turn endings: ${name}${name === 'synth-qwen35' ? '' : `, ${mode} decode`} =====`)
+    console.log(`\n===== turn endings: ${name}, ${mode} decode =====`)
     const ids = JSON.parse(readFileSync(join(REPO, 'test-fixtures', `forward-${name}`, 'params.json'), 'utf8')).ids
     const t = await page.evaluate(async ({ base, name, ids, mode }) => {
       try {

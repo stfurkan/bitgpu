@@ -374,9 +374,11 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   // forces it either way.
   const popPrefill = (globalThis as { __POP_PREFILL?: boolean }).__POP_PREFILL ?? true
   const popT2 = fmt.ternary && !!A.hadamard && A.hadamard.block_size % 32 === 0 && (opts.activation ?? 'int8') === 'int8'
+  // The 1-bit hybrid (Bonsai 27B) the same way, its layer runner quantizing each projection
+  // input (src/layers/hybrid.ts); globalThis.__POP_HYBRID1 = false keeps it on the float kernels.
   const popB1 =
-    !fmt.ternary && !A.hybrid && (opts.activation ?? 'int8') === 'int8' && fmt.group === 128 &&
-    [A.hidden, A.intermediate, A.heads * A.head_dim].every((n) => n % 128 === 0)
+    !fmt.ternary && (!A.hybrid || (globalThis as { __POP_HYBRID1?: boolean }).__POP_HYBRID1 !== false) && (opts.activation ?? 'int8') === 'int8' && fmt.group === 128 &&
+    [A.hidden, A.intermediate, A.heads * A.head_dim, (A.hybrid?.linear_value_heads ?? 0) * (A.hybrid?.linear_head_dim ?? 0)].every((n) => n % 128 === 0)
   const pop: PopCfg | null =
     (popT2 || popB1) && popHook !== false
       ? { wbits: popT2 ? 2 : 1, mb: popO.mb ?? (popT2 ? 7 : POP_MB_B1), def: popO.def ?? POP_CANDIDATES[0], shapes: popO.shapes ?? {}, rows: popPrefill }
@@ -2613,7 +2615,11 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
       if (pop.wbits === 2 ? !w.ternary || !w.rot : w.ternary || name === 'embed') continue
       if (!w.sign || w.K! % 128 !== 0) continue
       const head = name === 'lm_head'
-      const mode = head ? 0 : name.endsWith('mlp.gateup') ? 2 : w.N1 || name.endsWith('.qkv') || name.endsWith('.inz') ? 0 : 1
+      // the 1-bit hybrid keeps its projections apart: the decay / beta ones stay float, and
+      // only those added to the residual stream run the residual form
+      if (A.hybrid && pop.wbits === 1 && /\.linear\.[ab]$/.test(name)) continue
+      const split1 = !!A.hybrid && pop.wbits === 1 && !/(out_proj|o_proj|down_proj)$/.test(name)
+      const mode = head ? 0 : name.endsWith('mlp.gateup') ? 2 : w.N1 || name.endsWith('.qkv') || name.endsWith('.inz') || split1 ? 0 : 1
       const n: [number, number, number] = head ? [w.N!, 0, 0] : mode === 2 ? [w.N0!, 0, 0] : mode === 1 ? [w.N!, 0, 0] : [w.N0!, w.N1!, w.N2!]
       const key = head ? 'head' : `${mode}:${w.K}`
       const had = uses.get(key)
