@@ -57,6 +57,10 @@ npm run test:vision:live                     # picture input on the real Ternary
                                              #   and the mmproj-Q8_0 file beside the staged model, python3 with numpy and
                                              #   pillow, and llama.cpp on PATH. --write-fixture refreshes the small fixture
                                              #   test:t2 checks on hosted CI. BROWSER=safari runs it in Safari
+npm run test:hybrid                          # the Qwen3.5 hybrid on four tiny synthetic models (1-bit and three ternary
+                                             #   packings), no weights needed (also in CI): stages and logits against numpy,
+                                             #   decode against prefill, segments, snapshots, integer decode, turn endings,
+                                             #   and the 1-bit model's fused projections against 0.28's bits (below)
 node scripts/verify-vision-tower.mjs <mmproj.gguf> [picture ...] [--kernels]
                                              # one vision file against numpy, without its language model (the 9B / 27B towers);
                                              #   --kernels also asks the three linear kernels for the same bits
@@ -65,6 +69,27 @@ npm run test:safari                          # the real Safari via safaridriver:
                                              #   see that). Needs Safari 26+ and "Allow remote automation". Local only (Safari
                                              #   on hosted CI Macs has no WebGPU adapter): run before every release.
 ```
+
+**The 1-bit hybrid against 0.28.** Since 0.29 the 1-bit hybrid (Bonsai-27B) loads the
+projections of one input as one weight, as the other models do (gate|up, run with the SwiGLU in
+one integer dispatch; q|k|v; in_qkv|z); 0.28 ran each projection on its own. `test:hybrid`
+checks that the synthetic 1-bit model still computes 0.28's bits: decode steps and prefill
+passes of 1 to 300 rows in f32, f16 and integer arithmetic, with and without subgroups, compared
+as SHA-256 of the logits with `test-fixtures/forward-synth-qwen35/unfused-0.28.json`. Bits can
+differ between GPUs, systems and browser versions, so that file records the adapter and browser
+it was written on and the check is skipped anywhere else (and on CI). To compare on another
+machine, or after a browser update, write it there from a build of 0.28.0:
+
+```sh
+git worktree add ../bitgpu-0.28 v0.28.0
+ln -s "$PWD/node_modules" ../bitgpu-0.28/node_modules && (cd ../bitgpu-0.28 && npm run build)
+python3 tools/gen-synth-qwen35.py
+node scripts/verify-hybrid.mjs --write-unfused-ref ../bitgpu-0.28/dist
+git worktree remove --force ../bitgpu-0.28
+```
+
+A change meant to alter the 1-bit hybrid's arithmetic ends this comparison: remove the file and
+its section in `scripts/verify-hybrid.mjs` with it.
 
 **Which gate a change needs** is mechanical, not a judgement call: `npm run gate:level` compares
 the working tree with the last release tag and prints `FAST` or `FULL`. It is an allowlist - `FAST`

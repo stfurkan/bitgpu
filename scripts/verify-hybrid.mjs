@@ -2,24 +2,35 @@
 // built engine, run forward(), and compare every stage (embed/layer0/finalnorm/logits) to the numpy
 // golden. Stage it first: `python tools/gen-synth-qwen35.py && npm run build` (== npm run test:hybrid).
 // Needs system Chrome + WebGPU (a local GPU gate, like verify:headless).
+//
+//   node scripts/verify-hybrid.mjs --write-unfused-ref <dist>   writes UNFUSED_REF (below) from
+//                                                               the build in <dist>, then exits
 import { chromium } from 'playwright-core'
-import { readFileSync, existsSync } from 'node:fs'
-import { join, dirname, extname } from 'node:path'
+import { readFileSync, existsSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { join, dirname, extname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createServer } from 'node:http'
 
 const REPO = join(dirname(fileURLToPath(import.meta.url)), '..')
 const MODEL = join(REPO, 'examples', 'model-synth-qwen35')
 const FX = join(REPO, 'test-fixtures', 'forward-synth-qwen35')
+// The 1-bit hybrid's projections of one input run fused (one integer dispatch for gate|up with
+// the SwiGLU, q|k|v, in_qkv|z) since 0.29. This file holds what 0.28, which ran them one at a
+// time, computed on the synthetic model: SHA-256 of the logits of each scenario in
+// unfusedScenarios, and the tokens. Written on one device and browser (its `device`), it is
+// compared bit for bit there and skipped elsewhere; recipe in docs/development.md.
+const UNFUSED_REF = join(FX, 'unfused-0.28.json')
+const WRITE_REF = process.argv.includes('--write-unfused-ref') ? resolve(process.argv[process.argv.indexOf('--write-unfused-ref') + 1] ?? '') : null
 if (!existsSync(join(MODEL, 'manifest.json'))) { console.log('stage the model first: python tools/gen-synth-qwen35.py'); process.exit(1) }
-if (!existsSync(join(REPO, 'dist', 'index.js'))) { console.log('build first: npm run build'); process.exit(1) }
+if (!existsSync(join(WRITE_REF ?? join(REPO, 'dist'), 'index.js'))) { console.log(WRITE_REF ? `no build in ${WRITE_REF}` : 'build first: npm run build'); process.exit(1) }
 const CT = { '.js': 'text/javascript', '.json': 'application/json', '.bin': 'application/octet-stream', '.map': 'application/json' }
 
 const server = createServer((req, res) => {
   try {
     const p = decodeURIComponent(req.url.split('?')[0])
     if (p === '/') { res.setHeader('content-type', 'text/html'); return res.end('<!doctype html><title>h</title>') }
-    const body = readFileSync(join(REPO, p))
+    const body = WRITE_REF && p.startsWith('/ref-dist/') ? readFileSync(join(WRITE_REF, p.slice('/ref-dist/'.length))) : readFileSync(join(REPO, p))
     res.setHeader('content-type', CT[extname(p)] || 'application/octet-stream')
     res.end(body)
   } catch { res.statusCode = 404; res.end('nf') }
@@ -34,6 +45,51 @@ const browser = await chromium.launch({
   executablePath: process.env.CHROME_BIN || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
   headless: true, args: ['--enable-unsafe-webgpu', '--enable-gpu', '--use-angle=metal'],
 })
+// The synthetic 1-bit hybrid through every arithmetic (float f32 and f16, integer; with and
+// without subgroups): decode steps from an empty cache, prefill passes of several row counts
+// (each row-count kernel: one row, the multi-row ones, the tiled one with leftover rows) and
+// greedy turns. Logits are reduced to a SHA-256 of their bytes, so equal means bit for bit.
+const unfusedScenarios = async ({ dist, url, ids }) => {
+  const { createEngine } = await import(`${dist}/index.js`)
+  const hex = async (arrs) => {
+    const all = new Float32Array(arrs.reduce((n, a) => n + a.length, 0))
+    let k = 0
+    for (const a of arrs) { all.set(a, k); k += a.length }
+    return [...new Uint8Array(await crypto.subtle.digest('SHA-256', all.buffer))].map((b) => b.toString(16).padStart(2, '0')).join('')
+  }
+  const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' })
+  const ai = adapter.info ?? {}
+  const device = [ai.vendor, ai.architecture, ai.device, ai.description, (/(Chrome|Version)\/\d+/.exec(navigator.userAgent) ?? ['?'])[0]].join('|')
+  const r = {}
+  for (const [tag, opts] of [['f32', { activation: 'f32' }], ['f16', { activation: 'f16' }], ['int8', {}], ['f32, no subgroups', { activation: 'f32', forceNoSubgroups: true }], ['int8, no subgroups', { forceNoSubgroups: true }]]) {
+    const e = await createEngine({ modelUrl: url, tune: false, ...opts })
+    const int8 = e.capabilities.activation === 'int8'
+    r[`${tag}: arithmetic`] = e.capabilities.activation
+    const steps = []
+    for (let i = 0; i < 8; i++) steps.push((await e.debugStep(ids[i], i)).logits)
+    r[`${tag}: decode steps 1-8`] = await hex(steps)
+    // integer prefill rows (debugPrefill: one segment in prefill's arithmetic), else the float rows of forward()
+    for (const n of [1, 2, 3, 7, 12, 64, 100, ids.length]) r[`${tag}: ${n}-row ${int8 ? 'prefill' : 'forward'}`] = await hex([int8 ? await e.debugPrefill(ids.slice(0, n)) : (await e.forward(ids.slice(0, n))).logits])
+    e.resetCache()
+    r[`${tag}: greedy, 4-token prompt`] = (await e.generate(ids.slice(0, 4), { maxTokens: 8 })).tokens
+    e.resetCache()
+    r[`${tag}: greedy, ${ids.length}-token prompt`] = (await e.generate(ids, { maxTokens: 8 })).tokens
+    e.dispose()
+  }
+  return { device, results: r }
+}
+const modelHash = () => createHash('sha256').update(readFileSync(join(MODEL, 'manifest.json'))).update(readFileSync(join(MODEL, 'aux.bin'))).update(readFileSync(join(MODEL, 'data.bin'))).digest('hex')
+if (WRITE_REF) {
+  const page = await browser.newPage()
+  page.on('pageerror', (e) => console.log('  [pageerror]', String(e)))
+  await page.goto(`http://127.0.0.1:${port}/`)
+  const base = `http://127.0.0.1:${port}`
+  const out = await page.evaluate(unfusedScenarios, { dist: `${base}/ref-dist`, url: `${base}/examples/model-synth-qwen35`, ids: params.ids })
+  await browser.close(); server.close()
+  writeFileSync(UNFUSED_REF, JSON.stringify({ written: `node scripts/verify-hybrid.mjs --write-unfused-ref <dist of a build of 9f081bf (0.28.0)>`, model: modelHash(), ...out }, null, 1) + '\n')
+  console.log(`wrote ${UNFUSED_REF} (${Object.keys(out.results).length} entries, ${out.device})`)
+  process.exit(0)
+}
 let fail = 0
 try {
   const page = await browser.newPage()
@@ -245,6 +301,30 @@ try {
   console.log(`  [${hugeOk ? 'PASS' : 'FAIL'}] huge budget: segments grow 4x per step from the probe  sizes ${huge.join(',')}`)
   if (!hugeOk) fail++
   if (!segOk) fail++
+
+  // ── the fused 1-bit projections give 0.28's bits (its projections one at a time) ──
+  {
+    console.log('\n===== 1-bit hybrid: fused projections vs 0.28 unfused (bit for bit) =====')
+    const ref = JSON.parse(readFileSync(UNFUSED_REF, 'utf8'))
+    const base = `http://127.0.0.1:${port}`
+    const got = await page.evaluate(unfusedScenarios, { dist: `${base}/dist`, url: `${base}/examples/model-synth-qwen35`, ids: params.ids })
+    if (ref.model !== modelHash()) { console.log(`  [FAIL] the synthetic model is not the one ${UNFUSED_REF} was written for: rewrite it (docs/development.md)`); fail++ }
+    else if (got.device !== ref.device || process.env.CI) console.log(`  [skip] the reference was written on ${ref.device}; this is ${process.env.CI ? 'a CI runner' : got.device}. Bits can differ between GPUs, systems and browser versions (rewrite it locally to compare: docs/development.md)`)
+    else {
+      const keys = Object.keys(ref.results)
+      for (const k of keys) {
+        const ok = JSON.stringify(got.results[k]) === JSON.stringify(ref.results[k])
+        if (!ok) { console.log(`  [FAIL] ${k}: ${JSON.stringify(got.results[k])} != ${JSON.stringify(ref.results[k])}`); fail++ }
+      }
+      const tags = [...new Set(keys.map((k) => k.split(':')[0]))]
+      for (const t of tags) {
+        const mine = keys.filter((k) => k.startsWith(`${t}:`))
+        const ok = mine.every((k) => JSON.stringify(got.results[k]) === JSON.stringify(ref.results[k]))
+        console.log(`  [${ok ? 'PASS' : 'FAIL'}] ${t} (${ref.results[`${t}: arithmetic`]}): ${mine.length - 1} logits / token checks identical to 0.28`)
+      }
+      if (Object.keys(got.results).length !== keys.length) { console.log('  [FAIL] the scenarios differ from the reference file\'s'); fail++ }
+    }
+  }
 
   // ── Ternary-Bonsai-2 layouts ──────────────────────────────────────────────────────────────
   // Three synthetic models (tools/gen-synth-qwen35.py --variant), one per packing, between them
