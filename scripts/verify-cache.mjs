@@ -119,6 +119,12 @@ const serveMain = (isolate) => serveRepo({
   routes: {
     '/t/': testFiles('main'),
     '/__counts': countRoute,
+    // announces 10^12 bytes, sends 7 and closes
+    '/lie/': (req, res, url, common) => {
+      res.writeHead(200, { ...common, 'content-type': 'application/json', 'content-length': '1000000000000' })
+      res.write('{"a":1}')
+      setTimeout(() => res.destroy(), 50)
+    },
   },
   range: true, isolate, onRequest: counter('main'),
 })
@@ -378,6 +384,10 @@ async function battery(a) {
       check('then HTTP 200: right bytes, stored', (await sha(b2)) === a.expect['fail500.bin'].sha && (await cache.has(u('fail500.bin'))))
       const e3 = await errOf(cache.fetchJson(u('html.json')))
       check('fetchJson of an HTML answer: a clear error, no entry', /returned HTML/.test(e3?.message ?? '') && !(await cache.has(u('html.json'))), say(e3))
+      // a Content-Length of 10^12 over a 7-byte body: the length is a hint, nothing is allocated
+      // for it; the short body fails as a network error, nothing stored
+      const e4 = await errOf(cache.fetchJson(`${a.base}/lie/${a.run}/x.json`))
+      check('a Content-Length of 10^12: no allocation for it, the short body fails as a network error, no entry', !!e4 && e4.name !== 'RangeError' && !/allocat|array buffer|invalid.*length/i.test(e4.message ?? '') && !(await cache.has(`${a.base}/lie/${a.run}/x.json`)), say(e4))
     }
 
     // -- a write that runs out of quota (stubbed) --
@@ -567,6 +577,7 @@ async function storageJob(arg) {
 async function engineJob(a) {
   const rows = []
   const check = (name, ok, detail = '') => rows.push([`[engine] ${name}`, !!ok, String(detail)])
+  const say = (e) => (e ? `${e.name}: ${String(e.message).slice(0, 120)}` : 'no error')
   const log = (s) => globalThis.__log?.(s)
   const { createEngine } = await import(`${a.base}/dist/index.js`)
   const { openModelCache } = await import(`${a.base}/dist/cache.js`)
@@ -609,6 +620,25 @@ async function engineJob(a) {
         check(`${tag} second load: no request for the manifest, aux or weights; the same tokens`, n2 === 0 && eq(t2, want), `${n2} requests`)
         check(`${tag} weights progress with totals on the cached load`, w2.length > 0 && w2.at(-1).loaded === w2.at(-1).total, `${w2.length} events`)
         if (m.known) check(`${tag} tokens equal the committed known-good ids`, eq(t2, m.known.slice(0, t2.length)))
+        // a load that fails while it reads the weights (its onProgress throws) must cancel the
+        // stream, which lets go of the file's write lock: a later load then stores the file
+        {
+          const man = await (await fetch(`${url}/manifest.json`)).json()
+          const du = `${url}/${man.data_file}`
+          await cache.delete(du)
+          let thrown = null
+          try {
+            const bad = await createEngine({ modelUrl: url, tune: false, ...cache, onProgress: (p) => { if (p.phase === 'weights' && p.loaded) throw new Error('fails on purpose') } })
+            bad.dispose()
+          } catch (e) { thrown = e }
+          const held = async () => (await navigator.locks?.query())?.held?.filter((l) => l.name.startsWith('bitgpu/cache/')).length ?? 0
+          let waited = 0
+          while ((await held()) > 0 && waited < 2000) { await new Promise((r) => setTimeout(r, 20)); waited += 20 }
+          check(`${tag} an engine load that fails mid-stream: its error, the weights not stored, no write lock left`, /fails on purpose/.test(thrown?.message ?? '') && !(await cache.has(du)) && (await held()) === 0, `${say(thrown)}; locks after ${waited} ms`)
+          const e3 = await createEngine({ modelUrl: url, tune: false, ...cache })
+          e3.dispose()
+          check(`${tag} ... and the next load stores the weights`, await cache.has(du))
+        }
         if (m.mmproj) {
           const vu = `${url}/${m.mmproj}`
           const img = { width: 64, height: 48, data: new Uint8Array(64 * 48 * 3).map((_, i) => (i * 37) & 255) }
@@ -626,6 +656,21 @@ async function engineJob(a) {
           const h = async (r) => hex(await crypto.subtle.digest('SHA-256', r.rows))
           check(`${tag} createVision through fetchStream: stored once, then no request; the same rows`, nv1 === 1 && nv2 === 0 && (await h(r1)) === (await h(r0)) && (await h(r2)) === (await h(r0)), `${nv1} / ${nv2} requests`)
           check(`${tag} vision progress has the file's total (cached and not)`, vp.length > 0 && vp.at(-1)[1] > 0 && vp2.at(-1)?.[1] === vp.at(-1)[1], `${JSON.stringify(vp.at(-1))} / ${JSON.stringify(vp2.at(-1))}`)
+          // the same for a vision load that fails while it reads
+          await cache.delete(vu)
+          let vthrown = null
+          try { (await createVision(e2, { mmprojUrl: vu, ...cache, onProgress: () => { throw new Error('fails on purpose') } })).dispose() } catch (e) { vthrown = e }
+          const vheld = async () => (await navigator.locks?.query())?.held?.filter((l) => l.name.startsWith('bitgpu/cache/')).length ?? 0
+          let vwaited = 0
+          while ((await vheld()) > 0 && vwaited < 2000) { await new Promise((r) => setTimeout(r, 20)); vwaited += 20 }
+          const vlocks = await vheld()
+          const v3 = await createVision(e2, { mmprojUrl: vu, ...cache })
+          v3.dispose()
+          // vision stops after the last tensor and cancels the stream: the entry is committed
+          // by that cancel, which the load does not wait for
+          let stored = false
+          for (let t = 0; t < 2000 && !(stored = await cache.has(vu)); t += 20) await new Promise((r) => setTimeout(r, 20))
+          check(`${tag} a vision load that fails mid-stream lets go of the file: no write lock left, the next load stores it`, /fails on purpose/.test(vthrown?.message ?? '') && vlocks === 0 && stored, `${say(vthrown)}; ${vlocks} lock(s) after ${vwaited} ms`)
         }
         if (m.gguf) {
           const gu = `${url}/${m.gguf}`

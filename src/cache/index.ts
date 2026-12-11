@@ -169,9 +169,13 @@ function lock(name: string): Promise<(() => void) | null> {
   return Promise.resolve(once(() => writing.delete(name)))
 }
 
+/** The announced length is a hint: the first allocation takes at most this, and grows as bytes
+ *  arrive, so a wrong or hostile Content-Length cannot throw or commit memory up front. */
+const READ_ALL_FIRST = 16 << 20
+
 async function readAll(stream: ReadableStream<Uint8Array>, total: number): Promise<ArrayBuffer> {
   const reader = stream.getReader()
-  let out = new Uint8Array(total)
+  let out = new Uint8Array(Number.isSafeInteger(total) && total > 0 ? Math.min(total, READ_ALL_FIRST) : 0)
   let n = 0
   for (;;) {
     const { done, value } = await reader.read()

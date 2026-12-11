@@ -106,28 +106,37 @@ export async function loadMmproj(device: GPUDevice, url: string, opts: MmprojLoa
   const destroy = (): void => { for (const b of made) b.destroy() }
   try {
     // ---- header: grow a prefix until it parses ----
+    // Chunks are kept as they arrive and joined, and the header parsed again, only once the
+    // prefix has doubled since the last try (as fromGguf grows its ranges): linear in the
+    // header size, where joining and parsing at every network chunk was quadratic.
     let have = new Uint8Array(0)
+    let parts: Uint8Array[] = []
     let seen = 0
+    let tryAt = 0 // parse when this many bytes are in
     let h: Header | null = null
-    const pull = async (): Promise<boolean> => {
+    for (;;) {
       const { done, value } = await reader.read()
-      if (done) return false
-      const g = new Uint8Array(have.byteLength + value.byteLength)
-      g.set(have)
-      g.set(value, have.byteLength)
-      have = g
+      if (done) throw new Error(`bitgpu/vision: ${url} ends inside its header`)
+      parts.push(value)
       seen += value.byteLength
       opts.onProgress?.(seen, total)
-      return true
-    }
-    for (;;) {
-      if (!(await pull())) throw new Error(`bitgpu/vision: ${url} ends inside its header`)
+      if (seen < tryAt) continue
+      if (parts.length > 1) {
+        have = new Uint8Array(seen)
+        let at = 0
+        for (const x of parts) {
+          have.set(x, at)
+          at += x.byteLength
+        }
+      } else have = new Uint8Array(parts[0]) // an exactly-sized buffer of its own
+      parts = [have]
       try {
         h = parseHeader(have.buffer as ArrayBuffer)
         break
       } catch (e) {
         if (!(e instanceof OutOfData)) throw e
-        if (have.byteLength > 64 << 20) throw new Error('bitgpu/vision: GGUF header over 64 MiB')
+        if (seen > 64 << 20) throw new Error('bitgpu/vision: GGUF header over 64 MiB')
+        tryAt = Math.min(seen * 2, (64 << 20) + 1) // the last try at just over the cap
       }
     }
     const meta = h.meta
@@ -214,6 +223,17 @@ export async function loadMmproj(device: GPUDevice, url: string, opts: MmprojLoa
         filled += take
       }
       place(t, buf)
+    }
+    // Read on to the end of the stream (the last tensor normally ends the file; at most 1 MiB
+    // more is read) before letting go: a cache (bitgpu/cache) then stores the file as its stream
+    // ends, inside this read, instead of in a cancel this load would not wait for (test:cache
+    // found the entry missing after such a load now and then).
+    for (let extra = 0; extra < 1 << 20; ) {
+      const { done, value } = await reader.read()
+      if (done) break
+      filePos += value.byteLength
+      extra += value.byteLength
+      opts.onProgress?.(filePos, total)
     }
     reader.cancel().catch(() => {})
 

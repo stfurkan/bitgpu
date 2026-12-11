@@ -123,6 +123,18 @@ takes the URL's write lock (Web Locks, `navigator.locks`, shared by every tab an
 origin; a per-context set where Web Locks are missing) and stores the file; the others read from
 the network without storing and never wait for the first. One entry results.
 
+**Cancel what you stop reading.** The write lock of a first read is released when its stream
+ends, fails or is cancelled. A consumer that drops a `fetchStream` stream half-read without
+`reader.cancel()` (or `stream.cancel()`) keeps the lock until the page closes, and until then no
+tab stores that file (reads still work, from the network). The engine, `bitgpu/vision` and
+`bitgpu/gguf` cancel on every error path (`npm run test:cache` fails a load mid-stream and checks
+that the next load stores the file); code of your own that reads the streams must do the same,
+in a `try` / `finally` or a `catch`.
+
+**Announced lengths are hints.** `fetchJson` and `fetchArrayBuffer` allocate at most 16 MiB up
+front and grow as bytes arrive, so a wrong or hostile `Content-Length` costs nothing; a body
+shorter than announced is not stored.
+
 ## Progress
 
 `onProgress({ url, loaded, total, cached })` is called for every chunk read, from the network
