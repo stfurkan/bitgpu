@@ -245,16 +245,19 @@
     const REPO = DEV ? '../models' : `https://cdn.jsdelivr.net/gh/stfurkan/bitgpu@v${BITGPU.split('@').pop()}/models`;
     const HF = (r) => `https://huggingface.co/onnx-community/${r}/resolve/main`;
     const PRISM = (r) => `https://huggingface.co/prism-ml/${r}/resolve/main`;
-    // Weights are the PrismML GGUF files. The GGUF repos don't host tokenizer.json, so the
-    // tokenizer files come from the matching onnx-community repos.
+    // Weights are the PrismML GGUF files. The GGUF repos don't host tokenizer.json: the dense
+    // models' tokenizer files come from the matching onnx-community repos, the others' from
+    // PrismML's MLX and -unpacked repos (`tok` below).
     const BONSAI2_TOK = PRISM('Ternary-Bonsai-2-4B-mlx-2bit');
     const MODELS = {
       'bonsai-1.7b-gguf': { data: `${PRISM('Bonsai-1.7B-gguf')}/Bonsai-1.7B-Q1_0.gguf`, tok: HF('Bonsai-1.7B-ONNX'), aux: 'Bonsai-1.7B-Q1_0.aux.bin' },
       'bonsai-4b-gguf': { data: `${PRISM('Bonsai-4B-gguf')}/Bonsai-4B-Q1_0.gguf`, tok: HF('Bonsai-4B-ONNX'), aux: 'Bonsai-4B-Q1_0.aux.bin' },
       'bonsai-8b-gguf': { data: `${PRISM('Bonsai-8B-gguf')}/Bonsai-8B-Q1_0.gguf`, tok: HF('Bonsai-8B-ONNX'), aux: 'Bonsai-8B-Q1_0.aux.bin' },
       // Qwen3.5 hybrid 27B: committed manifest + aux like the others; weights stream from HF, tokenizer
-      // from the -unpacked repo (the GGUF repo ships none). ~3.8 GB - wants 16 GB+. `gen` overrides the
-      // sampling with PrismML's recommended settings for this model (temp 0.5 / top_p 0.85 / top_k 20).
+      // from the -unpacked repo (the GGUF repo ships none). ~3.8 GB - wants 16 GB+. `gen` is the model
+      // card's sampling for direct answers (temp 0.5 / top_p 0.85 / top_k 20, BONSAI_27B_SAMPLING's
+      // nonThinking in bitgpu/chat); the manifest's `sampling` is the GGUF header's thinking-mode set
+      // (temp 1 / top_p 0.95), and this page has no Thinking switch for the model.
       'bonsai-27b-gguf': { data: `${PRISM('Bonsai-27B-gguf')}/Bonsai-27B-Q1_0.gguf`, tok: PRISM('Bonsai-27B-unpacked'), aux: 'Bonsai-27B-Q1_0.aux.bin', gen: { temperature: 0.5, topP: 0.85, topK: 20 }, vision: true },
       // Ternary-Bonsai-2 (Qwen3.5 hybrid, ternary weights in a Hadamard-rotated basis). One
       // tokenizer for all three, from the MLX repo of the 4B (the GGUF repos ship none).
@@ -263,12 +266,13 @@
       // `bonsai2`: sampling comes from the model cards (BONSAI2_SAMPLING, one set per thinking
       // mode) and the Thinking switch is available.
       // `vision`: the model's repo has a vision file (its manifest names it), so pictures can be
-      // attached. Checked against llama.cpp on the 2B; the 4B shares its tower, the 9B and 27B
-      // towers are checked against a numpy reference.
+      // attached. Checked against llama.cpp on the 2B, and for a picture and a question each on
+      // the 9B, Ternary Bonsai 2 27B and Bonsai 27B (NVIDIA L4); the 4B shares the 2B's tower and
+      // is checked against a numpy reference only, the 2.5 27B has not been run with pictures.
       'ternary-bonsai-2-2b-ptq1_0-gguf': { data: `${PRISM('Ternary-Bonsai-2-2B-gguf')}/Ternary-Bonsai-2-2B-PTQ1_0.gguf`, tok: BONSAI2_TOK, aux: 'Ternary-Bonsai-2-2B-PTQ1_0.aux.bin', bonsai2: true, vision: true },
       'ternary-bonsai-2-4b-ptq1_0-gguf': { data: `${PRISM('Ternary-Bonsai-2-4B-gguf')}/Ternary-Bonsai-2-4B-PTQ1_0.gguf`, tok: BONSAI2_TOK, aux: 'Ternary-Bonsai-2-4B-PTQ1_0.aux.bin', bonsai2: true, vision: true },
       'ternary-bonsai-2-9b-ptq1_0-gguf': { data: `${PRISM('Ternary-Bonsai-2-9B-gguf')}/Ternary-Bonsai-2-9B-PTQ1_0.gguf`, tok: BONSAI2_TOK, aux: 'Ternary-Bonsai-2-9B-PTQ1_0.aux.bin', bonsai2: true, vision: true },
-      // The 27B members (Qwen3.8-27B base, Hadamard block 1024). Run on an NVIDIA T4
+      // The 27B members (Qwen3.8-27B base, Hadamard block 1024). Run on an NVIDIA T4 and an L4
       // (greedy decode == llama.cpp, integer and float), not yet on Apple silicon. About 6.7 GB
       // of GPU memory for the weights.
       // Their own tokenizer files (seven more added tokens than the smaller models) and their
