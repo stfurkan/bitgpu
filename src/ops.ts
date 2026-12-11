@@ -323,6 +323,18 @@ export function createOps(env: OpsEnv) {
       runIO(pass, 'matmul_split', [['u', S], ['u', w.K!], ['u', w.nb!], ['u', w.N0!], ['u', w.N1!], ['u', w.N2!]], [inBuf, w.sign!, w.scales!], outs, S * Ntot)
     }
   }
+  /** rt.SNR (the quality check) on the 1-bit models: the projections of quantized input `xq`,
+   *  each alone (`n`: the split form's row counts), through the integer kernel and through the
+   *  float kernel from the unquantized input; both results recorded under `roles[i] K->N`. */
+  function snrPair(pass: GPUComputePassEncoder, roles: string[], w: GpuWeight, xq: GPUBuffer, n: [number, number, number]): void {
+    if (!rt.SNR) return
+    const outs = (): GPUBuffer[] => n.map((m, i) => (m ? actBuf(m) : i === 2 ? env.dummy2 : env.dummy))
+    const a = outs(),
+      b = outs()
+    popMM(pass, w, xq, 0, n, null, a)
+    fusedMM(pass, { ...w, N0: n[0], N1: n[1], N2: n[2] }, floatOf.get(xq)!, 1, b)
+    n.forEach((m, i) => m && rt.SNR!.push([`${roles[i]} ${w.K}->${m}`, a[i], b[i], m]))
+  }
   // o_proj / down_proj matmul with fused residual add. in16: the activation inBuf is f16 (the
   // f16 SwiGLU intermediate for down_proj); decode subgroup path only.
   function residMM(pass: GPUComputePassEncoder, w: GpuWeight, inBuf: GPUBuffer, resid: GPUBuffer, S: number, out: GPUBuffer, in16 = false): void {
@@ -560,7 +572,7 @@ export function createOps(env: OpsEnv) {
     else if (useSG && M === rt.SMALLM) gemv('matmul_b1_sm', M) // small batch: the weights read once for all M rows
     else run(pass, 'matmul_b1', [['u', M], ['u', lm.N!], ['u', lm.K!], ['u', lm.nb!], ['u', 128], ['f', lm.lo!], ['f', lm.hi!], ['u', 0]], ins, out, M * lm.N!)
   }
-  return { rms, fusedMM, residMM, appendKV, attIns, lmHead, rotate, rotIn, rmsIn, denseMM, regroup, popW, popRow, popMM, quantize, floatOf, attn1 }
+  return { rms, fusedMM, residMM, appendKV, attIns, lmHead, rotate, rotIn, rmsIn, denseMM, regroup, popW, popRow, popMM, snrPair, quantize, floatOf, attn1 }
 }
 export type Ops = ReturnType<typeof createOps>
 

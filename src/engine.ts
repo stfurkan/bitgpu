@@ -2615,11 +2615,9 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
       if (pop.wbits === 2 ? !w.ternary || !w.rot : w.ternary || name === 'embed') continue
       if (!w.sign || w.K! % 128 !== 0) continue
       const head = name === 'lm_head'
-      // the 1-bit hybrid keeps its projections apart: the decay / beta ones stay float, and
-      // only those added to the residual stream run the residual form
+      // the 1-bit hybrid's decay / beta projections stay on the float kernels
       if (A.hybrid && pop.wbits === 1 && /\.linear\.[ab]$/.test(name)) continue
-      const split1 = !!A.hybrid && pop.wbits === 1 && !/(out_proj|o_proj|down_proj)$/.test(name)
-      const mode = head ? 0 : name.endsWith('mlp.gateup') ? 2 : w.N1 || name.endsWith('.qkv') || name.endsWith('.inz') || split1 ? 0 : 1
+      const mode = head ? 0 : name.endsWith('mlp.gateup') ? 2 : w.N1 || name.endsWith('.qkv') || name.endsWith('.inz') ? 0 : 1
       const n: [number, number, number] = head ? [w.N!, 0, 0] : mode === 2 ? [w.N0!, 0, 0] : mode === 1 ? [w.N!, 0, 0] : [w.N0!, w.N1!, w.N2!]
       const key = head ? 'head' : `${mode}:${w.K}`
       const had = uses.get(key)

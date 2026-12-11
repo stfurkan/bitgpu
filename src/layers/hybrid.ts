@@ -53,10 +53,10 @@ export function hybridScratchPerTok(A: ManifestArch, planes1 = false): number {
 }
 
 export function createHybridLayer(env: LayerEnv) {
-  const { device, A, W, rt, kv8, actF16, ROPE_D, dummy, dummy2 } = env
+  const { device, A, W, rt, useSG, kv8, actF16, ROPE_D, dummy, dummy2 } = env
   const { Kc, Vc, Ksc, Vsc } = env.kv
-  const { actBuf, actBuf16, setup, run, runN, grid2d } = rt
-  const { rms, fusedMM, residMM, appendKV, rotIn, rmsIn, rotate, denseMM, attn1, popRow, popMM, quantize, floatOf } = env.ops
+  const { actBuf, actBuf16, setup, run, runN, runWG, grid2d } = rt
+  const { rms, fusedMM, residMM, appendKV, rotIn, rmsIn, rotate, denseMM, attn1, popRow, popW, popMM, snrPair, quantize, floatOf } = env.ops
   // Integer arithmetic on the 1-bit hybrid (Bonsai 27B): as on the dense 1-bit models, every
   // 1-bit projection reads its input as int8 bit planes (quant_planes) and runs matmul_pop.
   // The decay / beta projections of the linear layers stay on the float kernels: two small
@@ -123,25 +123,18 @@ export function createHybridLayer(env: LayerEnv) {
     // attention stay f32, and the residual stream stays f32. Pays on packed-f16 GPUs (NVIDIA/AMD).
     const af = actF16 && S === 1 && !rt.FORCE_SLOW
     const linear = hy.layer_types[li] === 'linear'
-    // Ternary models carry the projections of one input fused (see the weight loader): in_qkv|z,
-    // q|k|v and gate|up are one weight and one dispatch each; 1-bit hybrids keep them apart.
-    const fusedW = W[`layers.${li}.mlp.gateup`] !== undefined
+    // The projections of one input are one weight and one dispatch (see the weight loader):
+    // in_qkv|z, q|k|v and gate|up.
     const P1 = pop1 && popRow(S)
-    /** A 1-bit projection of quantized input `xq` through the integer kernel: plain (`resid`
-     *  null) or added to `resid`. With rt.SNR the projection alone is also run on the float
-     *  kernel from the unquantized input, and both results recorded. */
-    const pmm = (role: string, xq: GPUBuffer, out: GPUBuffer, resid: GPUBuffer | null = null): void => {
-      const wt = w(role)
-      popMM(pass, wt, xq, resid ? 1 : 0, [wt.N!, 0, 0], resid, [out, dummy, dummy2], false, S)
-      if (rt.SNR) {
-        const a = actBuf(wt.N!),
-          b = actBuf(wt.N!)
-        popMM(pass, wt, xq, 0, [wt.N!, 0, 0], null, [a, dummy, dummy2])
-        fusedMM(pass, wt, floatOf.get(xq)!, 1, [b, dummy, dummy2])
-        rt.SNR.push([`${role} ${wt.K}->${wt.N}`, a, b, wt.N!])
-      }
+    /** 1-bit projections of quantized input `xq` through the integer kernel (popMM: mode 0
+     *  split into `outs`, 1 added to `resid`, 2 gate|up through SwiGLU). With rt.SNR each
+     *  projection alone is also run on the float kernel from the unquantized input, and both
+     *  results recorded under its role. */
+    const pmm = (wt: GpuWeight, xq: GPUBuffer, mode: number, n: [number, number, number], resid: GPUBuffer | null, outs: GPUBuffer[], roles: string[]): void => {
+      popMM(pass, wt, xq, mode, n, resid, outs, false, S)
+      snrPair(pass, roles, wt, xq, mode === 2 ? [n[0], n[0], 0] : n)
     }
-    const wIn = w(fusedW ? (linear ? 'linear.inz' : 'attn.qkv') : linear ? 'linear.in_qkv' : 'attn.q_proj')
+    const wIn = w(linear ? 'linear.inz' : 'attn.qkv')
     // The normed hidden, and the form the layer's input projections read: the same buffer for
     // plain-basis weights (the 1-bit 27B); for Hadamard-basis weights (Ternary-Bonsai-2) the
     // rotated copy, produced by the same dispatch as the norm. The rotation depends only on the
@@ -170,14 +163,9 @@ export function createHybridLayer(env: LayerEnv) {
     if (linear) {
       const mixed = actBuf(S * CONVDIM)
       const z = actBuf(S * VALDIM)
-      if (P1) {
-        pmm('linear.in_qkv', n1r, mixed)
-        pmm('linear.z', n1r, z)
-      } else if (fusedW) fusedMM(pass, wIn, n1r, S, [mixed, z, dummy], af) // hidden -> q|k|v and the output gate z
-      else {
-        fusedMM(pass, wIn, n1r, S, [mixed, dummy, dummy2], af) // hidden -> q|k|v
-        fusedMM(pass, w('linear.z'), n1r, S, [z, dummy, dummy2], af)
-      }
+      // hidden -> q|k|v and the output gate z
+      if (P1) pmm(wIn, n1r, 0, [wIn.N0!, wIn.N1!, 0], null, [mixed, z, dummy], ['linear.in_qkv', 'linear.z'])
+      else fusedMM(pass, wIn, n1r, S, [mixed, z, dummy], af)
       const convd = actBuf(S * CONVDIM)
       const cvSt = (CONVK - 1) * CONVDIM
       setup(pass, 'conv1d_causal', [['u', S], ['u', CONVDIM], ['u', CONVK], ['u', ls]], [mixed, w('linear.conv1d').buf!, hyCS[li][par]], [convd, hyCS[li][wrS]])
@@ -264,22 +252,15 @@ export function createHybridLayer(env: LayerEnv) {
       const wo = w('linear.out_proj')
       const grouped = wo.rot && A.hadamard?.gdn_v_grouped && NV !== NK
       h2 = actBuf(S * Hd)
-      if (P1) pmm('linear.out_proj', quantize(pass, normed, VALDIM, undefined, S), h2, h)
+      if (P1) pmm(wo, quantize(pass, normed, VALDIM, undefined, S), 1, [wo.N!, 0, 0], h, [h2, dummy, dummy2], ['linear.out_proj'])
       else residMM(pass, wo, wo.rot ? rotate(pass, normed, S, VALDIM, grouped ? { regroup: [DKV, NK, NV / NK] } : {}) : normed, h, S, h2)
     } else {
       const qg = actBuf(S * H * Dh * 2)
       const kk = actBuf(S * KV * Dh)
       const vv = actBuf(S * KV * Dh)
-      if (P1) {
-        pmm('attn.q_proj', n1r, qg)
-        pmm('attn.k_proj', n1r, kk)
-        pmm('attn.v_proj', n1r, vv)
-      } else if (fusedW) fusedMM(pass, wIn, n1r, S, [qg, kk, vv], af) // q (doubled: query | gate), k, v
-      else {
-        fusedMM(pass, wIn, n1r, S, [qg, dummy, dummy2], af)
-        fusedMM(pass, w('attn.k_proj'), n1r, S, [kk, dummy, dummy2], af)
-        fusedMM(pass, w('attn.v_proj'), n1r, S, [vv, dummy, dummy2], af)
-      }
+      // q (doubled: query | gate), k, v
+      if (P1) pmm(wIn, n1r, 0, [wIn.N0!, wIn.N1!, wIn.N2!], null, [qg, kk, vv], ['attn.q_proj', 'attn.k_proj', 'attn.v_proj'])
+      else fusedMM(pass, wIn, n1r, S, [qg, kk, vv], af)
       // q and k: per-head RMSNorm + partial RoPE in one dispatch each; the query half of the
       // doubled q projection is read in place
       const qr = actBuf(S * H * Dh),
@@ -317,10 +298,10 @@ export function createHybridLayer(env: LayerEnv) {
         run(pass, 'gate_sigmoid', [['u', S * H * Dh], ['u', 0], ['u', 0], ['u', 0]], [att, gate], oin, S * H * Dh)
       }
       h2 = actBuf(S * Hd)
-      if (P1) pmm('attn.o_proj', quantize(pass, oin, H * Dh, undefined, S), h2, h)
+      if (P1) pmm(wo, quantize(pass, oin, H * Dh, undefined, S), 1, [wo.N!, 0, 0], h, [h2, dummy, dummy2], ['attn.o_proj'])
       else residMM(pass, wo, oin, h, S, h2)
     }
-    const wg = w(fusedW ? 'mlp.gateup' : 'mlp.gate_proj')
+    const wg = w('mlp.gateup')
     let n2r: GPUBuffer
     if (P1) n2r = quantize(pass, h2, Hd, `layers.${li}.post_attention_layernorm`, S)
     else if (wg.rot) n2r = rmsIn(pass, wg, h2, `layers.${li}.post_attention_layernorm`, S, Hd)
@@ -329,37 +310,33 @@ export function createHybridLayer(env: LayerEnv) {
       rms(pass, h2, `layers.${li}.post_attention_layernorm`, S, Hd, n2r, af)
     }
     const sw = actBuf(S * F)
-    if (P1) {
-      const g = actBuf(S * F),
-        u = actBuf(S * F)
-      pmm('mlp.gate_proj', n2r, g)
-      pmm('mlp.up_proj', n2r, u)
-      run(pass, 'swiglu', [['u', S * F], ['u', 0], ['u', 0], ['u', 0]], [g, u], sw, S * F)
-    } else if (fusedW && env.ops.popW(wg, S)) {
-      env.ops.popMM(pass, wg, n2r, 2, [F, 0, 0], null, [sw, dummy, dummy2], false, S) // integer arithmetic: gate, up and SwiGLU
+    // gate, up and SwiGLU: one integer dispatch, or on the float kernels one dispatch where
+    // the decode step has a SwiGLU kernel for the weights (ternary), else the projections and
+    // the SwiGLU as two
+    // ternary float decode kernel: gate, up and SwiGLU, one workgroup per intermediate index
+    const t2swiglu = (x: GPUBuffer, out: GPUBuffer): void => {
+      const gx = Math.min(F, 65535)
+      runWG(pass, useSG ? 'matmul_t2_swiglu_sg' : 'matmul_t2_swiglu_wg', [['u', wg.K!], ['u', wg.nb!], ['u', F], ['u', gx], ['u', 0], ['u', 0]], [x, wg.sign!, wg.scales!], [out], gx, Math.ceil(F / gx))
+    }
+    if (P1) pmm(wg, n2r, 2, [F, 0, 0], null, [sw, dummy, dummy2], ['mlp.gate_proj', 'mlp.up_proj'])
+    else if (popW(wg, S)) {
+      popMM(pass, wg, n2r, 2, [F, 0, 0], null, [sw, dummy, dummy2], false, S) // ternary integer arithmetic
       if (rt.SNR) {
         const ref = actBuf(F)
-        const gx = Math.min(F, 65535)
-        rt.runWG(pass, env.useSG ? 'matmul_t2_swiglu_sg' : 'matmul_t2_swiglu_wg', [['u', wg.K!], ['u', wg.nb!], ['u', F], ['u', gx], ['u', 0], ['u', 0]], [env.ops.floatOf.get(n2r)!, wg.sign!, wg.scales!], [ref], gx, Math.ceil(F / gx))
+        t2swiglu(floatOf.get(n2r)!, ref)
         rt.SNR.push([`swiglu ${wg.K}->${F}`, sw, ref, F])
       }
-    } else if (fusedW && S === 1 && !rt.FORCE_SLOW) {
-      // decode: gate, up and SwiGLU in one dispatch (one workgroup per intermediate index)
-      const gx = Math.min(F, 65535)
-      rt.runWG(pass, env.useSG ? 'matmul_t2_swiglu_sg' : 'matmul_t2_swiglu_wg', [['u', wg.K!], ['u', wg.nb!], ['u', F], ['u', gx], ['u', 0], ['u', 0]], [n2r, wg.sign!, wg.scales!], [sw], gx, Math.ceil(F / gx))
-    } else {
+    } else if (wg.ternary && S === 1 && !rt.FORCE_SLOW) t2swiglu(n2r, sw)
+    else {
       const g = actBuf(S * F),
         u = actBuf(S * F)
-      if (fusedW) fusedMM(pass, wg, n2r, S, [g, u, dummy], af)
-      else {
-        fusedMM(pass, wg, n2r, S, [g, dummy, dummy2], af)
-        fusedMM(pass, w('mlp.up_proj'), n2r, S, [u, dummy, dummy2], af)
-      }
+      fusedMM(pass, wg, n2r, S, [g, u, dummy], af)
       run(pass, 'swiglu', [['u', S * F], ['u', 0], ['u', 0], ['u', 0]], [g, u], sw, S * F)
     }
     const hn = actBuf(S * Hd)
-    if (P1) pmm('mlp.down_proj', quantize(pass, sw, F, undefined, S), hn, h2)
-    else residMM(pass, w('mlp.down_proj'), rotIn(pass, w('mlp.down_proj'), sw, S), h2, S, hn)
+    const wd = w('mlp.down_proj')
+    if (P1) pmm(wd, quantize(pass, sw, F, undefined, S), 1, [wd.N!, 0, 0], h2, [hn, dummy, dummy2], ['mlp.down_proj'])
+    else residMM(pass, wd, rotIn(pass, wd, sw, S), h2, S, hn)
     return hn
   }
   const layer: LayerFn = hybridLayer

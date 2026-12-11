@@ -108,9 +108,12 @@ export function tuneKey(adapter: GPUAdapter, model: string): string {
   const i = adapter.info ?? ({} as GPUAdapterInfo)
   const ua = typeof navigator !== 'undefined' ? navigator.userAgent : ''
   const browser = /(Edg|OPR|Firefox|Chrome|Version)\/(\d+)/.exec(ua)
-  // 'pop3': records written before 0.25 (pop2) hold WebKit's 'no integer prefill' and shapes
-  // timed on kernels compiled differently, so they are not read again
-  return ['pop3', i.vendor, i.architecture, i.device, i.description, browser ? browser[0] : '?', /Safari/.test(ua) && !/Chrome/.test(ua) ? 'webkit' : '', model].join('|')
+  // 'pop4': records written before 0.29 (pop3) hold, for the 1-bit hybrid, shapes timed on its
+  // projections one at a time, which it now runs fused (gate|up as SwiGLU under a key that
+  // did not exist, q|k|v and in_qkv|z as one split matrix each), so they are not read again.
+  // ('pop3' replaced 'pop2' in 0.25: WebKit's 'no integer prefill' and its shapes timed on
+  // kernels compiled differently.)
+  return ['pop4', i.vendor, i.architecture, i.device, i.description, browser ? browser[0] : '?', /Safari/.test(ua) && !/Chrome/.test(ua) ? 'webkit' : '', model].join('|')
 }
 
 /** Time every candidate shape of every use and return the fastest per key. The pipelines for

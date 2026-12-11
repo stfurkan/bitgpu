@@ -8,7 +8,7 @@ export function createDenseLayer(env: LayerEnv): LayerFn {
   const { A, W, rt, useSG, kv8, roll, actF16, ATT, ROPE_K, ROWS_MR, rollOnes, rollZeros, dummy } = env
   const { Kc, Ksc } = env.kv
   const { actBuf, actBuf16, setup, run, runN, runWG, isFull, cap } = rt
-  const { rms, fusedMM, residMM, appendKV, attIns, popRow, popMM, quantize, floatOf, attn1 } = env.ops
+  const { rms, fusedMM, residMM, appendKV, attIns, popRow, popMM, snrPair, quantize, attn1 } = env.ops
   // A decode step's attention: every cached position its own thread (attn1 in ops.ts). The
   // ATT kernels walk the positions in series, right for prefill rows but on one decode row
   // their time grows with the context: at 430 positions, 30 ms of a 48 ms float step on the
@@ -29,23 +29,13 @@ export function createDenseLayer(env: LayerEnv): LayerFn {
   // attention - is the float path's for that row count, with or without subgroups.
   function popLayer(pass: GPUComputePassEncoder, li: number, h: GPUBuffer, S: number, posBase: number, cos: GPUBuffer, sin: GPUBuffer): GPUBuffer {
     const Ltot = posBase + S
-    // rt.SNR (the quality check): the projection alone on both sides, integer vs float kernel
-    const pair = (name: string, w: (typeof W)[string], xq: GPUBuffer, n: [number, number, number]): void => {
-      if (!rt.SNR) return
-      const outs = (): GPUBuffer[] => n.map((m, i) => (m ? actBuf(m) : i === 2 ? env.dummy2 : dummy))
-      const a = outs(),
-        b = outs()
-      popMM(pass, w, xq, 0, n, null, a)
-      fusedMM(pass, { ...w, N0: n[0], N1: n[1], N2: n[2] }, floatOf.get(xq)!, 1, b)
-      n.forEach((m, i) => m && rt.SNR!.push([`${name} ${w.K}->${m}`, a[i], b[i], m]))
-    }
     const qkv = W[`layers.${li}.attn.qkv`]
     const n1q = quantize(pass, h, Hd, `layers.${li}.input_layernorm`, S)
     const q = actBuf(S * H * Dh),
       k = actBuf(S * KV * Dh),
       v = actBuf(S * KV * Dh)
     popMM(pass, qkv, n1q, 0, [qkv.N0!, qkv.N1!, qkv.N2!], null, [q, k, v], false, S)
-    pair('split', qkv, n1q, [qkv.N0!, qkv.N1!, qkv.N2!])
+    snrPair(pass, ['q_proj', 'k_proj', 'v_proj'], qkv, n1q, [qkv.N0!, qkv.N1!, qkv.N2!])
     appendKV(pass, v, 1, li, S * KV, posBase * KV)
     const qr = actBuf(S * H * Dh)
     const kcos = roll ? rollOnes! : cos,
@@ -87,18 +77,18 @@ export function createDenseLayer(env: LayerEnv): LayerFn {
       h2 = actBuf(S * Hd)
     const attq = quantize(pass, att, H * Dh, undefined, S)
     popMM(pass, o, attq, 1, [o.N!, 0, 0], h, [h2, dummy, env.dummy2], false, S)
-    pair('o_proj', o, attq, [o.N!, 0, 0])
+    snrPair(pass, ['o_proj'], o, attq, [o.N!, 0, 0])
     const gu = W[`layers.${li}.mlp.gateup`],
       sw = actBuf(S * F)
     const n2q = quantize(pass, h2, Hd, `layers.${li}.post_attention_layernorm`, S)
     popMM(pass, gu, n2q, 2, [F, 0, 0], null, [sw, dummy, env.dummy2], false, S)
-    pair('gateup', gu, n2q, [F, F, 0])
+    snrPair(pass, ['gate_proj', 'up_proj'], gu, n2q, [F, F, 0])
     cap(li, 'sw', sw)
     const d = W[`layers.${li}.mlp.down_proj`],
       hn = actBuf(S * Hd)
     const swq = quantize(pass, sw, F, undefined, S)
     popMM(pass, d, swq, 1, [d.N!, 0, 0], h2, [hn, dummy, env.dummy2], false, S)
-    pair('down_proj', d, swq, [d.N!, 0, 0])
+    snrPair(pass, ['down_proj'], d, swq, [d.N!, 0, 0])
     return hn
   }
   function layer(pass: GPUComputePassEncoder, li: number, h: GPUBuffer, S: number, posBase: number, cos: GPUBuffer, sin: GPUBuffer): GPUBuffer {
