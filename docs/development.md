@@ -16,6 +16,8 @@ npm run test:unpack   # the stream transforms that unpack GGUF weight blocks (Q1
 npm run test:fetch    # the network reads (src/fetch.ts) against a mocked fetch: load progress phases,
                       # HTTP errors, abort, Range reads
 npm run check:publish # publint + are-the-types-wrong
+npm run check:bundle  # what each built entry may contain and import (no engine code in bitgpu/cache, no
+                      # cache or preset code in bitgpu, ...): scripts/check-bundle.mjs, a table per dist file
 npm run test:demo     # drives examples/chat.html?dev in Chrome (needs two models' weights on disk)
 npm run test:firefox  # the installed Firefox (below); exits 77 (skipped) when there is none
 ```
@@ -67,6 +69,16 @@ npm run test:hybrid                          # the Qwen3.5 hybrid on four tiny s
                                              #   packings), no weights needed (also in CI): stages and logits against numpy,
                                              #   decode against prefill, segments, snapshots, integer decode, turn endings,
                                              #   and the 1-bit model's fused projections against 0.28's bits (below)
+npm run test:cache                           # bitgpu/cache (also in CI): the storage checks need no GPU (a page and a module
+                                             #   worker, not isolated and under COOP + COEP require-corp / credentialless,
+                                             #   OPFS, Cache Storage and 'auto': stored and second reads counted on the
+                                             #   server, ranges, interrupted downloads, tampered entries, concurrent readers,
+                                             #   namespaces, CORS and no-CORS origins, quota, no storage); then the engine,
+                                             #   vision, gguf and chat entries loading through it (synthetic model, and the
+                                             #   1.7B when staged). --storage-only / --engine-only; --measure times the 1.7B's
+                                             #   weights with and without it. BROWSER=firefox / safari as below
+node scripts/probe-opfs.mjs                  # what a browser offers for storing files (OPFS, createWritable, sync access
+                                             #   handles, Cache Storage, Web Locks), page and worker, isolated or not
 npm run test:lost                            # device loss, no weights needed (also in CI): the device destroyed at rest and
                                              #   while generate / prefill / saveCache, chat and vision calls run; every call
                                              #   must fail with DeviceLostError within 5 s, dispose() must not count as a
@@ -91,7 +103,7 @@ the same environment variables apply to all of them:
 | `CHROME_BIN` | the Chrome executable (default `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome`) |
 | `CHROME_ARGS` | extra Chrome switches, split on whitespace, after the defaults (`--enable-unsafe-webgpu`, and on macOS `--enable-gpu --use-angle=metal`); a switch named here replaces a default of the same name |
 | `BROWSER_HEADLESS=0` | shows the Chrome window |
-| `BROWSER=safari` / `firefox` | runs the vision gates (`test:vision`, `test:vision:live`, `verify-vision-tower.mjs`) in that browser; the scripts that drive Chrome's page directly refuse it |
+| `BROWSER=safari` / `firefox` | runs the vision gates (`test:vision`, `test:vision:live`, `verify-vision-tower.mjs`), `test:cache` and `probe-opfs.mjs` in that browser; the scripts that drive Chrome's page directly refuse it |
 | `FIREFOX` | the Firefox binary or `.app` the Firefox runner opens pages with |
 
 On Linux with an NVIDIA GPU (a Colab VM, for example) Chrome needs the Vulkan switches and a
@@ -163,7 +175,7 @@ Or serve the repo root (`python3 -m http.server 8000`) and open
 `http://localhost:8000/examples/verify.html` in a WebGPU browser and click Run. The release
 workflow runs this gate on every model before publishing (see Releasing). CI on every push covers
 the CPU-checkable parts (types, sampler math, drafter, chat, packaging) plus a real-GPU smoke job
-on the hosted Mac runners that runs the four weight-free gates (test:kernels, test:hybrid, test:vision and test:lost). The headless driver also runs the baseline model once with
+on the hosted Mac runners that runs the five weight-free gates (test:kernels, test:hybrid, test:vision, test:lost and test:cache). The headless driver also runs the baseline model once with
 `?nosg=1` (the no-subgroup workgroup-reduction fallback used on Firefox and older adapters), so
 that path is release-gated too - it is bit-identical to the subgroup path on the committed
 known-good ids.
@@ -192,12 +204,12 @@ git tag v0.1.1 && git push origin main v0.1.1
 
 The release workflow then runs four jobs, each holding only the permission it needs:
 
-1. `gpu-smoke` - the four weight-free real-GPU gates (`test:kernels`, `test:hybrid`, `test:vision`, `test:lost`) on a hosted
-   Mac runner, on the tagged commit.
+1. `gpu-smoke` - the five weight-free real-GPU gates (`test:kernels`, `test:hybrid`, `test:vision`, `test:lost`,
+   `test:cache`) on a hosted Mac runner, on the tagged commit.
 2. `model-gate` - the full model gate on every model (the `Model gate` workflow above), on the
    tagged commit. If one job flakes, "Re-run failed jobs" repeats only that one.
-3. `publish` - re-runs the CPU checks, verifies the tag matches the package version and the
-   pinned URLs name it, and publishes. It waits for `gpu-smoke`, `model-gate` and a reviewer's approval on the
+3. `publish` - re-runs the CPU checks and the bundle check, verifies the tag matches the package
+   version and the pinned URLs name it, and publishes. It waits for `gpu-smoke`, `model-gate` and a reviewer's approval on the
    `npm-release` environment (Actions tab -> the run -> Review deployments).
 4. `github-release` - creates the matching GitHub Release.
 

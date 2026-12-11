@@ -42,8 +42,9 @@ export const blankPage = (title = 'bitgpu') => `<!doctype html><link rel="icon" 
  *                               worker script: { type: 'text/javascript', body: '...' })
  *   mounts  { '/prefix/': dir } serves a URL prefix from another directory
  *   routes  { '/path': (req, res, url, headers) => void }  answers these paths with the function
- *                               (`headers` are the ones every response of this server carries;
- *                               see faultyFile() for interrupted, stalled and failing downloads)
+ *                               (a key ending in '/' answers every path under it; `headers` are
+ *                               the ones every response of this server carries; see faultyFile()
+ *                               for interrupted, stalled and failing downloads)
  *   range   answer Range requests with 206 (fromGguf reads headers by range)
  *   cors    add access-control-allow-origin: * (and expose the length and range headers, answer
  *           preflight OPTIONS requests, and send cross-origin-resource-policy: cross-origin), so
@@ -76,10 +77,11 @@ export async function serveRepo({ root = REPO, pages = {}, mounts = {}, routes =
     if (cors && req.method === 'OPTIONS')
       return void res.writeHead(204, { ...common, 'access-control-allow-methods': 'GET, HEAD', 'access-control-allow-headers': req.headers['access-control-request-headers'] ?? 'range', 'access-control-max-age': '600' }).end()
     if (p === '/__job' || p === '/__log' || p === '/__done') return postBack(jobs, p, url, req, res, common)
-    if (Object.hasOwn(routes, p)) return void routes[p](req, res, url, common)
+    const route = Object.hasOwn(routes, p) ? routes[p] : Object.entries(routes).find(([k]) => k.endsWith('/') && p.startsWith(k))?.[1]
+    if (route) return void route(req, res, url, common)
     if (Object.hasOwn(pages, p)) {
       const page = pages[p]
-      const { type, body } = typeof page === 'string' ? { type: 'text/html', body: page } : page
+      const { type, body } = typeof page === 'string' ? { type: 'text/html; charset=utf-8', body: page } : page
       return void res.writeHead(200, { ...common, 'content-type': type }).end(body)
     }
     const abs = normalize(p) // absolute: '..' cannot climb above '/'
@@ -113,6 +115,7 @@ export async function serveRepo({ root = REPO, pages = {}, mounts = {}, routes =
  * or network would, for download-failure tests:
  *   resetAfter  N   send the headers (with the full length) and N bytes, then reset the connection
  *   stallAfter  N   send N bytes, then nothing more until the client goes away
+ *   faultTimes  k   only the first k requests reset or stall (default: every one)
  *   failTimes   k   the first k requests get HTTP 500, later ones the file
  *   noLength        no content-length header (chunked transfer)
  *   ignoreRange     answer a Range request with 200 and the whole file
@@ -121,7 +124,7 @@ export async function serveRepo({ root = REPO, pages = {}, mounts = {}, routes =
  * Range requests are honoured (206) unless ignoreRange is set. `count()` is the number of requests
  * the route has answered.
  */
-export function faultyFile(bytes, { resetAfter = -1, stallAfter = -1, failTimes = 0, noLength = false, ignoreRange = false, chunk = 0, delayMs = 0, type = 'application/octet-stream' } = {}) {
+export function faultyFile(bytes, { resetAfter = -1, stallAfter = -1, faultTimes = Infinity, failTimes = 0, noLength = false, ignoreRange = false, chunk = 0, delayMs = 0, type = 'application/octet-stream' } = {}) {
   let n = 0
   const route = (req, res, url, common) => {
     n++
@@ -140,14 +143,16 @@ export function faultyFile(bytes, { resetAfter = -1, stallAfter = -1, failTimes 
     if (!noLength) head['content-length'] = body.length
     res.writeHead(status, head)
     if (req.method === 'HEAD') return void res.end()
-    const cut = resetAfter >= 0 ? resetAfter : stallAfter >= 0 ? stallAfter : body.length
+    const fault = n - failTimes <= faultTimes
+    const reset = fault && resetAfter >= 0, stall = fault && stallAfter >= 0
+    const cut = Math.min(body.length, reset ? resetAfter : stall ? stallAfter : body.length)
     const step = chunk > 0 ? chunk : Math.max(1, cut)
     let at = 0
     const next = () => {
       if (res.destroyed) return
       if (at >= cut) {
-        if (resetAfter >= 0) return void req.socket.destroy()
-        if (stallAfter >= 0) return // hold the connection open; the client aborts or the server closes it
+        if (reset) return void req.socket.destroy()
+        if (stall) return // hold the connection open; the client aborts or the server closes it
         return void res.end()
       }
       const end = Math.min(at + step, cut)
@@ -168,10 +173,10 @@ function postBack(jobs, p, url, req, res, common = {}) {
   const job = jobs.get(url.searchParams.get('id'))
   if (!job) return void res.writeHead(404).end()
   if (p === '/__job') {
-    if (job.served) return void res.writeHead(200, { ...common, 'content-type': 'text/html' }).end(`${blankPage('bitgpu job')}<body>this job already ran`)
+    if (job.served) return void res.writeHead(200, { ...common, 'content-type': 'text/html; charset=utf-8' }).end(`${blankPage('bitgpu job')}<body>this job already ran`)
     job.served = true
     const q = `?id=${job.id}`
-    return void res.writeHead(200, { ...common, 'content-type': 'text/html' }).end(`${blankPage('bitgpu job')}<body>running...<script type="module">
+    return void res.writeHead(200, { ...common, 'content-type': 'text/html; charset=utf-8' }).end(`${blankPage('bitgpu job')}<body>running...<script type="module">
 const log = (s) => fetch('/__log${q}', { method: 'POST', body: String(s) });
 globalThis.__log = log;
 addEventListener('error', (e) => log('[pageerror] ' + e.message));

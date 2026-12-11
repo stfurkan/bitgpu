@@ -81,7 +81,9 @@
     "test:lost": "python3 tools/gen-synth-qwen35.py && npm run build && node scripts/verify-lost.mjs",
     "test:vision:live": "npm run build && node scripts/verify-vision-live.mjs",
     "profile": "node scripts/profile.mjs",
-    "bench": "node scripts/benchmark.mjs"
+    "bench": "node scripts/benchmark.mjs",
+    "check:bundle": "node scripts/check-bundle.mjs",
+    "test:cache": "python3 tools/gen-synth-qwen35.py && npm run build && node scripts/verify-cache.mjs"
   },
   "devDependencies": {
     "@arethetypeswrong/cli": "0.18.5",
