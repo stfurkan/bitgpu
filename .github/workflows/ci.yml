@@ -29,6 +29,7 @@ jobs:
       - run: npm run test:fetch
       - run: npm run test:models
       - run: npm run test:webgpu
+      - run: npm run test:errors
       # explicit build: --ignore-scripts skips the `prepare` build that npm ci used to run
       - run: npm run build
       - run: npm run check:publish

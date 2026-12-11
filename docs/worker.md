@@ -188,9 +188,13 @@ in the platform tells the page.
 
 A device lost in the worker reaches the page as the error classes `bitgpu` exports:
 `DeviceLostError` (with `info.reason` and `info.message`), and also `WebGPUUnavailableError` and
-`GpuOutOfMemoryError`; `instanceof` holds against the classes imported from `bitgpu`, because
-both entries take them from the same chunk. An `AbortError` arrives as a `DOMException`; any other
-error as an `Error` with the worker's name and message.
+`GpuOutOfMemoryError`. Test them by `name` (`e.name === 'DeviceLostError'`, then `e.info`): the
+name holds however the package was delivered. `instanceof` against the classes imported from
+`bitgpu` holds too when both entries come from one copy of the package: the build puts the
+classes in one chunk that both import, and a bundler keeps it shared, but a CDN that builds each
+entry on its own gives each its own copy of the classes. The worker host and `bitgpu/chat`'s
+recovery look only at the name. An `AbortError` arrives as a `DOMException`; any other error as
+an `Error` with the worker's name and message.
 
 Without `recover`, the engine is dead after a loss: the call that was running and every later one
 rejects with `DeviceLostError`, and `client.lost` resolves. Call `load()` again for a new engine.

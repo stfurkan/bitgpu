@@ -2062,6 +2062,17 @@ await (async () => {
   }
   const tick = (ms = 0): Promise<void> => new Promise((r) => setTimeout(r, ms))
   const U = (c: string): ChatMessage => ({ role: 'user', content: c })
+  // The lost engines here throw a class of this test's own named DeviceLostError, as an engine
+  // from another copy of bitgpu (a CDN that builds each entry on its own) would: the chat and
+  // the recovery must go by the name.
+  await (async () => {
+    const { DeviceLostError } = await import('../src/errors')
+    const eng = lostEngine(0)
+    const plain = await createChat(eng, { tokenizer: { json, config } })
+    eng.kill()
+    const got = await plain.send([U('a')]).catch((e: unknown) => e)
+    check('a foreign-class DeviceLostError (not bitgpu\'s class): a plain chat rejects with the engine\'s own error object', got instanceof LostError && !(got instanceof DeviceLostError) && (got as Error).name === 'DeviceLostError')
+  })()
   const setup = async (o: { retry?: 'before-output' | 'never'; maxRecoveries?: number; waitForVisible?: boolean; vision?: boolean; dispose?: boolean; createFails?: () => Error | null; killEach?: () => boolean } = {}) => {
     const engines: Eng[] = []
     const visions: Array<{ disposed: number }> = []

@@ -5,7 +5,7 @@
 ## Usage
 
 ```ts
-import { createEngine, WebGPUUnavailableError } from 'bitgpu'
+import { createEngine } from 'bitgpu'
 
 let engine
 try {
@@ -14,7 +14,7 @@ try {
     onProgress: (p) => console.log(p.phase),
   })
 } catch (err) {
-  if (err instanceof WebGPUUnavailableError) {
+  if (err?.name === 'WebGPUUnavailableError') {
     // render a "WebGPU not supported" fallback
   } else throw err
 }
@@ -137,7 +137,9 @@ After a loss:
   an M1, within 1-7 ms of the loss in `npm run test:lost`; Firefox 162 reports a loss about 95 ms
   after it happens, and a call that fails in between waits up to 250 ms for that report before it
   gives its own error).
-- `err.info` holds the browser's `reason` and `message`.
+- `err.info` holds the browser's `reason` and `message`. Test `err.name === 'DeviceLostError'`:
+  the name holds for an error from any entry, from `bitgpu/worker` and from a copy of the
+  classes a CDN gave another entry, where `instanceof` would not.
 
 The engine does not recover by itself. Dispose of it and create a new one; the weights download
 again unless a `fetchStream` / `fetchArrayBuffer` override serves them from a cache (such as
@@ -146,12 +148,12 @@ restores into the new engine. `createRecoverableChat` in `bitgpu/chat` does the 
 chat ([details](chat.md#surviving-a-lost-gpu-device-createrecoverablechat)); by hand:
 
 ```ts
-import { createEngine, DeviceLostError } from 'bitgpu'
+import { createEngine } from 'bitgpu'
 
 try {
   await chat.send(messages)
 } catch (err) {
-  if (!(err instanceof DeviceLostError)) throw err
+  if (err?.name !== 'DeviceLostError') throw err
   engine.dispose()
   engine = await createEngine(engineOptions)
   chat = await createChat(engine, chatOptions)

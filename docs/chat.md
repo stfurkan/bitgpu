@@ -329,6 +329,12 @@ stop; later calls reject). `npm run test:lost` checks all of this with the devic
 under real engines in Chrome and Firefox 162, and that a chat that never loses its device gives
 a plain chat's tokens.
 
+A loss is recognised by the error's name, `'DeviceLostError'`, not by its class: an engine whose
+`bitgpu` is another copy than the one `bitgpu/chat` imports (a CDN that builds each entry on its
+own) is recovered the same way. Test errors the same way in app code (`err.name ===
+'DeviceLostError'`, then `err.info`); `instanceof` holds only where the entries share one copy
+of the classes.
+
 ## Pictures in messages
 
 With a model that has a vision file and an encoder from [`bitgpu/vision`](vision.md), a
