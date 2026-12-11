@@ -169,7 +169,10 @@ path; private windows themselves were not run.
 Every network read is a CORS-mode `fetch` without credentials, as without the cache, so the file
 host must send `Access-Control-Allow-Origin` (the Hugging Face Hub and jsDelivr do). That also
 satisfies `Cross-Origin-Embedder-Policy: require-corp`, and `credentialless` too; the cache uses
-no `SharedArrayBuffer`. A host without CORS headers fails the read (`TypeError: Failed to fetch`)
+no `SharedArrayBuffer`. Safari 27.2 does not make a page served with COEP `credentialless`
+cross-origin isolated (`crossOriginIsolated` stays false; `require-corp` works); the cache
+behaves the same there, so test:cache's seven `crossOriginIsolated` checks of the credentialless
+runs fail in Safari and every other check passes. A host without CORS headers fails the read (`TypeError: Failed to fetch`)
 and nothing is stored. Under `require-corp` a dedicated worker's script must itself be served
 with the COEP header, or the worker does not start.
 
@@ -206,7 +209,24 @@ allocates and drops (one chunk after another) is garbage the collector reclaims 
 cache, 47-53 MB on a first visit with it and 215-228 MB from storage, which hands chunks over
 fastest.
 
-Safari 27.2: not measured yet.
+Safari 27.2 (same Mac, `BROWSER=safari node scripts/verify-cache.mjs --storage-only
+--engine-only --measure`, one run, not cooled; ms):
+
+| | Safari OPFS | Safari Cache Storage |
+| --- | --- | --- |
+| read the file, no cache | 524 | 456 |
+| read it on a first visit (written to storage while read) | 916 | 1,815 |
+| read it from storage | 70 | 3,192 |
+| `createEngine`, no cache | 1,034 | 2,028 |
+| `createEngine`, first visit with the cache | 1,458 | 3,248 |
+| `createEngine`, from the cache | 782 | 3,853 |
+
+Safari offers what OPFS needs on the main thread and in a worker, isolated or not
+(`node scripts/probe-opfs.mjs`): `createWritable` (its writes appear only on `close()`,
+`abort()` drops them), sync access handles in a dedicated worker, Cache Storage and Web Locks;
+`navigator.storage.persist` exists on the main thread only. `'auto'` picks OPFS. Reading a
+stored file back from Cache Storage is slow in Safari (3.2 s for the 1.7B's 248 MB, slower than
+the network from localhost), as it is in Firefox to a lesser degree.
 
 ## Testing
 
