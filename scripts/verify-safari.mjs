@@ -13,6 +13,8 @@
 //   4. engine.forward() on a multi-segment input completes with finite logits
 //   5. overflow: 'sinks': before an eviction the f32 cache's logits are the default's bit for
 //      bit, with the same decode attention form; runs past the window repeat exactly
+//   6. a device destroyed while a turn decodes: DeviceLostError for that turn and the next call,
+//      and a fresh engine afterwards gives the same tokens
 //
 // Needs macOS with Safari 26+ and remote automation allowed once: Safari > Settings > Developer >
 // "Allow remote automation" (or `sudo safaridriver --enable`). An automation window opens; leave
@@ -89,7 +91,7 @@ const [base, manifestUrl, auxUrl, dataUrl, N] = arguments;
   const step = (s) => out.steps.push(s);
   try {
     if (!navigator.gpu) throw new Error('navigator.gpu is missing: this Safari has no WebGPU');
-    const { createEngine } = await import(base + '/dist/index.js');
+    const { createEngine, DeviceLostError } = await import(base + '/dist/index.js');
     const t0 = performance.now();
     const engine = await createEngine({ manifestUrl, auxUrl, dataUrl, kvCache: 'q8', maxSeqLen: 2048, onDeviceLost: (i) => { out.lost = i; } });
     out.loadMs = Math.round(performance.now() - t0);
@@ -144,6 +146,19 @@ const [base, manifestUrl, auxUrl, dataUrl, N] = arguments;
       e2.dispose();
     }
     step('sinks');
+    // 6: device loss: the device destroyed while a turn decodes; that turn and every later call
+    // reject with DeviceLostError within 5 s, and a fresh engine gives the tokens of one before
+    const lostOf = (p) => Promise.race([p.then(() => 'resolved', (e) => (e instanceof DeviceLostError ? 'DeviceLostError' : 'other error: ' + (e && e.message))), new Promise((r) => setTimeout(() => r('timeout'), 5000))]);
+    const e3 = await createEngine({ ...opts, maxSeqLen: 256 });
+    const want = (await e3.generate(ids.slice(0, 8), { maxTokens: 6 })).tokens;
+    let nt = 0;
+    out.lostInflight = await lostOf(e3.generate(ids.slice(0, 32), { maxTokens: 200, onToken: () => { if (++nt === 3) e3.device.destroy(); } }));
+    out.lostAfter = await lostOf(e3.generate(ids.slice(0, 4), { maxTokens: 2 }));
+    e3.dispose();
+    const e4 = await createEngine({ ...opts, maxSeqLen: 256 });
+    out.lostFresh = (await e4.generate(ids.slice(0, 8), { maxTokens: 6 })).tokens.join() === want.join();
+    e4.dispose();
+    step('device loss');
     out.ok = true;
   } catch (e) { out.ok = false; out.error = String(e && e.message || e); await new Promise((r) => setTimeout(r, 3000)); }
   out.done = true;
@@ -196,6 +211,7 @@ check('forward() completes with finite, non-constant logits', out.forwardFinite 
 check("overflow 'sinks', f32 cache, before an eviction: logits == the default cache's, bit for bit", out.sinkPrefillDiff === 0 && out.sinkStepDiff === 0, `150 prefilled rows: ${out.sinkPrefillDiff ?? '-'} differ, 6 decode steps: ${out.sinkStepDiff ?? '-'} differ`)
 check("overflow 'sinks' runs the default's decode attention form", !!out.sinkForms && out.sinkForms[0] === out.sinkForms[1], JSON.stringify(out.sinkForms ?? null))
 check("overflow 'sinks' past a 68-token window, f32 and q8: 200 tokens, the same twice", out.sinkRollf32 === true && out.sinkRollq8 === true)
+check('device destroyed mid-decode: that turn and the next call reject with DeviceLostError, a fresh engine gives the same tokens', out.lostInflight === 'DeviceLostError' && out.lostAfter === 'DeviceLostError' && out.lostFresh === true, `${out.lostInflight ?? '-'}, ${out.lostAfter ?? '-'}, fresh ${out.lostFresh ?? '-'}`)
 check('GPU device not lost', !out.lost)
 console.log(fail === 0 ? '\nSAFARI GATE PASS' : `\n${fail} CHECK(S) FAILED`)
 process.exit(fail === 0 ? 0 : 1)

@@ -203,11 +203,13 @@ Sizes, timings, the engine-level API and how the output is checked against llama
   [`chat.save()` / `chat.restore()`](docs/chat.md#conversation-snapshots-save--restore) for the version that also keeps the messages.
 - `engine.capabilities` - detected GPU path (`useSubgroups`, `subgroupSize`, adapter info, limits).
 - `engine.lost` - promise that resolves if the GPU device is lost (also via `onDeviceLost` option);
-  create a new engine to recover.
+  after a loss every engine call throws `DeviceLostError`; create a new engine to recover
+  ([device loss](docs/engine.md#when-the-gpu-device-is-lost)).
 - `engine.dispose()` - release GPU resources.
 
-Errors: `WebGPUUnavailableError` (no WebGPU / no adapter) and `GpuOutOfMemoryError` (weight upload or
-KV growth failed) are exported so you can branch on them.
+Errors: `WebGPUUnavailableError` (no WebGPU / no adapter), `GpuOutOfMemoryError` (weight upload or
+KV growth failed) and `DeviceLostError` (the GPU device was lost; calls running at the time and
+every call after it fail with it) are exported so you can branch on them.
 
 ## Browser support
 

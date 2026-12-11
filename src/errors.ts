@@ -17,3 +17,19 @@ export class GpuOutOfMemoryError extends Error {
     super(message)
   }
 }
+
+/** Thrown (or the promise rejects with it) by every engine call after the GPU device was lost
+ *  (driver reset, GPU process crash, the OS reclaiming the GPU), and by calls that were running
+ *  or queued when it happened. The engine cannot be used again: create a new one. `info` holds
+ *  the reason and message the browser gave. An engine released with `dispose()` does not report
+ *  a loss. */
+export class DeviceLostError extends Error {
+  override readonly name = 'DeviceLostError'
+  /** The browser's GPUDeviceLostInfo: `reason` ('unknown', or 'destroyed' when something
+   *  destroyed the device) and `message`. */
+  readonly info: { reason: string; message: string }
+  constructor(info: { reason: string; message: string }) {
+    super(`the GPU device was lost (${info.reason})${info.message ? `: ${info.message}` : ''}; create a new engine`)
+    this.info = { reason: info.reason, message: info.message }
+  }
+}

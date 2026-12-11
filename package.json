@@ -73,6 +73,7 @@
     "test:demo": "npm run build && node scripts/verify-demo.mjs",
     "test:t2": "npm run build && node scripts/verify-t2.mjs",
     "test:vision": "python3 tools/gen-synth-qwen35.py && npm run build && node scripts/verify-vision.mjs",
+    "test:lost": "python3 tools/gen-synth-qwen35.py && npm run build && node scripts/verify-lost.mjs",
     "test:vision:live": "npm run build && node scripts/verify-vision-live.mjs",
     "profile": "node scripts/profile.mjs",
     "bench": "node scripts/benchmark.mjs"

@@ -1,5 +1,5 @@
 export { createEngine } from './engine'
-export { GpuOutOfMemoryError, WebGPUUnavailableError } from './errors'
+export { DeviceLostError, GpuOutOfMemoryError, WebGPUUnavailableError } from './errors'
 export type {
   DeviceLostInfo,
   Engine,

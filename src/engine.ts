@@ -14,7 +14,7 @@
 // src/pipelines.ts, dispatch in src/runtime.ts, the kernel choice per op in src/ops.ts, and
 // the per-architecture layer runners in src/layers/.
 import { deviceRequest, probeAdapter } from './adapter'
-import { GpuOutOfMemoryError, WebGPUUnavailableError } from './errors'
+import { DeviceLostError, GpuOutOfMemoryError, WebGPUUnavailableError } from './errors'
 import { fetchBytes, fetchJson } from './fetch'
 import { createDenseLayer } from './layers/dense'
 import { createHybridLayer, hybridScratchPerTok as hybridScratchBytesPerTok, RECUR_FLUSH } from './layers/hybrid'
@@ -68,10 +68,20 @@ interface RawGenResult {
  *  correctness/benchmark harness. The diagnostics are intentionally not in the public type. */
 interface EngineInternal extends Engine {
   device: GPUDevice
+  /** Throws the engine's DeviceLostError once its device is lost (bitgpu/chat checks it first). */
+  alive(): void
   adapter: GPUAdapter
   /** What bitgpu/vision needs from the engine: the width of an embedding row, and the URL of
    *  the model's vision file when the manifest names one (resolved next to the weights). */
-  visionHost: { hidden: number; mmprojUrl: string | null; ok: boolean }
+  visionHost: {
+    hidden: number
+    mmprojUrl: string | null
+    ok: boolean
+    /** throws the engine's DeviceLostError once the device is lost */
+    alive(): void
+    /** `p`, or the engine's DeviceLostError when the device is lost first (or `p` fails because of it) */
+    guard<R>(p: Promise<R>): Promise<R>
+  }
   /** Raw decode with the per-kernel profiling switch (`full`) and sync depth exposed. */
   profileDecode(ids: number[], nTokens: number, full?: Set<string> | null, syncN?: number): Promise<RawGenResult>
   /** Debug: GPU base + penalized logits + top-K for a prefill, to diff the sampler kernels vs CPU math. */
@@ -110,6 +120,9 @@ const POP_MB_B1 = 8
 const ATT_SHORT_NVIDIA = 1024
 const POP_SELFCHECK_ROWS_COS = 0.9999 // integer prefill vs integer decode steps on the same tokens: the same arithmetic, so 1 up to float summation order
 const POP_SELFCHECK_COS = 0.995 // integer vs float logits at load: 20 dB; measured values are far above, broken kernels far below
+/** How long a call that failed waits for a device loss to be reported before throwing its own
+ *  error (a mapAsync on a lost device can reject before device.lost resolves). Error paths only. */
+const LOST_GRACE_MS = 50
 const TOPK_CHUNK = 128 // logits per thread in the top-K scans (topk_scan): short loops, a GPU thread is slow in series
 // Target GPU time for ONE submission, 0 = no limit. Prefill segments, chained decode steps and
 // prompt-lookup verify rows are all sized against it. __SEG_BUDGET_MS forces it on any browser
@@ -157,6 +170,7 @@ export async function createEngine(options: EngineOptions | string): Promise<Eng
     return await createEngineInner(options, holder)
   } catch (e) {
     holder.cancelData?.() // the weights request starts early (see createEngineInner): stop the download
+    holder.failed = true // the device destroyed here is not a device loss to report
     holder.device?.destroy()
     throw e
   }
@@ -165,6 +179,7 @@ export async function createEngine(options: EngineOptions | string): Promise<Eng
 interface LoadHolder {
   device?: GPUDevice
   cancelData?: () => void
+  failed?: boolean
 }
 async function createEngineInner(options: EngineOptions | string, holder: LoadHolder): Promise<Engine> {
   const opts: EngineOptions = typeof options === 'string' ? { modelUrl: options } : options
@@ -283,9 +298,22 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
 
   // Surface device loss (driver reset, OS reclaim) instead of hanging: consumers get a promise +
   // an optional callback. dispose() also resolves it, with reason 'destroyed' (no callback then).
+  // Any other loss kills the engine: `dead` rejects with a DeviceLostError, which every public
+  // call made afterwards throws, and which the calls running or queued at that moment reject
+  // with (they race it: a mapAsync or onSubmittedWorkDone on a lost device may never settle).
+  // The checks are per call, not per dispatch.
+  let disposed = false
+  let deadErr: DeviceLostError | null = null
+  let markDead: (e: DeviceLostError) => void = () => {}
+  const dead = new Promise<never>((_, reject) => (markDead = reject))
+  dead.catch(() => {}) // observed by the calls that race it
   const lost: Promise<DeviceLostInfo> = device.lost.then((info) => {
     const li = { reason: String(info.reason ?? 'unknown'), message: info.message }
-    if (li.reason !== 'destroyed') opts.onDeviceLost?.(li)
+    if (!disposed && !holder.failed) {
+      deadErr = new DeviceLostError(li)
+      markDead(deadErr)
+      opts.onDeviceLost?.(li)
+    }
     return li
   })
   device.addEventListener('uncapturederror', (ev) => {
@@ -474,12 +502,15 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   const [cosCache, sinCache] = synthRope(A, maxSeqLen, ROPE_D)
 
   cancelRead = loader.cancel
-  const [pipelines] = await Promise.all([
-    pipelinesP,
-    loader
-      .stream(await dataStreamP, (loaded, total) => opts.onProgress?.({ phase: 'weights', loaded, total }))
-      // weights in, pipelines still compiling: say so, instead of leaving the UI at "weights 100%"
-      .then(() => void (compiled || opts.onProgress?.({ phase: 'pipelines' }))),
+  const [pipelines] = await Promise.race([
+    Promise.all([
+      pipelinesP,
+      loader
+        .stream(await dataStreamP, (loaded, total) => opts.onProgress?.({ phase: 'weights', loaded, total }))
+        // weights in, pipelines still compiling: say so, instead of leaving the UI at "weights 100%"
+        .then(() => void (compiled || opts.onProgress?.({ phase: 'pipelines' }))),
+    ]),
+    dead, // a device lost while the weights stream fails the load instead of leaving it waiting
   ])
   const rt = createRuntime(device, pipelines)
   const { upload, flushTransients, arenaFree, poolUse, poolInvalidate, actBuf, setup, run, runN, tsQ, tsResolveBuf, tsReadBuf } = rt
@@ -1163,6 +1194,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
           rbFree.push(rb)
           return { out, max, dt: performance.now() - t2 }
         })
+        toks.catch(() => {}) // a batch still in flight when the device is lost is never awaited: no unhandled rejection
         flights.push({ total0: sched, n: batch, slot0: schedSlot, ck, toks })
         sched += batch
         schedSlot += batch
@@ -2416,16 +2448,29 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   // The engine shares one KV cache, buffer pool, and flag set across calls, so concurrent
   // generate/prefill/forward would corrupt each other. Serialize them: overlapping calls queue
   // instead of interleaving (npm consumers do not all have the app's single-flight worker).
+  // After a device loss a call rejects at once (see `dead`), and a call running or queued races
+  // the loss: whichever settles first, the loss wins once it is known.
   let opChain: Promise<unknown> = Promise.resolve()
   const serialize = <Args extends unknown[], R>(fn: (...args: Args) => Promise<R>): ((...args: Args) => Promise<R>) => {
     return (...args: Args) => {
+      if (deadErr) return Promise.reject(deadErr)
       const run = opChain.then(
         () => fn(...args),
         () => fn(...args), // a failed predecessor must not poison the queue
       )
       opChain = run.catch(() => undefined)
-      return run
+      return guard(run)
     }
+  }
+  const guard = <R>(p: Promise<R>): Promise<R> => Promise.race([p.catch(lostOr), dead])
+  // A call that failed because the device went away can fail before device.lost settles (a
+  // mapAsync rejects first): wait briefly for the loss before reporting the call's own error.
+  const lostOr = async (e: unknown): Promise<never> => {
+    if (!deadErr && !disposed) await Promise.race([lost, new Promise((r) => setTimeout(r, LOST_GRACE_MS))])
+    throw deadErr ?? e
+  }
+  const alive = (): void => {
+    if (deadErr) throw deadErr
   }
 
   // qwen3_5 plain RMSNorm is (1 + weight), but the 1-bit GGUF ships those five norm types
@@ -2439,13 +2484,22 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
     forward: serialize(forward),
     saveCache: serialize(saveCache),
     restoreCache: serialize(restoreCache),
-    resetCache,
+    resetCache: () => {
+      alive()
+      resetCache()
+    },
     capabilities,
     lost,
-    dispose: () => device.destroy(),
+    dispose: () => {
+      disposed = !deadErr // a dispose after a loss changes nothing; before one, the loss it causes is not reported
+      device.destroy()
+    },
     device,
     adapter,
+    alive,
     visionHost: {
+      alive,
+      guard,
       hidden: Hd,
       ok: !!A.hybrid && !roll,
       mmprojUrl: manifest.vision?.mmproj ? new URL(manifest.vision.mmproj, new URL(dataUrl, globalThis.location?.href ?? 'http://localhost/')).href : null,

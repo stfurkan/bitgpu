@@ -266,14 +266,16 @@ export interface EngineOptions {
   /** Called as the model loads. */
   onProgress?: (progress: LoadProgress) => void
   /** Called if the GPU device is lost after creation (driver reset, OS reclaim, tab backgrounding
-   *  on some platforms). The engine is unusable afterward; create a new one to recover. Not called
-   *  for the intentional loss caused by {@link Engine.dispose}. */
+   *  on some platforms). The engine is unusable afterward: every call throws `DeviceLostError`,
+   *  including the calls running at that moment; create a new one to recover. Not called for the
+   *  intentional loss caused by {@link Engine.dispose}. */
   onDeviceLost?: (info: DeviceLostInfo) => void
 }
 
 /** Why the GPU device went away. Mirrors GPUDeviceLostInfo without requiring @webgpu/types. */
 export interface DeviceLostInfo {
-  /** 'destroyed' when {@link Engine.dispose} caused it, otherwise the platform reason ('unknown', ...). */
+  /** 'destroyed' when the device was destroyed ({@link Engine.dispose}, or other code calling
+   *  `destroy()` on it), otherwise the platform reason ('unknown', ...). */
   reason: string
   message: string
 }
@@ -557,7 +559,8 @@ export interface Engine {
   /** Detected GPU capabilities and selected code path. */
   readonly capabilities: EngineCapabilities
   /** Resolves when the GPU device is lost (including via {@link dispose}, with reason 'destroyed').
-   *  After an unexpected loss the engine is dead; create a new one to recover. */
+   *  After an unexpected loss the engine is dead: every call throws `DeviceLostError`; create a
+   *  new one to recover. */
   readonly lost: Promise<DeviceLostInfo>
   /** Release GPU resources. The engine is unusable afterward. */
   dispose(): void

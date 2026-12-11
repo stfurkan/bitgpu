@@ -485,10 +485,18 @@ export async function createChat(engine: Engine, options: ChatOptions): Promise<
   }
 
   // Serialize chat turns: send/stream/prewarm share the committed-transcript bookkeeping, so
-  // overlapping calls queue (the engine additionally serializes its own GPU ops).
+  // overlapping calls queue (the engine additionally serializes its own GPU ops). Once the
+  // engine's GPU device is lost, every call rejects with the engine's DeviceLostError at once
+  // (engines from 0.29 on; a call already running gets it from the engine call it waits on).
   let chain: Promise<unknown> = Promise.resolve()
+  const engineAlive = (): void => (engine as { alive?: () => void }).alive?.()
   const serialize = <Args extends unknown[], R>(fn: (...args: Args) => Promise<R>): ((...args: Args) => Promise<R>) => {
     return (...args: Args) => {
+      try {
+        engineAlive()
+      } catch (e) {
+        return Promise.reject(e)
+      }
       const run = chain.then(
         () => fn(...args),
         () => fn(...args), // a failed predecessor must not poison the queue
@@ -829,6 +837,7 @@ export async function createChat(engine: Engine, options: ChatOptions): Promise<
     reset: (): void => {
       // Synchronous like engine.resetCache(); a turn in flight sees the epoch bump and will not
       // commit, so the next turn starts from the cleared transcript (a clean full prefill).
+      engineAlive()
       resetEpoch++
       dropCache()
     },

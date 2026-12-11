@@ -74,6 +74,51 @@ A progress bar for the download should follow `'weights'` events with byte count
 file filling before the weights started; since 0.29 they are `'aux'` events. A handler that
 switches over `phase` with no default branch now also sees `'aux'`.
 
+### When the GPU device is lost
+
+A browser can take the GPU device away from a page: a driver reset, a crash of the browser's GPU
+process, the system reclaiming the GPU, and on some platforms a tab moved to the background.
+Safari also loses it when one submission runs for about 3 seconds (the engine sizes its work to
+stay well under that, see [WebKit](#webkit)), and it has lost it on very heavy pages: the full
+verify page (`examples/verify.html`) loses the device in its q8 section on Safari 27.2 on an M1,
+since 0.24.1 at least.
+
+After a loss:
+
+- `engine.lost` resolves with `{ reason, message }` from the browser and `onDeviceLost` is called
+  with the same object.
+- Every engine call made afterwards fails with `DeviceLostError`: `generate`, `prefill`,
+  `forward`, `saveCache` and `restoreCache` reject with it, `resetCache` throws it. The same holds
+  for `bitgpu/chat` (`send`, `stream`, `prewarm`, `save`, `restore`, `reset`) and `bitgpu/vision`
+  (`createVision`, `encode`) on that engine. `countTokens` and the tokenizer do not use the GPU
+  and keep working.
+- A call that was running or waiting in the queue when the device went away rejects with
+  `DeviceLostError` as well, instead of waiting for GPU work that will never finish (in Chrome on
+  an M1, within 1-7 ms of the loss in `npm run test:lost`).
+- `err.info` holds the browser's `reason` and `message`.
+
+The engine does not recover by itself. Dispose of it and create a new one; the weights download
+again unless a `fetchStream` / `fetchArrayBuffer` override serves them from a cache. A
+conversation saved with `saveCache` (or `chat.save()`) before the loss restores into the new
+engine.
+
+```ts
+import { createEngine, DeviceLostError } from 'bitgpu'
+
+try {
+  await chat.send(messages)
+} catch (err) {
+  if (!(err instanceof DeviceLostError)) throw err
+  engine.dispose()
+  engine = await createEngine(engineOptions)
+  chat = await createChat(engine, chatOptions)
+}
+```
+
+`dispose()` is not a loss: it resolves `engine.lost` with reason `'destroyed'` without calling
+`onDeviceLost`, and calls made after it fail as they did before (on the destroyed device, not
+with `DeviceLostError`).
+
 ### Rows in place of tokens (`embeds`)
 
 `generate`, `prefill` and `forward` take `embeds: [{ at, rows, grid }]`: `rows`

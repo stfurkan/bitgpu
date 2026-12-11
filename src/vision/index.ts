@@ -65,7 +65,18 @@ export interface Vision {
   dispose(): void
 }
 
-interface Host { device: GPUDevice; visionHost?: { hidden: number; mmprojUrl: string | null; ok: boolean } }
+interface Host {
+  device: GPUDevice
+  visionHost?: {
+    hidden: number
+    mmprojUrl: string | null
+    ok: boolean
+    /** throws the engine's DeviceLostError once its device is lost (engines from 0.29 on) */
+    alive?(): void
+    /** `p`, or that error when the device is lost while `p` runs */
+    guard?<R>(p: Promise<R>): Promise<R>
+  }
+}
 
 export async function createVision(engine: Engine, options: VisionOptions = {}): Promise<Vision> {
   const host = engine as unknown as Host
@@ -73,11 +84,16 @@ export async function createVision(engine: Engine, options: VisionOptions = {}):
   if (!host.visionHost.ok) throw new Error("bitgpu/vision: image input needs a Qwen3.5 (hybrid) model and overflow: 'error'")
   const url = options.mmprojUrl ?? host.visionHost.mmprojUrl
   if (!url) throw new Error('bitgpu/vision: the model manifest names no vision file; pass mmprojUrl')
-  const W = await loadMmproj(host.device, url, { fetchStream: options.fetchStream, onProgress: options.onProgress, signal: options.signal })
+  // The engine's device-loss rule (DeviceLostError) covers the vision calls too: refused once the
+  // device is lost, and rejected with it when the loss happens while they run.
+  const vh = host.visionHost
+  vh.alive?.()
+  const guard = <R>(p: Promise<R>): Promise<R> => (vh.guard ? vh.guard(p) : p)
+  const W = await guard(loadMmproj(host.device, url, { fetchStream: options.fetchStream, onProgress: options.onProgress, signal: options.signal }))
   let enc
   try {
-    if (W.cfg.proj !== host.visionHost.hidden) throw new Error(`bitgpu/vision: the vision file projects to ${W.cfg.proj} values per token but the model reads ${host.visionHost.hidden}: it belongs to another model size`)
-    enc = await createEncoder(host.device, W)
+    if (W.cfg.proj !== vh.hidden) throw new Error(`bitgpu/vision: the vision file projects to ${W.cfg.proj} values per token but the model reads ${vh.hidden}: it belongs to another model size`)
+    enc = await guard(createEncoder(host.device, W))
   } catch (e) {
     W.destroy()
     throw e
@@ -92,6 +108,11 @@ export async function createVision(engine: Engine, options: VisionOptions = {}):
   let chain: Promise<unknown> = Promise.resolve()
   let dead = false
   const encode = (image: ImageSource, o?: { minTokens?: number; maxTokens?: number; signal?: AbortSignal }): Promise<ImageEmbeds> => {
+    try {
+      vh.alive?.()
+    } catch (e) {
+      return Promise.reject(e)
+    }
     const job = chain.then(async () => {
       if (dead) throw new Error('bitgpu/vision: encode after dispose')
       const t0 = performance.now()
@@ -104,7 +125,7 @@ export async function createVision(engine: Engine, options: VisionOptions = {}):
       return { rows: r.rows, grid: r.grid, tokens: p.tokens, width: p.width, height: p.height, ms: performance.now() - t0, stats: r.stats }
     })
     chain = job.catch(() => undefined)
-    return job
+    return guard(job)
   }
   return {
     encode,
