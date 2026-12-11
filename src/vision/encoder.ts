@@ -11,16 +11,16 @@
 // Kernels: the Q8_0 matrices go through the tiled vit_lintq16 (integer codes as f16 in workgroup
 // memory; needs shader-f16 on the device) or vit_lintq, the F16 matrices (the 9B / 27B towers'
 // `ffn_down`) through vit_lintq's F16 form, the F32 patch embedding through vit_linear; all give
-// vit_linear's bits. The attention is the one-pass vit_flash.
+// vit_linear's bits. In Firefox every matrix goes through vit_linear (faster there). The
+// attention is the one-pass vit_flash.
 import type { Lin, Norm, VisionWeights } from './mmproj'
 import { patchOrder, patchify, resizePositions, type Rgb } from './preprocess'
 import { VISION_SHADERS } from './shaders.generated'
 
 // (not imported from the engine's runtime module: the two entries share no engine code)
-const isWebKit = (): boolean => {
-  const ua = typeof navigator !== 'undefined' ? (navigator.userAgent ?? '') : ''
-  return /AppleWebKit/.test(ua) && !/Chrome|Chromium|Edg\//.test(ua)
-}
+const userAgent = (): string => (typeof navigator !== 'undefined' ? (navigator.userAgent ?? '') : '')
+const isWebKit = (): boolean => /AppleWebKit/.test(userAgent()) && !/Chrome|Chromium|Edg\//.test(userAgent())
+const isGecko = (): boolean => /\bFirefox\//.test(userAgent())
 const S_ = 0x80 /* STORAGE */, CD = 0x8 /* COPY_DST */, CS = 0x4 /* COPY_SRC */
 const ROWS = 512 // rows per block of a row-local stage: the scratch buffers hold this many
 const QR = 64 // blocks are cut at multiples of this many rows: the tile height of vit_lintq and vit_flash
@@ -53,14 +53,16 @@ export async function createEncoder(device: GPUDevice, W: VisionWeights): Promis
     return p
   }
   // The engine asks for shader-f16 wherever the adapter has it; a device made without it gets
-  // the f32 form of the tiled kernel (same bits).
-  const tiled = device.features.has('shader-f16' as GPUFeatureName) ? 'vit_lintq16' : 'vit_lintq'
+  // the f32 form of the tiled kernel (same bits). Firefox keeps vit_linear (same bits): it runs
+  // the tiled kernels slower (Firefox 162, M1, 2B tower, 300 tokens: vit_lintq16 4.7 s, vit_lintq
+  // 5.4 s, vit_linear 3.0 s; Chrome 159: 1.2, 1.4 and 2.2 s).
+  const tiled = isGecko() ? 'vit_linear' : device.features.has('shader-f16' as GPUFeatureName) ? 'vit_lintq16' : 'vit_lintq'
   const D4 = D / 4
   const flashConsts = { D4, NT: Math.max(128, 8 * D4) }
   // (the F16 form always holds f32 values: an f16 copy could differ for values f16 cannot hold
   // exactly once converted, and the bits must be vit_linear's)
   const tiledPipe = (kind: string, fmt: number): Promise<GPUComputePipeline> => (fmt === 1 ? pipe('vit_lintq', { FMT: 1 }) : pipe(kind))
-  const [pNorm, pSplit, pFlash, ...pLinList] = await Promise.all([pipe('vit_norm'), pipe('vit_split'), pipe('vit_flash', flashConsts), ...[...fmts].map((f) => pipe('vit_linear', { FMT: f })), ...all.filter(tileable).map((L) => tiledPipe(tiled, L.fmt))])
+  const [pNorm, pSplit, pFlash, ...pLinList] = await Promise.all([pipe('vit_norm'), pipe('vit_split'), pipe('vit_flash', flashConsts), ...[...fmts].map((f) => pipe('vit_linear', { FMT: f })), ...(tiled === 'vit_linear' ? [] : all.filter(tileable).map((L) => tiledPipe(tiled, L.fmt)))])
   const pLin = new Map([...fmts].map((f, i) => [f, pLinList[i]]))
 
   // test hooks: __VIT_BUDGET_MS the time budget, __VIT_LOG receives every submission's ms,

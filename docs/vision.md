@@ -108,9 +108,11 @@ interleaved best of three after a cool-down). Before its 4304-wide `ffn_up` and 
 `ffn_down` went through the tiled kernel as well it took 2.6 s and 5.6 s, with the same bits.
 
 Safari 27.2 has not been timed with these kernels yet; with 0.28's it took about Chrome's time
-(2.6 s at 300 tokens, 48 s at 2,040). Firefox 162 on the same Mac takes 4.5-5.1 s at 300 tokens
+(2.6 s at 300 tokens, 48 s at 2,040). Firefox 162 on the same Mac takes 2.8 s at 300 tokens
 (Chrome 1.2 s in the same session; [Firefox](engine.md#firefox)), with the same rows to within
-4.6e-6 of numpy on the 48-token check picture.
+4.6e-6 of numpy on the 48-token check picture. There every matrix goes through the untiled
+kernel (same bits): Firefox runs the tiled ones slower (2B tower, 300 tokens: 4.7 s with them,
+3.0 s without; Chrome 1.2 s and 2.2 s).
 
 The linear layers grow with the token count and attention with its square, which is what
 makes the top of the range slow: a phone photo at the default ceiling (2,067 tokens) takes
