@@ -30,6 +30,7 @@ jobs:
       # explicit build: --ignore-scripts skips the `prepare` build that npm ci used to run
       - run: npm run build
       - run: npm run check:publish
+      - run: npm run check:bundle
       # The full GPU bit-exactness gate (npm run verify:headless) needs the multi-GB model
       # weights: it runs on demand and before every release (model-gate.yml), not on every
       # push. The weight-free GPU gates run in CI below (gpu-smoke). The real-Safari gate (npm run test:safari) is local
@@ -41,12 +42,14 @@ jobs:
   gpu-smoke:
     # Real-WebGPU smoke on the hosted Apple silicon runners: the macOS VMs expose Metal,
     # and the preinstalled Chrome runs headless WebGPU with --use-angle=metal. Runs the
-    # four gates that need no staged weights: per-kernel bit-exactness against the numpy
+    # five gates that need no staged weights: per-kernel bit-exactness against the numpy
     # oracle (test:kernels), the synthetic-model end-to-end engine gate (test:hybrid),
     # which also exercises snapshot save/restore on a real device, and the image-input gate
     # (test:vision: a synthetic vision file against numpy and Pillow, and the check that the
-    # engine bundle holds no vision code), and the device-loss gate (test:lost: DeviceLostError
-    # for calls running and made after a destroyed device). If this job ever fails
+    # engine bundle holds no vision code), the device-loss gate (test:lost: DeviceLostError
+    # for calls running and made after a destroyed device), and the model-cache gate
+    # (test:cache: OPFS and Cache Storage in a page and a worker, isolated or not, which
+    # needs no GPU, then engine loads through the cache on the synthetic model). If this job ever fails
     # at the adapter probe rather than a numeric check, suspect the runner image lost
     # WebGPU support, not a kernel regression.
     runs-on: macos-latest
@@ -68,3 +71,4 @@ jobs:
       - run: npm run test:hybrid
       - run: npm run test:vision
       - run: npm run test:lost
+      - run: npm run test:cache

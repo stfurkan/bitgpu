@@ -35,7 +35,7 @@ permissions: {}
 
 jobs:
   gpu-smoke:
-    # Same three weight-free gates as CI's gpu-smoke job (see ci.yml), repeated here so a tag
+    # Same weight-free gates as CI's gpu-smoke job (see ci.yml), repeated here so a tag
     # cannot publish unless they pass on the exact commit being released.
     runs-on: macos-latest
     timeout-minutes: 15
@@ -58,6 +58,7 @@ jobs:
       - run: npm run test:hybrid
       - run: npm run test:vision
       - run: npm run test:lost
+      - run: npm run test:cache
 
   model-gate:
     # The full gate on every model, on the exact commit being released.
@@ -89,6 +90,8 @@ jobs:
       - run: npm run test:gguf
       - run: npm run test:unpack
       - run: npm run test:fetch
+      # What each built entry may contain and import (no engine code in bitgpu/cache, ...).
+      - run: npm run build && npm run check:bundle
       - name: Tag must match package.json version
         if: github.event_name == 'push'
         run: |
