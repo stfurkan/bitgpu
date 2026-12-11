@@ -267,10 +267,10 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   const useSG = hasSG && sgMin === sgMax && (sgMax === 16 || sgMax === 32 || sgMax === 64) && A.head_dim % sgMax === 0 && !forceNoSG
   // f16 KV STORAGE (math stays f32; one rounding at cache-write). 'f16' silently falls back to
   // f32 where shader-f16 is missing, so callers can request it unconditionally.
-  // The hybrid full-attention layers read the KV cache through their own online-softmax kernel:
-  // q8 has a dedicated dequant variant (attention_online_cache_kv8), so 'q8' works for qwen3_5 too
-  // (only the 16 full-attention layers hold KV - see kvLayers); f16 storage there is not yet wired,
-  // so 'f16' still falls back to f32 for the hybrid (use 'q8' for a quantized hybrid cache).
+  // On the hybrid only the full-attention layers hold KV (see kvLayers); they read it through
+  // the same decode attention kernels as the dense models (attn1, q8 forms included), so 'q8'
+  // works there. f16 storage is not enabled for the hybrid (no gate covers it), so 'f16' falls
+  // back to f32 on it (use 'q8' for a quantized hybrid cache).
   const kv16 = opts.kvCache === 'f16' && !A.hybrid && adapter.features.has('shader-f16' as GPUFeatureName)
   // q8: packed snorm8 K/V with one f32 scale per 32-element block (q8_0-style). Pure core WGSL
   // (pack4x8snorm), so unlike f16 it needs no adapter feature - available everywhere.

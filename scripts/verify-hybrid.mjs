@@ -130,7 +130,7 @@ try {
         let am = 0; for (let j = 1; j < Vv; j++) if (last[j] > last[am]) am = j
         growRef.push(am); gseq.push(am)
       }
-      // q8 KV cache for the 16 full-attention layers: the q8 dequant read (attention_online_cache_kv8)
+      // q8 KV cache for the full-attention layers: the q8 dequant read (the attn1 kernels' _kv8 forms)
       // must round-trip what copy_kv8 wrote - q8 must actually engage (not silently fall back to f32),
       // decode must still equal teacher-forced greedy, and logits stay close to f32 (one snorm8 rounding).
       const eq8 = await createEngine({ modelUrl: `${base}/examples/model-synth-qwen35`, kvCache: 'q8' })
