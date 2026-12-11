@@ -116,7 +116,10 @@ const xsrv = await serveRepo({ cors: true, range: true, routes: { '/t/': testFil
 const nsrv = await serveRepo({ cors: false, range: true, routes: { '/t/': testFiles('n') }, onRequest: counter('n') })
 const serveMain = (isolate) => serveRepo({
   pages: { '/': blankPage('cache gate'), '/__worker.js': { type: 'text/javascript', body: WORKER } },
-  routes: { '/t/': testFiles('main'), '/__counts': countRoute },
+  routes: {
+    '/t/': testFiles('main'),
+    '/__counts': countRoute,
+  },
   range: true, isolate, onRequest: counter('main'),
 })
 
@@ -304,6 +307,32 @@ async function battery(a) {
       if (B === 'opfs') {
         const left = (await names(await nsDir())).filter((x) => x.startsWith(key))
         check('after the tampering one meta and one data file remain for the URL', left.length === 2, left.join(', '))
+        // a meta record that names another file: another key's data (same length claimed), a
+        // path out of the directory, a name of the wrong shape; and a fractional byte count
+        const other = u('c.bin')
+        await cache.fetchArrayBuffer(other)
+        const d = await nsDir()
+        const okey = await keyOf(other)
+        const ometa = JSON.parse(await (await (await d.getFileHandle(`${okey}.json`)).getFile()).text())
+        const rewrite = async (f) => {
+          const meta = JSON.parse(await (await (await d.getFileHandle(`${key}.json`)).getFile()).text())
+          const w = await (await d.getFileHandle(`${key}.json`)).createWritable?.()
+          const text = JSON.stringify(f(meta))
+          if (w) { await w.write(text); await w.close() } else { const h = await (await d.getFileHandle(`${key}.json`)).createSyncAccessHandle(); h.truncate(0); h.write(new TextEncoder().encode(text), { at: 0 }); h.flush(); h.close() }
+        }
+        for (const [what, f] of [
+          ["another key's data file", (m) => ({ ...m, file: ometa.file, bytes: ometa.bytes })],
+          ['a path out of the directory', (m) => ({ ...m, file: `../${m.file}` })],
+          ['a name with this key but not <key>-<12 hex>.bin', (m) => ({ ...m, file: `${key}-zzzzzzzzzzzz.bin` })],
+          ['a fractional byte count', (m) => ({ ...m, bytes: m.bytes + 0.5 })],
+        ]) {
+          await cache.fetchArrayBuffer(url)
+          await rewrite(f)
+          const has = await cache.has(url)
+          const [b, n] = await nreq(async () => new Uint8Array(await cache.fetchArrayBuffer(url)))
+          const otherOk = (await cache.has(other)) && (await sha(new Uint8Array(await cache.fetchArrayBuffer(other)))) === a.expect['c.bin'].sha
+          check(`a meta record naming ${what} counts as absent: removed, fetched again, right bytes; the other entry intact`, !has && n === 1 && (await sha(b)) === a.expect['a.bin'].sha && (await cache.has(url)) && otherOk, `has ${has}, ${n} request(s), other ${otherOk}`)
+        }
       }
     }
 

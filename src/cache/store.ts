@@ -55,7 +55,7 @@ const enc = new TextEncoder()
 const rand = (): string => Array.from(crypto.getRandomValues(new Uint8Array(6)), (b) => b.toString(16).padStart(2, '0')).join('')
 const isMeta = (m: unknown): m is Meta => {
   const r = m as Record<string, unknown> | null
-  return !!r && r.v === 1 && typeof r.url === 'string' && typeof r.bytes === 'number' && r.bytes >= 0 && typeof r.storedAt === 'number'
+  return !!r && r.v === 1 && typeof r.url === 'string' && Number.isSafeInteger(r.bytes) && (r.bytes as number) >= 0 && typeof r.storedAt === 'number'
 }
 const quota = (): DOMException => new DOMException('the storage quota was exceeded while writing', 'QuotaExceededError')
 // The DOM typings of the bundled TypeScript take ArrayBuffer-backed views only.
@@ -126,7 +126,9 @@ export async function openOpfs(ns: string): Promise<Store> {
     }
     try {
       const m = JSON.parse(text) as unknown
-      return isMeta(m) && typeof m.file === 'string' ? m : 'bad'
+      // the data file must be this key's own `<key>-<12 hex>.bin`: a record naming anything else
+      // (another key's file, a path) is treated as absent and removed
+      return isMeta(m) && typeof m.file === 'string' && m.file.length === key.length + 17 && m.file.startsWith(`${key}-`) && /^-[0-9a-f]{12}\.bin$/.test(m.file.slice(key.length)) ? m : 'bad'
     } catch {
       return 'bad'
     }

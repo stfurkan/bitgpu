@@ -93,7 +93,9 @@ it.
 
 An entry is served only when its data is there and has exactly the byte length its meta records;
 anything else found for a URL (a data file without a meta record, a meta record without data or
-with another length, a meta record that does not parse) is deleted and the URL is fetched again.
+with another length, a meta record that does not parse, records a byte count that is not a
+whole number, or names any data file but the URL's own `<key>-<12 hex digits>.bin`) is deleted
+and the URL is fetched again; another URL's entry is never touched.
 If a stored file turns out shorter or longer while it is read (changed behind the cache's back),
 that read fails, the entry is removed, and the next read fetches it again.
 
