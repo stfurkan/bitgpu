@@ -387,6 +387,24 @@ await (async () => {
     const [r, ms] = timed(() => outcome(buf))
     check(`${name}: a clear error before any allocation`, /cannot fit in a GGUF header/.test(r) && ms < 50, `${r} (${ms.toFixed(1)} ms)`)
   }
+  // arrays of arrays: 4 levels read, a fifth (or a hostile million-deep chain) refused at once
+  const nest = (levels: number): number[] => {
+    const out: number[] = [...str('k'), ...le(9n, 4)]
+    for (let i = 1; i < levels; i++) out.push(...le(9n, 4), ...le(1n, 8)) // element type array, one element
+    out.push(...le(4n, 4), ...le(1n, 8), ...le(7n, 4)) // innermost: one u32
+    return out
+  }
+  const n4 = (() => { try { return JSON.stringify(parseHeader(hdr(0n, 1n, nest(4))).meta.k) } catch (e) { return (e as Error).message } })()
+  check('arrays nested 4 deep are read', n4 === '[[[[7]]]]', n4)
+  check('arrays nested 5 deep are refused with a clear error', /arrays nested more than 4 deep/.test(outcome(hdr(0n, 1n, nest(5)))))
+  const deepChain: number[] = [...str('k'), ...le(9n, 4)]
+  for (let i = 0; i < 1_000_000; i++) deepChain.push(9, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0)
+  const head = new Uint8Array(hdr(0n, 1n, [], 0))
+  const chain = new Uint8Array(head.length + deepChain.length)
+  chain.set(head)
+  chain.set(deepChain, head.length)
+  const [dc, msDc] = timed(() => outcome(chain.buffer as ArrayBuffer))
+  check('a million-deep chain of arrays: the same error, no stack overflow', /arrays nested more than 4 deep/.test(dc) && msDc < 200, `${dc.slice(0, 60)} (${msDc.toFixed(1)} ms)`)
   const [mid, msMid] = timed(() => outcome(hdr(0n, 1n, [...str('k'), ...le(9n, 4), ...le(0n, 4), ...le(1000000n, 8)])))
   check('an array longer than the prefix asks for more bytes (OutOfData), at once', mid === 'OutOfData' && msMid < 50, `${mid} (${msMid.toFixed(1)} ms)`)
   check('fromGgufBytes reports such a buffer as ending inside the header', (() => { try { fromGgufBytes(hdr(0n, 1n, [...str('k'), ...le(9n, 4), ...le(0n, 4), ...le(1000000n, 8)]), 'x.gguf'); return false } catch (e) { return /ends inside the GGUF header/.test(String(e)) } })())

@@ -24,6 +24,8 @@ export interface Header {
 const MAX_HEADER_BYTES = 2 ** 31
 /** Largest general.alignment accepted (llama.cpp writes 32; no writer uses more than a few KiB). */
 const MAX_ALIGNMENT = 1 << 20
+/** Deepest array-of-arrays nesting read (real files use 1). */
+const MAX_DEPTH = 4
 
 /** general.alignment of a parsed header: 32 when absent, else a positive integer up to 1 MiB
  *  (anything else throws: a zero, negative, fractional or huge alignment would misplace every
@@ -78,6 +80,10 @@ export function parseHeader(buf: ArrayBuffer): Header {
     pos += n
     return s
   }
+  // an array of arrays recurses once per level (12 bytes a level), so a hostile prefix could
+  // nest deep enough to overflow the stack: real files nest one level at most (arrays of
+  // scalars or strings), 4 levels are allowed
+  let depth = 0
   const value = (t: number): unknown => {
     switch (t) {
       case 0: need(1); return u8[pos++]
@@ -93,8 +99,10 @@ export function parseHeader(buf: ArrayBuffer): Header {
         const et = u32()
         const n = u64('array length')
         room(n, MIN_BYTES[et] ?? 1, 'array length')
+        if (++depth > MAX_DEPTH) throw new Error(`bitgpu/gguf: arrays nested more than ${MAX_DEPTH} deep (corrupt or hostile file)`)
         const out = new Array(n)
         for (let i = 0; i < n; i++) out[i] = value(et)
+        depth--
         return out
       }
       case 10: return u64('u64 value')
