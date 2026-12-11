@@ -15,6 +15,9 @@ npm run test:gguf     # bitgpu/gguf: the header parser and the manifests it buil
 npm run test:unpack   # the stream transforms that unpack GGUF weight blocks (Q1_0, Q2_0, PQ2_0, PTQ1_0, BF16)
 npm run test:fetch    # the network reads (src/fetch.ts) against a mocked fetch: load progress phases,
                       # HTTP errors, abort, Range reads
+npm run test:models   # bitgpu/models: the preset table, preset() and the helpers, pinned URLs, the GPU figures against
+                      # the engine's sizing code, and that the generated file is what its inputs give
+npm run gen:presets   # regenerate bitgpu/models' table (below); -- --offline / --check / --verify-remote
 npm run check:publish # publint + are-the-types-wrong
 npm run check:bundle  # what each built entry may contain and import (no engine code in bitgpu/cache, no
                       # cache or preset code in bitgpu, ...): scripts/check-bundle.mjs, a table per dist file
@@ -77,6 +80,10 @@ npm run test:cache                           # bitgpu/cache (also in CI): the st
                                              #   vision, gguf and chat entries loading through it (synthetic model, and the
                                              #   1.7B when staged). --storage-only / --engine-only; --measure times the 1.7B's
                                              #   weights with and without it. BROWSER=firefox / safari as below
+npm run test:models:browser                  # bitgpu/models in Chrome: the 1.7B loaded purely from its preset (the page's fetch
+                                             #   sends the jsDelivr and Hub URLs to models/ and the staged files), and every
+                                             #   staged model's gpuBytes / kvBytesPerToken / largestBufferBytes against the
+                                             #   buffers a real load creates
 node scripts/probe-opfs.mjs                  # what a browser offers for storing files (OPFS, createWritable, sync access
                                              #   handles, Cache Storage, Web Locks), page and worker, isolated or not
 npm run test:lost                            # device loss, no weights needed (also in CI): the device destroyed at rest and
@@ -190,13 +197,36 @@ To add fixtures for another model, run
 `tools/reference.py --dump test-fixtures/forward-<tag>` on the converted work dir and record the
 engine's greedy continuation as `known_good` in that set's `params.json`.
 
+## Presets (`bitgpu/models`)
+
+`src/models/presets.generated.ts` and the presets table in `docs/models.md` are written by
+`scripts/gen-presets.ts` from the committed manifests and aux files, `scripts/presets/source.json`
+(names, repos, memory guides, sampling sets; edit this to add a model) and
+`scripts/presets/hub.json` (the Hub commit each preset pins and the file sizes there):
+
+```sh
+npm run gen:presets                     # refresh: the Hugging Face API's current commit and sizes for every repo
+                                        #   (public GETs, no token), then hub.json, the table and the docs table;
+                                        #   fails without writing anything when the API cannot be reached
+npm run gen:presets -- --offline        # rewrite the table and the docs table from the committed hub.json (no network)
+npm run gen:presets -- --check          # offline: the committed files are what the inputs give (CI, release)
+npm run gen:presets -- --verify-remote  # every pinned URL answers with its recorded size (1-byte Range requests), every
+                                        #   pinned weights file's GGUF header builds the committed manifest and aux
+                                        #   file (a few MB of Range requests each), and whether main has moved
+```
+
+A refresh moves the pins to the repos' current commits: run `--verify-remote` after it, and
+`npm run test:models:browser` when a manifest changed.
+
 ## Releasing
 
 Publishing runs through GitHub Actions with npm trusted publishing (OIDC + provenance, no token).
 After `npm run test:safari` passes locally (and `npm run test:27b` when the hybrid path changed): bump `version` in package.json
 and the version pinned in the URLs of `README.md`, `models/README.md`, `examples/chat.html` and
-`examples/worker.js` (the release workflow refuses to publish if any of them names another
-version), commit, then
+`examples/worker.js`, run `npm run gen:presets -- --offline` (the presets name the manifests at
+the new tag; the release workflow refuses to publish if any of these files, or
+`src/models/presets.generated.ts`, names another version, or if `gen:presets -- --check` fails),
+commit, then
 
 ```sh
 git tag v0.1.1 && git push origin main v0.1.1
@@ -209,7 +239,7 @@ The release workflow then runs four jobs, each holding only the permission it ne
 2. `model-gate` - the full model gate on every model (the `Model gate` workflow above), on the
    tagged commit. If one job flakes, "Re-run failed jobs" repeats only that one.
 3. `publish` - re-runs the CPU checks and the bundle check, verifies the tag matches the package
-   version and the pinned URLs name it, and publishes. It waits for `gpu-smoke`, `model-gate` and a reviewer's approval on the
+   version, the pinned URLs name it and the presets match their inputs, and publishes. It waits for `gpu-smoke`, `model-gate` and a reviewer's approval on the
    `npm-release` environment (Actions tab -> the run -> Review deployments).
 4. `github-release` - creates the matching GitHub Release.
 

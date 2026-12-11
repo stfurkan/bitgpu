@@ -50,6 +50,10 @@
     "./cache": {
       "types": "./dist/cache.d.ts",
       "default": "./dist/cache.js"
+    },
+    "./models": {
+      "types": "./dist/models.d.ts",
+      "default": "./dist/models.js"
     }
   },
   "scripts": {
@@ -83,7 +87,10 @@
     "profile": "node scripts/profile.mjs",
     "bench": "node scripts/benchmark.mjs",
     "check:bundle": "node scripts/check-bundle.mjs",
-    "test:cache": "python3 tools/gen-synth-qwen35.py && npm run build && node scripts/verify-cache.mjs"
+    "test:cache": "python3 tools/gen-synth-qwen35.py && npm run build && node scripts/verify-cache.mjs",
+    "gen:presets": "tsx scripts/gen-presets.ts",
+    "test:models": "tsx scripts/verify-models.ts",
+    "test:models:browser": "npm run build && node scripts/verify-models-browser.mjs"
   },
   "devDependencies": {
     "@arethetypeswrong/cli": "0.18.5",

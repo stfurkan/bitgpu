@@ -22,6 +22,7 @@ const RULES = [
   { file: 'gguf.js', forbid: [...ENGINE, ...VISION, ...CACHE, ...PRESETS], imports: ['fetch-', 'gguf-header-'], maxBytes: null },
   { file: 'vision.js', forbid: [...CACHE, ...PRESETS], imports: ['fetch-', 'gguf-header-'], maxBytes: null },
   { file: 'cache.js', forbid: [...ENGINE, ...VISION, ...PRESETS], imports: ['fetch-'], maxBytes: null },
+  { file: 'models.js', forbid: [...ENGINE, ...VISION, ...CACHE, 'fetch('], imports: [], maxBytes: null },
   { file: 'fetch-', forbid: [...ENGINE, ...VISION, ...CACHE, ...PRESETS], imports: [], maxBytes: null },
   { file: 'gguf-header-', forbid: [...ENGINE, ...VISION, ...CACHE, ...PRESETS], imports: [], maxBytes: null },
 ]
