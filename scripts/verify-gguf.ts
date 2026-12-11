@@ -182,6 +182,8 @@ interface SynthOpts {
   legacy42?: boolean
   /** edit the tensor list before it is written */
   tweak?: (tn: Array<{ n: string; d: number[]; t: number }>) => void
+  /** extra metadata: [key, GGUF value type (4 u32, 5 i32, 6 f32, 8 string), value] */
+  meta?: Array<[string, 4 | 5 | 6 | 8, number | string]>
 }
 function synthQwen35(o: SynthOpts): ArrayBuffer {
   const enc = new TextEncoder()
@@ -210,6 +212,12 @@ function synthQwen35(o: SynthOpts): ArrayBuffer {
   kF32('qwen35.attention.layer_norm_rms_epsilon', 1e-6); kU32('qwen35.context_length', 262144)
   kU32('tokenizer.ggml.eos_token_id', 42)
   if (nextn) kU32('qwen35.nextn_predict_layers', nextn)
+  for (const [k, t, v] of o.meta ?? []) {
+    if (t === 4) kU32(k, v as number)
+    else if (t === 5) kv.push(() => { str(k); u32(5); u32((v as number) >>> 0) })
+    else if (t === 6) kF32(k, v as number)
+    else kStr(k, v as string)
+  }
   const F32T = 0, Q = o.pack, AB = o.ab ?? o.pack
   const tn: Array<{ n: string; d: number[]; t: number }> = [{ n: 'token_embd.weight', d: [256, 256], t: Q }, { n: 'output_norm.weight', d: [256], t: F32T }]
   if (!tied) tn.push({ n: 'output.weight', d: [256, 256], t: Q })
@@ -348,6 +356,63 @@ console.log('hybrid qwen35 parse, Ternary-Bonsai-2 layout (synthetic headers)...
   check('rejects mixed packings', rejects({ pack: 142, ab: 0, tweak: (tn) => { tn.find((t) => t.n === 'blk.0.ffn_up.weight')!.t = 42 } }, 'mixed weight packings'))
   check('rejects an unknown tensor type', rejects({ pack: 142, ab: 0, tweak: (tn) => { tn.find((t) => t.n === 'blk.0.ffn_up.weight')!.t = 12 } }, 'got type 12'))
 }
+
+// ── 5. Hostile headers: counts, prototype keys, alignment ──
+console.log('hostile headers...')
+await (async () => {
+  const { parseHeader, OutOfData } = await import('../src/gguf-header')
+  const enc = new TextEncoder()
+  /** a GGUF v3 prefix: the counts as given, then `body` bytes, then `pad` zero bytes */
+  const hdr = (nTensors: bigint, nKv: bigint, body: number[] = [], pad = 64): ArrayBuffer => {
+    const b: number[] = [...enc.encode('GGUF'), 3, 0, 0, 0]
+    const u64 = (v: bigint): void => { for (let i = 0; i < 8; i++) b.push(Number((v >> BigInt(8 * i)) & 0xffn)) }
+    u64(nTensors); u64(nKv)
+    return new Uint8Array([...b, ...body, ...new Array(pad).fill(0)]).buffer as ArrayBuffer
+  }
+  const le = (v: bigint, n: number): number[] => Array.from({ length: n }, (_, i) => Number((v >> BigInt(8 * i)) & 0xffn))
+  const str = (x: string): number[] => [...le(BigInt(enc.encode(x).length), 8), ...enc.encode(x)]
+  const outcome = (buf: ArrayBuffer): string => {
+    try { parseHeader(buf); return 'parsed' } catch (e) { return e instanceof OutOfData ? 'OutOfData' : (e as Error).message }
+  }
+  const timed = (f: () => string): [string, number] => { const t0 = performance.now(); const r = f(); return [r, performance.now() - t0] }
+  const big = 2n ** 40n
+  for (const [name, buf] of [
+    ['kv count 2^40', hdr(0n, big)],
+    ['tensor count 2^40', hdr(big, 0n)],
+    ['array length 2^40 (u8 elements)', hdr(0n, 1n, [...str('k'), ...le(9n, 4), ...le(0n, 4), ...le(big, 8)])],
+    ['array length 2^29 of strings (8 bytes each at least)', hdr(0n, 1n, [...str('k'), ...le(9n, 4), ...le(8n, 4), ...le(2n ** 29n, 8)])],
+    ['string length 2^40', hdr(0n, 1n, [...le(big, 8)])],
+    ['tensor dimension count 2^32 - 1', hdr(1n, 0n, [...str('t'), ...le(0xffffffffn, 4)])],
+  ] as const) {
+    const [r, ms] = timed(() => outcome(buf))
+    check(`${name}: a clear error before any allocation`, /cannot fit in a GGUF header/.test(r) && ms < 50, `${r} (${ms.toFixed(1)} ms)`)
+  }
+  const [mid, msMid] = timed(() => outcome(hdr(0n, 1n, [...str('k'), ...le(9n, 4), ...le(0n, 4), ...le(1000000n, 8)])))
+  check('an array longer than the prefix asks for more bytes (OutOfData), at once', mid === 'OutOfData' && msMid < 50, `${mid} (${msMid.toFixed(1)} ms)`)
+  check('fromGgufBytes reports such a buffer as ending inside the header', (() => { try { fromGgufBytes(hdr(0n, 1n, [...str('k'), ...le(9n, 4), ...le(0n, 4), ...le(1000000n, 8)]), 'x.gguf'); return false } catch (e) { return /ends inside the GGUF header/.test(String(e)) } })())
+  // prototype keys are ordinary keys
+  const proto = hdr(2n, 2n, [
+    ...str('__proto__'), ...le(8n, 4), ...str('polluted'),
+    ...str('constructor'), ...le(4n, 4), ...le(7n, 4),
+    ...str('__proto__'), ...le(1n, 4), ...le(4n, 8), ...le(0n, 4), ...le(0n, 8),
+    ...str('toString'), ...le(1n, 4), ...le(8n, 8), ...le(0n, 4), ...le(32n, 8),
+  ])
+  const h = parseHeader(proto)
+  check('a "__proto__" key is an own metadata value, the prototype untouched', Object.getPrototypeOf(h.meta) === null && Object.hasOwn(h.meta, '__proto__') && h.meta['__proto__'] === 'polluted' && h.meta['constructor'] === 7 && ({} as Record<string, unknown>).polluted === undefined && Object.getPrototypeOf({}) === Object.prototype)
+  check('tensors named "__proto__" and "toString" are own entries; no inherited name resolves', Object.getPrototypeOf(h.tensors) === null && h.tensors['__proto__']?.dims[0] === 4 && h.tensors['toString']?.off === 32 && h.tensors['constructor'] === undefined && Object.keys(h.tensors).join() === '__proto__,toString')
+  check('null-prototype metadata still serializes and spreads', JSON.stringify(h.meta) === '{"__proto__":"polluted","constructor":7}' && Object.keys({ ...h.tensors }).length === 2)
+  const withProto = fromGgufBytes(synthQwen35({ pack: 142, ab: 0, meta: [['__proto__', 8, 'x'], ['constructor', 4, 1], ['toString', 8, 'y']] }), 'x.gguf')
+  // the same header with keys of the same lengths (so the data offsets match)
+  const plain = fromGgufBytes(synthQwen35({ pack: 142, ab: 0, meta: [['x_proto__', 8, 'x'], ['xonstructor', 4, 1], ['xoString', 8, 'y']] }), 'x.gguf')
+  check('a model header carrying those keys builds the same manifest and aux', JSON.stringify(withProto.manifest) === JSON.stringify(plain.manifest) && withProto.aux.every((v, i) => v === plain.aux[i]), JSON.stringify(deepEq(JSON.parse(JSON.stringify(withProto.manifest)), JSON.parse(JSON.stringify(plain.manifest)))))
+  // general.alignment
+  const align = (t: 4 | 5 | 6 | 8, v: number | string): string => { try { fromGgufBytes(synthQwen35({ pack: 142, ab: 0, meta: [['general.alignment', t, v]] }), 'x.gguf'); return 'ok' } catch (e) { return (e as Error).message } }
+  check('general.alignment 32 (u32) is accepted', align(4, 32) === 'ok', align(4, 32))
+  for (const [what, t, v] of [['0', 4, 0], ['-32 (i32)', 5, -32], ['0.5 (f32)', 6, 0.5], ['2^31 (u32)', 4, 2 ** 31], ['"32" (a string)', 8, '32']] as const)
+    check(`general.alignment ${what} is refused`, /general\.alignment .* is not a positive integer up to 1048576/.test(align(t, v)), align(t, v))
+  const alignHdr = (v: number[]): string => outcome(hdr(0n, 1n, [...str('general.alignment'), ...le(4n, 4), ...v]))
+  check('parseHeader refuses alignment 0 itself (bitgpu/vision reads headers through it)', /general\.alignment 0/.test(alignHdr(le(0n, 4))) && alignHdr(le(64n, 4)) === 'parsed')
+})()
 
 console.log(failures === 0 ? 'ALL GGUF CHECKS PASSED' : `${failures} GGUF CHECK(S) FAILED`)
 process.exit(failures === 0 ? 0 : 1)

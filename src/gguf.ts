@@ -19,7 +19,7 @@
 // rope - the PrismML Bonsai 1-bit releases. Anything else fails loudly here, not as garbage output.
 import type { HadamardArch, Manifest, ManifestRef, ManifestSampling, ManifestTensor } from './types'
 import { fetchRange } from './fetch'
-import { OutOfData, parseHeader, type Header } from './gguf-header'
+import { ggufAlignment, OutOfData, parseHeader, type Header } from './gguf-header'
 
 export interface GgufModel {
   manifest: Manifest
@@ -71,7 +71,7 @@ const TERNARY: Record<number, { container: string; group: number; bytes: number 
  *  `_g64` files of the same repos) has one per 64 (18 bytes). The last tensor of a file has no
  *  successor and is not checked. */
 function spanChecker(h: Header): (gname: string, len: number, what: string) => void {
-  const align = Number(h.meta['general.alignment'] ?? 32)
+  const align = ggufAlignment(h.meta)
   const offs = Object.values(h.tensors).map((t) => t.off).sort((a, b) => a - b)
   return (gname, len, what) => {
     const off = h.tensors[gname].off
