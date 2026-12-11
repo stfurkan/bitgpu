@@ -91,34 +91,45 @@ The file streams into GPU buffers tensor by tensor (the page never holds more th
 besides the GPU copy). `vision.dispose()` frees the weights; pictures already encoded stay
 usable, so a page short of memory can encode and then drop the encoder.
 
-Time per picture, Ternary-Bonsai-2 2B's tower, MacBook Air M1 (the 9B / 27B tower takes about a
-third longer):
+Time per picture, Ternary-Bonsai-2 2B's tower, MacBook Air M1, Chrome 159, against 0.28's
+kernels in the same session (the 9B / 27B tower takes about twice as long: its 4304-wide
+`ffn_up` and its `F16` `ffn_down` stay on the untiled kernel):
 
-| tokens | picture | Chrome 159 | Safari 27.2 | llama.cpp (Metal), for scale | prefill of the tokens, 2B |
+| tokens | picture | Chrome 159 | 0.28, Chrome 159 | llama.cpp (Metal), for scale | prefill of the tokens, 2B |
 | --- | --- | --- | --- | --- | --- |
-| 48 | 256 x 192 | 0.37 s | 0.41 s | | |
-| 160 | 512 x 320 | 1.2 s | 1.3 s | | |
-| 300 | 640 x 480 | 2.5 s | 2.6 s | 0.83 s | 1.4 s |
-| 576 | 768 x 768 | 5.7 s | 5.7 s | 1.7 s | |
-| 768 | 1024 x 768 | 8.7 s | 8.7 s | | 3.3 s |
-| 2040 | 1920 x 1080 | 54 s | 48 s | | 9 s |
+| 48 | 256 x 192 | 0.18 s | 0.36 s | | |
+| 160 | 512 x 320 | 0.61 s | 1.2 s | | |
+| 300 | 640 x 480 | 1.2 s | 2.5 s | 0.83 s | 1.4 s |
+| 576 | 768 x 768 | 2.6 s | 5.7 s | 1.7 s | |
+| 768 | 1024 x 768 | 4.0 s | 8.8 s | | 3.3 s |
+| 2040 | 1920 x 1080 | 17.4 s | 54 s | | 9 s |
+
+Safari 27.2 has not been timed with these kernels yet; with 0.28's it took about Chrome's time
+(2.6 s at 300 tokens, 48 s at 2,040).
 
 The linear layers grow with the token count and attention with its square, which is what
-makes the top of the range slow: a phone photo at the default ceiling takes about a minute to
-encode on this machine. With `maxTokens: 1024` the same photo runs at 1152 x 864 (972 tokens)
-in 13 to 15 s, with 576 in about 6 s.
+makes the top of the range slow: a phone photo at the default ceiling (2,067 tokens) takes
+about 18 s to encode on this machine. With `maxTokens: 1024` the same photo runs at 1152 x 864
+(972 tokens) in about 6 s, with 576 (540 tokens) in 2.8 s.
 
-On an NVIDIA L4 (Chrome 159 on Linux, Vulkan) the same tower takes 0.47 s for 300 tokens, 1.1 s
-for 576, 1.7 s for 768 and 10.4 s for 2040 (11.4 s for the phone photo), the longest submission
-0.68 s. The 9B / 27B tower takes 0.6 to 0.7 s and 1.6 s for 300 and 576 tokens there.
+The Q8_0 matrices go through a tiled kernel that holds a block of weights in workgroup memory
+for 64 rows at a time (as f16 where the device has `shader-f16`, which the engine asks for; the
+bits are the same either way), and the attention runs in one pass per block of 64 rows, with
+no matrix of scores in memory.
 
-While it encodes, working memory is six times the patch rows (patches x width x 4 bytes each)
-plus at most 32 MB of attention scores and some scratch: about 120 MB for 576 tokens, about
-300 MB at the 2,116-token ceiling, freed when the picture is done. Work is submitted to the GPU in pieces sized by time (about 0.6 s each),
-because one long submission makes WebKit drop the GPU device (at about three seconds), can make
-Chrome on macOS lose it too, and stalls everything else on the machine. The longest submission
-in the runs above was 0.9 s in Chrome and 0.55 s in Safari, up to the token ceiling. A picture
-encodes to the same bits every time, however the work was cut.
+On an NVIDIA L4 (Chrome 159 on Linux, Vulkan; 0.28's kernels) the same tower takes 0.47 s for
+300 tokens, 1.1 s for 576, 1.7 s for 768 and 10.4 s for 2040 (11.4 s for the phone photo), the
+longest submission 0.68 s. The 9B / 27B tower takes 0.6 to 0.7 s and 1.6 s for 300 and 576 tokens there.
+
+While it encodes, working memory is about seven times the patch rows (patches x width x 4
+bytes each) plus 16 MB of scratch for blocks of rows: about 90 MB for 576 tokens, about 290 MB
+at the 2,116-token ceiling (2B tower), freed when the picture is done. The attention keeps no
+scores in memory (0.28 held up to 32 MB of them: 124 and 317 MB). Work is submitted to the GPU
+in pieces sized by time (about 0.6 s each), because one long submission makes WebKit drop the
+GPU device (at about three seconds), can make Chrome on macOS lose it too, and stalls everything
+else on the machine. The longest submission in the Chrome runs above was 0.62 s, up to the
+token ceiling (0.28: 0.75 s in Chrome, 0.55 s in Safari). A picture encodes to the same bits
+every time, however the work was cut.
 
 ## How it is computed, and checked
 
@@ -140,22 +151,26 @@ a picture gives the same tokens there and here:
 It is checked against two references that share no code with the kernels:
 
 - **numpy** (`tools/vision_numpy.py`, float64, weights read straight from the GGUF) and Pillow.
-  The resized pixels are identical; the embeddings differ by 0.5 to 2.4 parts in 100,000
-  (relative error) on the 2B's tower, and the 4B, 9B and 27B towers are checked the same way.
+  The resized pixels are identical; the embeddings differ by 0.6 to 2.6 parts in 100,000
+  (relative error) on the 2B's tower, from 48 to 2,040 tokens (0.28's kernels: 2.2 to 2.9 at
+  300 to 2,040), and by 0.3 to 0.8 on the 4B, 9B and 27B towers (300 and 160 tokens).
 - **llama.cpp** (build 11960), Ternary-Bonsai-2 2B with the `Q2_0` weights:
   - embeddings against its Metal backend: cosine 0.99974 to 0.99999 on four pictures. llama.cpp
     rounds to f16 in several places; its own CPU and Metal backends agree with each other less
     well (cosine 0.977 to 0.997) than either does with numpy, which is why the tight check is
     the numpy one;
   - greedy text for a picture and a question, 96 tokens in thinking mode: identical on a
-    300-token picture, identical up to token 93 on a 576-token one (llama.cpp's own two encoder
-    backends part ways earlier than that on the first picture);
+    300-token picture (94 tokens of thinking text), identical for the first 92 of 94 on a
+    576-token one and the first 79 of 94 on a 2,040-token one (llama.cpp's own two encoder
+    backends part ways earlier than that on the first picture). 0.28's encoder gave the same
+    tokens on all three;
   - a two-turn conversation (picture, reply, a second question) against `llama-server`: the
     second reply is identical.
 
-All of the above holds in Chrome 159 and Safari 27.2 on the Mac with the same numbers, and on an
-NVIDIA L4 under Chrome's Vulkan backend (there the 576-token picture's text follows llama.cpp
-for 336 of 342 characters).
+All of the above holds in Chrome 159 on the Mac. Safari 27.2 and an NVIDIA L4 under Chrome's
+Vulkan backend gave the same numbers with 0.28's encoder kernels (on the L4 the 576-token
+picture's text follows llama.cpp for 336 of 342 characters); they have not been run with the
+present ones yet.
 
 The larger models were run with pictures on the L4, each through its committed manifest
 (`createVision(engine)` with no URL): Ternary-Bonsai-2 9B, Ternary-Bonsai-2 27B and Bonsai 27B.
@@ -182,5 +197,6 @@ engine that never saw a picture, bit for bit. Text-only use does not touch the n
   with pictures.
 - A conversation keeps its pictures' rows in memory (tokens x hidden x 4 bytes: 2.4 MB for a
   300-token picture on the 2B), and so does a snapshot.
-- Encoding is about three times slower than llama.cpp's Metal backend on the same Mac, and the
-  default token ceiling is llama.cpp's: lower `maxTokens` for an interactive page.
+- Encoding takes about 1.4 to 1.6 times as long as llama.cpp's Metal backend on the same Mac
+  (Chrome, 300 and 576 tokens), and the default token ceiling is llama.cpp's: lower `maxTokens`
+  for an interactive page.

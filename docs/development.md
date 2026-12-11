@@ -4,7 +4,8 @@ Building, the test suites, the GPU gates and the release process. Back to the [R
 
 ```sh
 npm run gen:shaders   # inline shaders/*.wgsl (+ generated f16 variants) -> src/shaders.generated.ts
-                      # and shaders/vision/*.wgsl -> src/vision/shaders.generated.ts (bitgpu/vision only)
+                      # and shaders/vision/*.wgsl (+ vit_lintq16, generated from vit_lintq) ->
+                      # src/vision/shaders.generated.ts (bitgpu/vision only)
 npm run build         # tsdown -> dist (ESM + .d.ts)
 npm run typecheck
 npm run test:sampler  # sampler parity vs transformers.js v4.2.0
@@ -48,15 +49,17 @@ node scripts/quality-int8.mjs t2-2b-gguf     # integer decode's quality gate on 
                                              #   ternary model, or after changing the quantizer or the integer kernel.
 npm run test:vision                          # picture input, no weights needed (also in CI): a synthetic vision file in
                                              #   the real format against numpy and Pillow (resize, embeddings, a prompt with
-                                             #   two pictures), the conversation state checks (reuse, snapshots, reset,
-                                             #   abort), and that the engine bundle holds no vision code
+                                             #   two pictures), the same bits from vit_linear, vit_lintq and vit_lintq16 and
+                                             #   under another time budget, the conversation state checks (reuse,
+                                             #   snapshots, reset, abort), and that the engine bundle holds no vision code
 npm run test:vision:live                     # picture input on the real Ternary-Bonsai-2 2B against numpy and llama.cpp
                                              #   (embeddings, greedy text, a two-turn conversation); needs the Q2_0 weights
                                              #   and the mmproj-Q8_0 file beside the staged model, python3 with numpy and
                                              #   pillow, and llama.cpp on PATH. --write-fixture refreshes the small fixture
                                              #   test:t2 checks on hosted CI. BROWSER=safari runs it in Safari
-node scripts/verify-vision-tower.mjs <mmproj.gguf>
-                                             # one vision file against numpy, without its language model (the 9B / 27B towers)
+node scripts/verify-vision-tower.mjs <mmproj.gguf> [picture ...] [--kernels]
+                                             # one vision file against numpy, without its language model (the 9B / 27B towers);
+                                             #   --kernels also asks the three linear kernels for the same bits
 npm run test:safari                          # the real Safari via safaridriver: a long prompt on the real Bonsai-1.7B with
                                              #   default settings (WebKit kills GPU jobs that run 3 s - Chrome gates cannot
                                              #   see that). Needs Safari 26+ and "Allow remote automation". Local only (Safari
