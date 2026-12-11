@@ -1069,6 +1069,26 @@
         const preOk = nS === 32;
         ok = ok && preOk;
         log(`  ${preOk ? '[PASS]' : '[FAIL]'} pre-eviction f32+sinks vs known-good ids: ${nS}/32 (bit-exact)`);
+        // The window's keys are rotated at read with the arithmetic of the RoPE at the cache
+        // write, and its attention runs the default cache's forms: before an eviction its logits
+        // are the default f32 cache's, bit for bit - every row of a 150-token prompt prefilled as
+        // one segment, then decode steps past 128 positions (where the value sum splits into
+        // chunks). Same scores form as the default (a thread-per-row fallback there cost 0.28
+        // a quarter of its decode speed).
+        {
+          const P = []; while (P.length < 150) P.push(...ids);
+          const p150 = P.slice(0, 150), sameBits = (x, y) => { const a = new Uint32Array(x.buffer, x.byteOffset, x.length), b = new Uint32Array(y.buffer, y.byteOffset, y.length); let d = 0; for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) d++; return a.length === b.length ? d : -1; };
+          const dP = sameBits(await eR.debugPrefill(p150), await engine.debugPrefill(p150));
+          let dS = 0;
+          for (let i = 0; i < 6; i++) dS += sameBits((await eR.debugStep(ids[i], 150 + i)).logits, (await engine.debugStep(ids[i], 150 + i)).logits);
+          engine.resetCache(); eR.resetCache();
+          const bitsOk = dP === 0 && dS === 0;
+          ok = ok && bitsOk;
+          log(`  ${bitsOk ? '[PASS]' : '[FAIL]'} pre-eviction f32+sinks logits == f32 logits bit for bit (150 prefilled rows: ${dP} differ; 6 decode steps: ${dS} differ)`);
+          const formOk = eR.attScores === engine.attScores;
+          ok = ok && formOk;
+          log(`  ${formOk ? '[PASS]' : '[FAIL]'} sinks decode attention form == default (${eR.attScores} vs ${engine.attScores})`);
+        }
         // generation must roll PAST the window (12 + 600 >> 192) and stay deterministic
         eR.resetCache();
         const r1 = await eR.generate(ids, { maxTokens: 600 });
@@ -1095,6 +1115,41 @@
         const sOkR = sR1.tokens.length === sR2.tokens.length && sR1.tokens.every((t, i) => t === sR2.tokens[i]);
         ok = ok && sOkR;
         log(`  ${sOkR ? '[PASS]' : '[FAIL]'} sampled decode across evictions (seed 42 identical twice, ${sR1.tokens.length} tokens)`);
+        // Greedy decode keeps a second batch in flight under the window too (a batch that has
+        // to evict first waits for the one in flight): the same tokens as one batch at a time,
+        // across evictions, for turns cut short while a batch is in flight - by an abort, and by
+        // a stop token where the text brings a new token past an eviction - and the reuse turns
+        // that follow them. The smallest window (68 = 4 sinks + 64) evicts every 16 tokens from
+        // about the 53rd generated one.
+        {
+          const eP = await mkEngine({ modelUrl: MODEL_DIR, overflow: 'sinks', maxSeqLen: 68, forceNoSubgroups: nosgQ });
+          const pipeRun = async (pipe1) => {
+            if (pipe1) globalThis.__DECODE_PIPE = 1;
+            try {
+              eP.resetCache();
+              const a = (await eP.generate(ids, { maxTokens: 300 })).tokens;
+              const ac = new AbortController(); let n = 0;
+              eP.resetCache();
+              const x = (await eP.generate(ids, { maxTokens: 300, signal: ac.signal, onToken: () => { if (++n === 90) ac.abort(); } })).tokens;
+              const xc = (await eP.generate(ids.slice(0, 5), { maxTokens: 100, reuseCache: true })).tokens;
+              let at = -1; for (let i = 53; i < a.length; i++) if (a.indexOf(a[i]) === i) { at = i; break; }
+              let b = [], bc = [];
+              if (at > 0) {
+                eP.resetCache();
+                b = (await eP.generate(ids, { maxTokens: 300, stopTokens: [a[at]] })).tokens;
+                bc = (await eP.generate(ids.slice(0, 5), { maxTokens: 100, reuseCache: true })).tokens;
+              }
+              return { a, x, xc, b, bc, at };
+            } finally { delete globalThis.__DECODE_PIPE; }
+          };
+          const p2 = await pipeRun(false), p1 = await pipeRun(true);
+          eP.dispose();
+          const eqT = (x, y) => x.length === y.length && x.every((t, i) => t === y[i]);
+          const pOk = p2.a.length === 300 && eqT(p2.a, p1.a) && p2.x.length >= 90 && p2.x.length < 300 && eqT(p2.x, p2.a.slice(0, p2.x.length)) && eqT(p2.x, p1.x) && p2.xc.length === 100 && eqT(p2.xc, p1.xc)
+            && eqT(p2.b, p2.at > 0 ? p2.a.slice(0, p2.at) : []) && eqT(p2.b, p1.b) && eqT(p2.bc, p1.bc);
+          ok = ok && pOk;
+          log(`  ${pOk ? '[PASS]' : '[FAIL]'} pipelined greedy == one batch at a time across evictions (68-token window: 300 tokens; aborted after ${p2.x.length} (${p1.x.length} unpipelined) + reuse turn; ${p2.at > 0 ? `stop token at ${p2.at} + reuse turn` : 'no new token past the first eviction to stop on'})`);
+        }
         // snapshot v2: round trip within sink mode; cross-mode restores must throw
         eR.resetCache();
         await eR.generate(ids, { maxTokens: 40 });
@@ -1129,6 +1184,19 @@
         const tailQ = rq1.tokens.slice(-200), distinctQ = new Set(tailQ).size;
         log(`  ${qOkR ? '[PASS]' : '[FAIL]'} q8+sinks: 400 tokens through the window, deterministic (tail ${distinctQ}/200 distinct)`);
         log(`  q8+sinks decode ${rq1.tokensPerSecond.toFixed(2)} tok/s (flat-cost rolling window)`);
+        // Before an eviction q8+sinks quantizes unroped keys where plain q8 quantizes roped ones,
+        // so its bits are its own; held to the q8 bar against the known-good ids, and to the
+        // same kind of scores kernel as the default cache (subgroups where it has them).
+        {
+          eQ.resetCache();
+          const gQ = (await eQ.generate(ids, { maxTokens: 32 })).tokens;
+          let nQ = 0; while (nQ < 32 && gQ[nQ] === KNOWN_GOOD[nQ]) nQ++;
+          const fixOkQ = nQ >= 24;
+          const rowsQ = eQ.attScores.startsWith('rows') === engine.attScores.startsWith('rows');
+          ok = ok && fixOkQ && rowsQ;
+          log(`  ${fixOkQ ? '[PASS]' : '[FAIL]'} q8+sinks vs known-good ids: ${nQ}/32 prefix`);
+          log(`  ${rowsQ ? '[PASS]' : '[FAIL]'} q8+sinks scores kernel of the default's kind (${eQ.attScores} vs ${engine.attScores})`);
+        }
         eQ.dispose();
         // affected-ids growth (0.19.1): under sinks the penalty history is the WHOLE conversation,
         // so distinct token ids can exceed maxSeqLen (the old fixed affBuf bound) - the oversized

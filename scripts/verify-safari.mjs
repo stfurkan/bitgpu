@@ -11,6 +11,8 @@
 //      the watchdog
 //   3. time-sized segments decode the same tokens as a pinned small segment
 //   4. engine.forward() on a multi-segment input completes with finite logits
+//   5. overflow: 'sinks': before an eviction the f32 cache's logits are the default's bit for
+//      bit, with the same decode attention form; runs past the window repeat exactly
 //
 // Needs macOS with Safari 26+ and remote automation allowed once: Safari > Settings > Developer >
 // "Allow remote automation" (or `sudo safaridriver --enable`). An automation window opens; leave
@@ -121,6 +123,27 @@ const [base, manifestUrl, auxUrl, dataUrl, N] = arguments;
     }
     out.forwardFinite = finite; out.forwardFlatRows = flatRows; out.forwardLen = f.sequenceLength;
     step('forward');
+    engine.dispose();
+    // 5: the rolling window (overflow: 'sinks'): before an eviction an f32 cache gives the
+    // default's logits bit for bit (150 rows prefilled as one segment, then decode steps), with
+    // the same scores kernel; past the window, q8 and f32 runs repeat exactly
+    const opts = { manifestUrl, auxUrl, dataUrl };
+    const e0 = await createEngine({ ...opts, maxSeqLen: 256 });
+    const e1 = await createEngine({ ...opts, maxSeqLen: 256, overflow: 'sinks' });
+    const bitsDiff = (x, y) => { const p = new Uint32Array(x.buffer), q = new Uint32Array(y.buffer); let d = p.length === q.length ? 0 : -1; for (let i = 0; d >= 0 && i < p.length; i++) if (p[i] !== q[i]) d++; return d; };
+    out.sinkPrefillDiff = bitsDiff(await e0.debugPrefill(ids.slice(0, 150)), await e1.debugPrefill(ids.slice(0, 150)));
+    out.sinkStepDiff = 0;
+    for (let i = 0; i < 6; i++) out.sinkStepDiff += bitsDiff((await e0.debugStep(ids[200 + i], 150 + i)).logits, (await e1.debugStep(ids[200 + i], 150 + i)).logits);
+    out.sinkForms = [e0.attScores, e1.attScores];
+    e0.dispose(); e1.dispose();
+    for (const kv of ['f32', 'q8']) {
+      const e2 = await createEngine({ ...opts, kvCache: kv, maxSeqLen: 68, overflow: 'sinks' });
+      const r1 = (await e2.generate(ids.slice(0, 24), { maxTokens: 200 })).tokens; e2.resetCache();
+      const r2 = (await e2.generate(ids.slice(0, 24), { maxTokens: 200 })).tokens;
+      out['sinkRoll' + kv] = r1.length === 200 && r1.every((t, i) => t === r2[i]);
+      e2.dispose();
+    }
+    step('sinks');
     out.ok = true;
   } catch (e) { out.ok = false; out.error = String(e && e.message || e); await new Promise((r) => setTimeout(r, 3000)); }
   out.done = true;
@@ -170,6 +193,9 @@ check('prefill went out as time-sized segments (probe of 4, then adapted)', segs
 check(`every waited segment under ${SEG_LIMIT_MS} ms (watchdog ${WATCHDOG_MS} ms)`, segs.length > 0 && slowest < SEG_LIMIT_MS, `slowest ${slowest} ms`)
 check('time-sized segments == pinned 16-token segments', !!out.pinTokens && JSON.stringify(out.defTokens) === JSON.stringify(out.pinTokens), JSON.stringify(out.defTokens ?? null))
 check('forward() completes with finite, non-constant logits', out.forwardFinite === true && out.forwardFlatRows === 0 && out.forwardLen === 80, `sequence ${out.forwardLen ?? '-'}, flat rows ${out.forwardFlatRows ?? '-'}`)
+check("overflow 'sinks', f32 cache, before an eviction: logits == the default cache's, bit for bit", out.sinkPrefillDiff === 0 && out.sinkStepDiff === 0, `150 prefilled rows: ${out.sinkPrefillDiff ?? '-'} differ, 6 decode steps: ${out.sinkStepDiff ?? '-'} differ`)
+check("overflow 'sinks' runs the default's decode attention form", !!out.sinkForms && out.sinkForms[0] === out.sinkForms[1], JSON.stringify(out.sinkForms ?? null))
+check("overflow 'sinks' past a 68-token window, f32 and q8: 200 tokens, the same twice", out.sinkRollf32 === true && out.sinkRollq8 === true)
 check('GPU device not lost', !out.lost)
 console.log(fail === 0 ? '\nSAFARI GATE PASS' : `\n${fail} CHECK(S) FAILED`)
 process.exit(fail === 0 ? 0 : 1)
