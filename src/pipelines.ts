@@ -18,7 +18,10 @@ function nativeF16Scales(code: string, name: string): string {
   return /^enable f16;/m.test(out) ? out : `enable f16;\n${out}`
 }
 
-const WGSLS = ['matmul_split', 'matmul_resid', 'matmul_b1', 'rope', 'swiglu', 'copy']
+/** Whether the gated-DeltaNet layers of a head size run the scan kernels (deltanet_qk_norm +
+ *  deltanet_scan, and deltanet_recur1 for a decode step: 32 columns x 4 threads per workgroup)
+ *  or the general recurrence (slice_cols + deltanet_recur). */
+export const deltanetScan = (headDim: number): boolean => headDim % 32 === 0 && headDim <= 128
 
 export interface KernelCfg {
   A: ManifestArch
@@ -149,19 +152,37 @@ export const popShape = (pop: PopCfg, mode: number, K: number, head: boolean): [
  *  kernel is compiled more than once with different constants. */
 export type KernelSpec = [name: string, constants?: Record<string, number>, as?: string]
 
-/** The pipelines to compile for this configuration, and the kernel names that depend on it. */
+/** The pipelines to compile for this configuration, and the kernel names that depend on it.
+ *
+ *  A load compiles only what its model family can dispatch: the 1-bit weight kernels are not
+ *  compiled for a ternary model (one container per model, src/loader.ts), and the dense layer's
+ *  own kernels not for a hybrid one, whose full-attention layers run their own norm + RoPE
+ *  (norm_rope) and the decode attention (attn1) for every row, and which never runs prompt
+ *  lookup (the small-batch _sm kernels serve its verify rows). Everything a load can still reach
+ *  later - the float kernels behind integer decode when a check turns it off, the sampler
+ *  kernels behind any generate option, the f32 KV copy - is compiled up front as before. */
 export function planKernels(cfg: KernelCfg) {
   const { A, useSG, sgMax, WG_NS, kv16, kv8, actF16, roll, ternary, group, pop, attSG, attFl, attStages, attShort } = cfg
   const ROWS_MR = 4 // output rows per workgroup in the multi-row GEMV
-  const specs: KernelSpec[] = [...WGSLS.map((n): [string] => [n]), ['matmul_split_tiled'], ['matmul_resid_tiled'], ['argmax_chunks'], ['argmax_pick'], ['embed_gather'], ['embed_gather_batch'], ['sampler_penalty'], ['topk_scan'], ['topk_merge'], ['logsumexp'], ['sampler_sigma'], ['sampler_draw'], ['sampler_penalty_set'], ['quant32']]
+  const dense = !A.hybrid
+  const b1 = !ternary // 1-bit weights
+  const specs: KernelSpec[] = [['swiglu'], ['copy'], ['argmax_chunks'], ['argmax_pick'], ['sampler_penalty'], ['topk_scan'], ['topk_merge'], ['logsumexp'], ['sampler_sigma'], ['sampler_draw'], ['sampler_penalty_set'], ['quant32']]
+  if (b1) specs.push(['matmul_split'], ['matmul_resid'], ['matmul_b1'], ['matmul_split_tiled'], ['matmul_resid_tiled'], ['embed_gather'], ['embed_gather_batch'])
+  if (dense) specs.push(['rope'])
   if (useSG) {
-    for (const n of ['rmsnorm_sg', 'attention_sg', 'matmul_split_sg', 'rmsnorm_rope_sg']) specs.push([n, { SG: sgMax }])
-    specs.push(['matmul_b1_sg', { SG: sgMax, ROWS: ROWS_MR }])
-    for (const n of ['matmul_split_sm', 'matmul_resid_sm', 'matmul_b1_sm']) specs.push([n, { SG: sgMax }]) // small-batch (M=2..9) verify-pass GEMVs
-    for (const n of ['matmul_resid_mr_sg', 'matmul_swiglu_mr_sg']) specs.push([n, { SG: sgMax, ROWS: ROWS_MR }])
+    specs.push(['rmsnorm_sg', { SG: sgMax }])
+    if (dense) for (const n of ['attention_sg', 'rmsnorm_rope_sg']) specs.push([n, { SG: sgMax }])
+    if (b1) {
+      specs.push(['matmul_split_sg', { SG: sgMax }], ['matmul_b1_sg', { SG: sgMax, ROWS: ROWS_MR }], ['matmul_resid_mr_sg', { SG: sgMax, ROWS: ROWS_MR }])
+      if (dense) {
+        for (const n of ['matmul_split_sm', 'matmul_resid_sm', 'matmul_b1_sm']) specs.push([n, { SG: sgMax }]) // small-batch (M=2..9) verify-pass GEMVs
+        specs.push(['matmul_swiglu_mr_sg', { SG: sgMax, ROWS: ROWS_MR }])
+      }
+    }
   } else {
-    for (const n of ['matmul_split_wg', 'matmul_resid_wg', 'matmul_b1_wg', 'rmsnorm_wg']) specs.push([n, { WG: WG_NS }])
-    specs.push(['attention_wg']) // fixed 64-thread workgroup (per-thread acc covers head_dim <= 128)
+    if (b1) for (const n of ['matmul_split_wg', 'matmul_resid_wg', 'matmul_b1_wg']) specs.push([n, { WG: WG_NS }])
+    specs.push(['rmsnorm_wg', { WG: WG_NS }])
+    if (dense) specs.push(['attention_wg']) // fixed 64-thread workgroup (per-thread acc covers head_dim <= 128)
   }
   if (kv16) {
     // f16-KV variants (compiled only when the device has shader-f16; `enable f16;` fails otherwise)
@@ -172,14 +193,15 @@ export function planKernels(cfg: KernelCfg) {
   if (kv8) {
     // q8-KV variants (pure core WGSL: pack4x8snorm; no adapter feature needed)
     specs.push(['copy_kv8'])
-    if (useSG) for (const n of ['attention_sg_kv8', 'rmsnorm_rope_sg_kv8']) specs.push([n, { SG: sgMax }])
-    else specs.push(['attention_wg_kv8'])
+    if (dense && useSG) for (const n of ['attention_sg_kv8', 'rmsnorm_rope_sg_kv8']) specs.push([n, { SG: sgMax }])
+    else if (dense) specs.push(['attention_wg_kv8'])
   }
   if (actF16) {
     // f16-activation decode matmuls (shader-f16; subgroup path only) - the input-side f16 variants
-    // of the 1-bit layer GEMVs, plus the rmsnorm that feeds them an f16 activation.
+    // of the 1-bit layer GEMVs, plus the rmsnorm that feeds them an f16 activation (the hybrid
+    // runs those two; the SwiGLU and residual forms are the dense layer's).
     for (const n of ['rmsnorm_sg_af16', 'matmul_split_sg_af16']) specs.push([n, { SG: sgMax }])
-    for (const n of ['matmul_swiglu_mr_sg_af16', 'matmul_resid_mr_sg_af16']) specs.push([n, { SG: sgMax, ROWS: ROWS_MR }])
+    if (dense) for (const n of ['matmul_swiglu_mr_sg_af16', 'matmul_resid_mr_sg_af16']) specs.push([n, { SG: sgMax, ROWS: ROWS_MR }])
   }
   // Rolling-window (sinks) attention reads rotate K at read time, so it has its own kernel per
   // mode+path. The sg roll kernels keep the rotate partner in-lane only when SG <= head_dim/2;
@@ -206,11 +228,10 @@ export function planKernels(cfg: KernelCfg) {
   const COPY_KV = kv16 ? 'copy_kv16' : 'copy' //                      K/V append into the cache (f32/f16; q8 branches)
   if (A.hybrid) {
     // qwen3_5 hybrid backbone kernels (gated DeltaNet linear layers + gated full attention).
-    for (const n of ['conv1d_causal', 'deltanet_gbeta', 'norm_rope', 'slice_cols', 'split_head', 'gate_sigmoid']) specs.push([n])
-    specs.push(['deltanet_recur', { WGV: A.hybrid.linear_head_dim }])
-    // the decode step's single-token forms
-    specs.push(['deltanet_recur1'])
-    for (const n of ['deltanet_qk_norm', 'deltanet_scan']) specs.push([n])
+    for (const n of ['conv1d_causal', 'deltanet_gbeta', 'norm_rope', 'split_head', 'gate_sigmoid']) specs.push([n])
+    // the recurrence: the scan kernels (and the decode step's single-token form), or the general one
+    if (deltanetScan(A.hybrid.linear_head_dim)) for (const n of ['deltanet_qk_norm', 'deltanet_scan', 'deltanet_recur1']) specs.push([n])
+    else specs.push(['slice_cols'], ['deltanet_recur', { WGV: A.hybrid.linear_head_dim }])
     specs.push(['deltanet_ab_gbeta'])
     specs.push(['deltanet_norm_gate', { WG: 64 }])
   }
@@ -230,7 +251,7 @@ export function planKernels(cfg: KernelCfg) {
     }
   }
   // short-segment prefill GEMMs: the multi-row scalar kernels at 4 and 8 rows per thread
-  for (const n of ['matmul_split_mr', 'matmul_resid_mr']) for (const rows of [4, 8]) specs.push([n, { ROWS: rows }, `${n}${rows}`])
+  if (b1) for (const n of ['matmul_split_mr', 'matmul_resid_mr']) for (const rows of [4, 8]) specs.push([n, { ROWS: rows }, `${n}${rows}`])
   if (ternary) {
     // The Ternary-Bonsai-2 family: its own matmul kernels (GROUP = weights per f16 scale), the
     // embedding gather, the Hadamard rotation, the dense a/b projection and the value-head regroup.

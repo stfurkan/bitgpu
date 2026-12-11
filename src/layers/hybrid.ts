@@ -4,6 +4,7 @@
 import type { LayerEnv, LayerFn } from '../ops'
 import type { GpuWeight } from '../loader'
 import type { ManifestArch } from '../types'
+import { deltanetScan } from '../pipelines'
 
 // The hybrid recurrence scan is sub-chunked so its running state flushes through the f32 state
 // buffers every <=RECUR_FLUSH tokens regardless of the prefill segment size. History: 0.17
@@ -175,7 +176,7 @@ export function createHybridLayer(env: LayerEnv) {
       // The decode step (one token) has its own forms of the gate and recurrence kernels; the
       // general ones below serve prefill.
       const one = S === 1
-      const recur1 = one && DKV % 32 === 0 && DKV <= 128 // deltanet_recur1's geometry: 32 columns x 4 threads per workgroup
+      const recur1 = one && deltanetScan(DKV) // deltanet_recur1's geometry: 32 columns x 4 threads per workgroup
       const gb = actBuf(2 * S * NV) // [g (S*NV) ; beta (S*NV)]
       // decay / beta inputs: 1-bit projections on the 27B, dense f32 on Ternary-Bonsai-2 (stored
       // F32 or BF16, never rotated: they read the plain normed hidden)
@@ -200,7 +201,7 @@ export function createHybridLayer(env: LayerEnv) {
         // The scan: deltanet_scan over keys and queries normalized up front (deltanet_qk_norm),
         // both reading the conv output in place. deltanet_recur, the kernel they replace, takes
         // sliced q / k / v and stays for head dims outside the scan kernel's geometry.
-        const scan = DKV % 32 === 0 && DKV <= 128
+        const scan = deltanetScan(DKV) // planKernels compiles one of the two forms by the same rule
         let kqn: GPUBuffer | null = null
         let q: GPUBuffer | null = null,
           k: GPUBuffer | null = null,
