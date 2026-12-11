@@ -27,8 +27,10 @@ work through `bitgpu/chat` unchanged - the Qwen3.5 template's XML tool protocol 
 enforced like the dense models' JSON protocol (verified end-to-end on the real 27B) - but the GGUF
 repo ships no tokenizer, so point `createChat` at
 [prism-ml/Bonsai-27B-unpacked](https://huggingface.co/prism-ml/Bonsai-27B-unpacked)
-for `tokenizer.json` + `tokenizer_config.json`. Recommended sampling (per the model card):
-`temperature: 0.5, topP: 0.85, topK: 20`. It is a ~3.8 GB download and comfortably wants a 16 GB
+for `tokenizer.json` + `tokenizer_config.json`. Sampling: the model card recommends
+`temperature: 0.5, topP: 0.85, topK: 20` for direct answers; the GGUF header (and so the
+manifest's `sampling`) records the thinking-mode `temperature: 1, topP: 0.95, topK: 20`. Both are
+exported from `bitgpu/chat` as `BONSAI_27B_SAMPLING` ([details](chat.md#ternary-bonsai-2-and-bonsai-27b-thinking-sampling-reasoning-effort)). It is a ~3.8 GB download and comfortably wants a 16 GB
 (or larger) GPU budget - on an 8 GB laptop it runs but the weights spill to swap, so decode is slow.
 A hybrid upside: its 48 gated-DeltaNet layers cost O(1) per token, so decode throughput stays nearly
 flat as context grows (only the 16 full-attention layers scale with length) - a long-context

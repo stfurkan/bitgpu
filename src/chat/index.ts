@@ -36,6 +36,16 @@ export const BONSAI2_SAMPLING = {
   nonThinking: { temperature: 0.7, topP: 0.8, topK: 20, minP: 0, presencePenalty: 1.5, repetitionPenalty: 1, penaltyLastN: 64 },
 } as const
 
+/** Sampling settings for Bonsai-27B (the 1-bit Qwen3.5 hybrid), as {@link ChatSendOptions}
+ *  fields: spread the one that matches the turn's `think` setting. `thinking` is what its GGUF
+ *  header records (`general.sampling.*`, the same values its manifest's `sampling` carries);
+ *  `nonThinking` is PrismML's recommendation on the model card for direct answers (what the
+ *  demo uses). */
+export const BONSAI_27B_SAMPLING = {
+  thinking: { temperature: 1, topP: 0.95, topK: 20 },
+  nonThinking: { temperature: 0.5, topP: 0.85, topK: 20 },
+} as const
+
 /** Options for {@link createChat}. Point it at the model directory (which already hosts
  *  tokenizer.json + tokenizer_config.json next to the manifest), at explicit URLs, or at
  *  preloaded JSON (bring your own caching, e.g. OPFS). */

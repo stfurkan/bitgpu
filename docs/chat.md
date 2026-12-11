@@ -212,7 +212,7 @@ await chat.send([first, { role: 'assistant', content: r.text }, { role: 'user', 
 Without `vision`, only already encoded pictures are accepted. `bitgpu/chat` contains no vision
 code: the encoder is a separate entry that an app imports only if it wants pictures.
 
-## Ternary-Bonsai-2: thinking, sampling, reasoning effort
+## Ternary-Bonsai-2 and Bonsai-27B: thinking, sampling, reasoning effort
 
 The Ternary-Bonsai-2 models reason by default in other runtimes; here `think` is off unless you
 ask for it, like every other model. Their cards recommend different sampling per mode, which
@@ -232,6 +232,19 @@ note that reasoning can run to thousands of tokens: either leave room (`maxToken
 or cap it with `thinkBudget`. What the GGUF header itself records (`general.sampling.*`, the
 thinking-mode temperature / top-k / top-p) is in the manifest as `sampling` and on
 `engine.capabilities.sampling`; the engine never applies it on its own.
+
+**Bonsai-27B** (the 1-bit hybrid) has two sets as well, exported as `BONSAI_27B_SAMPLING`. Its
+GGUF header records temperature 1, top-p 0.95, top-k 20, the thinking-mode values, and that is
+what its manifest's `sampling` carries (taken from the header unchanged). The model card
+recommends temperature 0.5, top-p 0.85, top-k 20 for direct answers; the demo uses those, since
+it offers no thinking switch for this model:
+
+```ts
+import { createChat, BONSAI_27B_SAMPLING } from 'bitgpu/chat'
+
+await chat.send(messages, { ...BONSAI_27B_SAMPLING.nonThinking })               // temperature 0.5, top-p 0.85, top-k 20
+await chat.send(messages, { think: true, ...BONSAI_27B_SAMPLING.thinking })    // temperature 1, top-p 0.95, top-k 20
+```
 
 Two more template switches pass through for the templates that have them (the Ternary-Bonsai-2
 27B and 2.5 27B templates; other templates ignore them):

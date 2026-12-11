@@ -14,7 +14,7 @@
 import { readFileSync, existsSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { BONSAI2_SAMPLING, createChat, ChatTokenizer, ThinkSplitter, ThinkBudget, ToolBodyMachine, ToolBodyMachineXml, ToolCallSplitter, parseToolCall, parseToolCallXml, validateTools, type ChatMessage, type ChatTool } from '../src/chat/index'
+import { BONSAI2_SAMPLING, BONSAI_27B_SAMPLING, createChat, ChatTokenizer, ThinkSplitter, ThinkBudget, ToolBodyMachine, ToolBodyMachineXml, ToolCallSplitter, parseToolCall, parseToolCallXml, validateTools, type ChatMessage, type ChatTool } from '../src/chat/index'
 import { JsonMachine, TokenByteTable, validateJsonSchema, type JsonSchema } from '../src/chat/json'
 import type { Engine, GenerateOptions, GenerateResult } from '../src/types'
 
@@ -1386,6 +1386,20 @@ await (async () => {
     const t = await chat.send([U('Weather in Paris?')], { tools })
     check('small: XML tool call parsed', t.toolCalls.length === 1 && t.toolCalls[0].name === 'get_weather' && (t.toolCalls[0].arguments as { city?: string }).city === 'Paris', JSON.stringify(t.toolCalls))
     check('small: non-thinking preset', BONSAI2_SAMPLING.nonThinking.temperature === 0.7 && BONSAI2_SAMPLING.nonThinking.presencePenalty === 1.5)
+  }
+
+  // Bonsai-27B (1-bit hybrid): thinking = the GGUF header's values (its manifest's `sampling`), non-thinking = the card's
+  {
+    const { engine, opts, chat } = await setup('ternary-bonsai-2')
+    const mf = JSON.parse(readFileSync(join(root, 'models', 'bonsai-27b-gguf', 'manifest.json'), 'utf8')).sampling
+    check('Bonsai-27B: thinking preset == the committed manifest\'s sampling (the GGUF header)', Object.keys(mf).length === 3 && (['temperature', 'topP', 'topK'] as const).every((k) => BONSAI_27B_SAMPLING.thinking[k] === mf[k]), JSON.stringify([BONSAI_27B_SAMPLING.thinking, mf]))
+    const n = BONSAI_27B_SAMPLING.nonThinking
+    check('Bonsai-27B: non-thinking preset is the card\'s (temperature 0.5, top-p 0.85, top-k 20)', n.temperature === 0.5 && n.topP === 0.85 && n.topK === 20 && Object.keys(n).length === 3)
+    engine.script(['Four.'])
+    const before = opts.length
+    await chat.send([U('2+2?')], { ...BONSAI_27B_SAMPLING.nonThinking })
+    const o = opts[before]
+    check('Bonsai-27B: the non-thinking preset reaches the engine', o?.temperature === 0.5 && o?.topP === 0.85 && o?.topK === 20, JSON.stringify(o && [o.temperature, o.topP, o.topK]))
   }
 
   // 2-27B / 2.5-27B template: reasoning_effort and preserve_thinking
