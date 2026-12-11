@@ -121,8 +121,10 @@ const ATT_SHORT_NVIDIA = 1024
 const POP_SELFCHECK_ROWS_COS = 0.9999 // integer prefill vs integer decode steps on the same tokens: the same arithmetic, so 1 up to float summation order
 const POP_SELFCHECK_COS = 0.995 // integer vs float logits at load: 20 dB; measured values are far above, broken kernels far below
 /** How long a call that failed waits for a device loss to be reported before throwing its own
- *  error (a mapAsync on a lost device can reject before device.lost resolves). Error paths only. */
-const LOST_GRACE_MS = 50
+ *  error (a mapAsync on a lost device can reject before device.lost resolves). Error paths only.
+ *  Firefox 162 (M1) resolves device.lost 92-96 ms after destroy() while a pending mapAsync rejects
+ *  at once ("Buffer unmapped"); Chrome within 1 ms. */
+const LOST_GRACE_MS = 250
 const TOPK_CHUNK = 128 // logits per thread in the top-K scans (topk_scan): short loops, a GPU thread is slow in series
 // Target GPU time for ONE submission, 0 = no limit. Prefill segments, chained decode steps and
 // prompt-lookup verify rows are all sized against it. __SEG_BUDGET_MS forces it on any browser

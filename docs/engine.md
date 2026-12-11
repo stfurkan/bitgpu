@@ -94,7 +94,9 @@ After a loss:
   and keep working.
 - A call that was running or waiting in the queue when the device went away rejects with
   `DeviceLostError` as well, instead of waiting for GPU work that will never finish (in Chrome on
-  an M1, within 1-7 ms of the loss in `npm run test:lost`).
+  an M1, within 1-7 ms of the loss in `npm run test:lost`; Firefox 162 reports a loss about 95 ms
+  after it happens, and a call that fails in between waits up to 250 ms for that report before it
+  gives its own error).
 - `err.info` holds the browser's `reason` and `message`.
 
 The engine does not recover by itself. Dispose of it and create a new one; the weights download
