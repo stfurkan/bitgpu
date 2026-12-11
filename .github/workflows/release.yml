@@ -94,6 +94,21 @@ jobs:
         run: |
           pkg="v$(npm pkg get version | tr -d '"')"
           [ "$pkg" = "$GITHUB_REF_NAME" ] || { echo "tag $GITHUB_REF_NAME does not match package version $pkg"; exit 1; }
+      # The demo, the worker example and the READMEs load the package and the manifests by
+      # version; the release commit bumps them with package.json.
+      - name: Pinned URLs must name this version
+        if: github.event_name == 'push'
+        run: |
+          v="$(npm pkg get version | tr -d '"')"
+          fail=0
+          for f in README.md models/README.md examples/chat.html examples/worker.js; do
+            pins=$(grep -oE '(esm\.sh/bitgpu@|stfurkan/bitgpu@v)[0-9]+\.[0-9]+\.[0-9]+' "$f" || true)
+            [ -n "$pins" ] || { echo "$f: no pinned version found"; fail=1; }
+            for p in $pins; do
+              [ "${p##*@}" = "$v" ] || [ "${p##*@}" = "v$v" ] || { echo "$f: $p does not name $v"; fail=1; }
+            done
+          done
+          exit $fail
       # prepublishOnly runs the build + publint/attw before the actual publish.
       - name: Publish
         if: github.event_name == 'push'

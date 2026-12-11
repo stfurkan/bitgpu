@@ -181,7 +181,10 @@ engine's greedy continuation as `known_good` in that set's `params.json`.
 ## Releasing
 
 Publishing runs through GitHub Actions with npm trusted publishing (OIDC + provenance, no token).
-After `npm run test:safari` passes locally (and `npm run test:27b` when the hybrid path changed): bump `version` in package.json, commit, then
+After `npm run test:safari` passes locally (and `npm run test:27b` when the hybrid path changed): bump `version` in package.json
+and the version pinned in the URLs of `README.md`, `models/README.md`, `examples/chat.html` and
+`examples/worker.js` (the release workflow refuses to publish if any of them names another
+version), commit, then
 
 ```sh
 git tag v0.1.1 && git push origin main v0.1.1
@@ -193,8 +196,8 @@ The release workflow then runs four jobs, each holding only the permission it ne
    Mac runner, on the tagged commit.
 2. `model-gate` - the full model gate on every model (the `Model gate` workflow above), on the
    tagged commit. If one job flakes, "Re-run failed jobs" repeats only that one.
-3. `publish` - re-runs the CPU checks, verifies the tag matches the package version, and
-   publishes. It waits for `gpu-smoke`, `model-gate` and a reviewer's approval on the
+3. `publish` - re-runs the CPU checks, verifies the tag matches the package version and the
+   pinned URLs name it, and publishes. It waits for `gpu-smoke`, `model-gate` and a reviewer's approval on the
    `npm-release` environment (Actions tab -> the run -> Review deployments).
 4. `github-release` - creates the matching GitHub Release.
 
