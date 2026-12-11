@@ -46,17 +46,6 @@ struct Params { H: u32, KV: u32, D: u32, L: u32, scale: f32, S: u32, R0: u32, _2
 @group(0) @binding(5) var<storage, read> sinT: array<vec4<f32>>; // [positions, D/8] (ROLL)
 @group(0) @binding(6) var<storage, read_write> scores: array<f32>; // [S, H, L + S - 1]
 
-// Key word i (vec4, dequantized) of key row r at kb, cache position j, rotated (ROLL)
-fn rkey(kb: u32, r: u32, i: u32, j: u32) -> vec4<f32> {
-  let H4 = p.D / 8u;
-  let lo = i < H4;
-  let pi = select(i - H4, i + H4, lo);
-  let a = unpack4x8snorm(kcQ[kb + i]) * kcS[r * (p.D / 32u) + (i >> 3u)];
-  let b = unpack4x8snorm(kcQ[kb + pi]) * kcS[r * (p.D / 32u) + (pi >> 3u)];
-  let t = j * H4 + i % H4;
-  return a * cosT[t] + select(b, -b, lo) * sinT[t];
-}
-
 @compute @workgroup_size(64)
 fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
   let t = (wid.y * nwg.x + wid.x) * 64u + lid.x;
@@ -91,16 +80,38 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
       for (var g = 0u; g < G; g = g + 1u) { acc[g] = acc[g] + blk[g] * sc; }
     }
   } else {
-    // a word and its partner lie in different blocks: the scale applies per word, then the sum
-    // order of the f32 cache's kernel, four words per step
-    for (var i = 0u; i < D4; i = i + 4u) {
-      let k0 = rkey(kb, r, i, j);
-      let k1 = rkey(kb, r, i + 1u, j);
-      let k2 = rkey(kb, r, i + 2u, j);
-      let k3 = rkey(kb, r, i + 3u, j);
+    // a word and its partner lie in different blocks, so the scale applies per word; each
+    // step reads four words of the first half and their partners once, and adds the four
+    // rotated words of each half as (a + b) + (c + d)
+    let H4 = D4 / 2u;
+    let ks = r * (p.D / 32u);
+    for (var i = 0u; i < H4; i = i + 4u) {
+      let sa = kcS[ks + (i >> 3u)];
+      let sb = kcS[ks + ((H4 + i) >> 3u)];
+      let a0 = unpack4x8snorm(kcQ[kb + i]) * sa;
+      let a1 = unpack4x8snorm(kcQ[kb + i + 1u]) * sa;
+      let a2 = unpack4x8snorm(kcQ[kb + i + 2u]) * sa;
+      let a3 = unpack4x8snorm(kcQ[kb + i + 3u]) * sa;
+      let b0 = unpack4x8snorm(kcQ[kb + H4 + i]) * sb;
+      let b1 = unpack4x8snorm(kcQ[kb + H4 + i + 1u]) * sb;
+      let b2 = unpack4x8snorm(kcQ[kb + H4 + i + 2u]) * sb;
+      let b3 = unpack4x8snorm(kcQ[kb + H4 + i + 3u]) * sb;
+      let t = j * H4 + i;
+      let c0 = cosT[t]; let c1 = cosT[t + 1u]; let c2 = cosT[t + 2u]; let c3 = cosT[t + 3u];
+      let s0 = sinT[t]; let s1 = sinT[t + 1u]; let s2 = sinT[t + 2u]; let s3 = sinT[t + 3u];
+      let l0 = a0 * c0 - b0 * s0;
+      let l1 = a1 * c1 - b1 * s1;
+      let l2 = a2 * c2 - b2 * s2;
+      let l3 = a3 * c3 - b3 * s3;
+      let u0 = b0 * c0 + a0 * s0;
+      let u1 = b1 * c1 + a1 * s1;
+      let u2 = b2 * c2 + a2 * s2;
+      let u3 = b3 * c3 + a3 * s3;
       for (var g = 0u; g < G; g = g + 1u) {
         let o = qb + g * D4 + i;
-        acc[g] = acc[g] + ((dot(q[o], k0) + dot(q[o + 1u], k1)) + (dot(q[o + 2u], k2) + dot(q[o + 3u], k3)));
+        let h = o + H4;
+        acc[g] = acc[g] + (((dot(q[o], l0) + dot(q[o + 1u], l1)) + (dot(q[o + 2u], l2) + dot(q[o + 3u], l3)))
+          + ((dot(q[h], u0) + dot(q[h + 1u], u1)) + (dot(q[h + 2u], u2) + dot(q[h + 3u], u3))));
       }
     }
   }
