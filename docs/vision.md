@@ -107,8 +107,9 @@ The 9B / 27B tower takes 1.9 s at 300 tokens and 4.1 s at 576 (the 9B's file; sa
 interleaved best of three after a cool-down). Before its 4304-wide `ffn_up` and its `F16`
 `ffn_down` went through the tiled kernel as well it took 2.6 s and 5.6 s, with the same bits.
 
-Safari 27.2 has not been timed with these kernels yet; with 0.28's it took about Chrome's time
-(2.6 s at 300 tokens, 48 s at 2,040). Firefox 162 on the same Mac takes 2.8 s at 300 tokens
+Safari 27.2 on the same Mac takes 1.6 s at 300 tokens, 3.5 s at 576 and 22.9 s at 2,040 (0.28's
+kernels in the same session: 2.6 s, 5.8 s and 48 s), with Chrome's rows bit for bit; the 9B / 27B
+tower takes 2.4 s at 300 tokens there (the 9B's file; Chrome 1.8 s, the same bits). Firefox 162 on the same Mac takes 2.8 s at 300 tokens
 (Chrome 1.2 s in the same session; [Firefox](engine.md#firefox)), with the same rows to within
 4.6e-6 of numpy on the 48-token check picture. There every matrix goes through the untiled
 kernel (same bits): Firefox runs the tiled ones slower (2B tower, 300 tokens: 4.7 s with them,
@@ -132,11 +133,11 @@ While it encodes, working memory is about seven times the patch rows (patches x 
 bytes each) plus 16 MB of scratch for blocks of rows: about 90 MB for 576 tokens, about 290 MB
 at the 2,116-token ceiling (2B tower), freed when the picture is done. The attention keeps no
 scores in memory (0.28 held up to 32 MB of them: 124 and 317 MB). Work is submitted to the GPU
-in pieces sized by time (about 0.6 s each), because one long submission makes WebKit drop the
-GPU device (at about three seconds), can make Chrome on macOS lose it too, and stalls everything
-else on the machine. The longest submission in the Chrome runs above was 0.62 s, up to the
-token ceiling (0.28: 0.75 s in Chrome, 0.55 s in Safari). A picture encodes to the same bits
-every time, however the work was cut.
+in pieces sized by time (about 0.6 s each, 0.5 s in Safari), because one long submission makes
+WebKit drop the GPU device (at about three seconds), can make Chrome on macOS lose it too, and
+stalls everything else on the machine. The longest submission in the Chrome runs above was
+0.62 s, up to the token ceiling (0.28: 0.75 s), and in the Safari runs 0.55 s, up to 2,040
+tokens (0.28: 0.53 s). A picture encodes to the same bits every time, however the work was cut.
 
 ## How it is computed, and checked
 
@@ -175,10 +176,11 @@ It is checked against two references that share no code with the kernels:
   - a two-turn conversation (picture, reply, a second question) against `llama-server`: the
     second reply is identical.
 
-All of the above holds in Chrome 159 on the Mac. Safari 27.2 and an NVIDIA L4 under Chrome's
-Vulkan backend gave the same numbers with 0.28's encoder kernels (on the L4 the 576-token
-picture's text follows llama.cpp for 336 of 342 characters); they have not been run with the
-present ones yet.
+All of the above holds in Chrome 159 on the Mac. Safari 27.2 on the same Mac encodes Chrome's
+bits (the 2B's tower at 300, 576 and 2,040 tokens, the 9B's at 300), so the numpy numbers hold
+there too. An NVIDIA L4 under Chrome's Vulkan backend gave the same numbers with 0.28's encoder
+kernels (on the L4 the 576-token picture's text follows llama.cpp for 336 of 342 characters); it
+has not been run with the present ones yet.
 
 The larger models were run with pictures on the L4, each through its committed manifest
 (`createVision(engine)` with no URL): Ternary-Bonsai-2 9B, Ternary-Bonsai-2 27B and Bonsai 27B.
