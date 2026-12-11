@@ -69,6 +69,7 @@
     "test:kernels": "npm run gen:shaders && python3 tools/gen-kernel-cases.py && node scripts/verify-kernels.mjs",
     "test:hybrid": "python3 tools/gen-synth-qwen35.py && python3 tools/gen-synth-qwen35.py --variant pq2 && python3 tools/gen-synth-qwen35.py --variant ptq1 && python3 tools/gen-synth-qwen35.py --variant q2 && npm run build && node scripts/verify-hybrid.mjs",
     "test:safari": "npm run build && node scripts/verify-safari.mjs",
+    "test:firefox": "npm run build && node scripts/verify-firefox.mjs",
     "test:27b": "npm run build && node scripts/verify-27b-live.mjs",
     "test:demo": "npm run build && node scripts/verify-demo.mjs",
     "test:t2": "npm run build && node scripts/verify-t2.mjs",

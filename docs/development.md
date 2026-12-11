@@ -11,10 +11,13 @@ npm run typecheck
 npm run test:sampler  # sampler parity vs transformers.js v4.2.0
 npm run test:pld      # prompt-lookup drafter unit checks
 npm run test:chat     # bitgpu/chat: stream logic, orchestration, template/encode parity vs transformers.js
+npm run test:gguf     # bitgpu/gguf: the header parser and the manifests it builds against the committed ones
+npm run test:unpack   # the stream transforms that unpack GGUF weight blocks (Q1_0, Q2_0, PQ2_0, PTQ1_0, BF16)
 npm run test:fetch    # the network reads (src/fetch.ts) against a mocked fetch: load progress phases,
                       # HTTP errors, abort, Range reads
 npm run check:publish # publint + are-the-types-wrong
 npm run test:demo     # drives examples/chat.html?dev in Chrome (needs two models' weights on disk)
+npm run test:firefox  # the installed Firefox (below); exits 77 (skipped) when there is none
 ```
 
 ## GPU verification gate
@@ -99,6 +102,20 @@ CHROME_BIN=/usr/bin/google-chrome \
 CHROME_ARGS='--use-angle=vulkan --enable-features=Vulkan --disable-vulkan-surface' \
 npm run test:kernels
 ```
+
+**Firefox.** `npm run test:firefox` runs a smoke test in the installed Firefox, which has no
+WebDriver setup to drive: the script opens one page in it (`open -a Firefox` on macOS, the
+`firefox` binary elsewhere, or `FIREFOX=<binary or .app>`), the page fetches its job from the
+script's server, runs it and posts its log lines and result back. It checks for a hardware
+adapter (not a software fallback), runs the fast package gate on the 1.7B (`verify.html?fast=1`
+in a frame), the 1.7B's greedy tokens against the known-good ids, a device destroyed
+mid-decode, the 2B's greedy tokens against llama.cpp's, one picture through `bitgpu/vision`
+against numpy, and which manifests in `models/` would ask for a buffer over the adapter's
+limit; each part runs when its files are staged, and it prints decode, prefill and picture
+times. It exits 0 on a pass, 1 on a failure and 77 (skipped) when no Firefox is found. It is
+not in the hosted CI (the runners have no Firefox with a hardware adapter). Firefox is never
+quit; the tab is left showing "done". `BROWSER=chrome node scripts/verify-firefox.mjs` runs the
+same job in Chrome, for comparison.
 
 **The 1-bit hybrid against 0.28.** Since 0.29 the 1-bit hybrid (Bonsai-27B) loads the
 projections of one input as one weight, as the other models do (gate|up, run with the SwiGLU in

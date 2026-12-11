@@ -190,15 +190,23 @@ export async function safariSession({ scriptTimeoutMs = 900000, pageLoadMs = 600
 
 /** How to open a URL in the installed Firefox: { cmd, args } or null when none is found. */
 export function firefoxOpener() {
+  const onPath = (name) => {
+    const found = spawnSync(process.platform === 'win32' ? 'where' : 'which', [name], { encoding: 'utf8' })
+    return found.status === 0 && found.stdout.trim() ? found.stdout.trim().split('\n')[0] : null
+  }
   const env = process.env.FIREFOX
-  if (env) return env.endsWith('.app') ? { cmd: 'open', args: ['-a', env] } : { cmd: env, args: [] }
+  if (env) {
+    if (env.endsWith('.app')) return existsSync(env) ? { cmd: 'open', args: ['-a', env] } : null
+    const bin = existsSync(env) ? env : onPath(env)
+    return bin ? { cmd: bin, args: [] } : null
+  }
   if (process.platform === 'darwin') {
     for (const app of ['/Applications/Firefox.app', join(process.env.HOME ?? '', 'Applications', 'Firefox.app')])
       if (existsSync(app)) return { cmd: 'open', args: ['-a', app] }
     return null
   }
-  const found = spawnSync(process.platform === 'win32' ? 'where' : 'which', ['firefox'], { encoding: 'utf8' })
-  return found.status === 0 && found.stdout.trim() ? { cmd: found.stdout.trim().split('\n')[0], args: [] } : null
+  const bin = onPath('firefox')
+  return bin ? { cmd: bin, args: [] } : null
 }
 
 let jobSeq = 0
