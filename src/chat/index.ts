@@ -173,8 +173,10 @@ export interface ChatSendOptions {
    *  machine (invalid candidates are never sampled), and generation ends when the root value
    *  closes. `{ json: { schema } }` additionally enforces a JSON Schema SUBSET token-by-token -
    *  value types, `properties`/`required`/`additionalProperties: false`, `items`,
-   *  `minItems`/`maxItems`, string `enum`, `integer` - so the reply cannot even be shaped wrong
-   *  (an array that must hold 5 items cannot close at 1). Unsupported schema keywords throw
+   *  `minItems`/`maxItems`, string `enum` / `const`, `integer`, discriminated `oneOf` / `anyOf`,
+   *  local `$ref`s to `$defs`, nullable values (`type: [T, 'null']`, a null branch) - so the
+   *  reply cannot even be shaped wrong (an array that must hold 5 items cannot close at 1).
+   *  Unsupported schema keywords throw
    *  loudly up front. Check `finishReason === 'stop'` - `'length'` means maxTokens cut the value
    *  short. Forces `think: false` and disables `promptLookup`. The guarantee is structural, not
    *  semantic: a schema makes the output parse into the right shape, not be true. */

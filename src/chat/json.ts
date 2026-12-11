@@ -248,8 +248,8 @@ export function findDiscriminator(branches: JsonSchema[]): string | null {
   return null
 }
 
-/** Validate a schema against the enforceable subset; throws listing anything unsupported. The
- *  schema is resolved first (resolveJsonSchema: `$ref`, nullable forms, `const`, `anyOf`). */
+/** Validate a schema against the enforceable subset; throws listing anything unsupported. Local
+ *  `$ref`s, nullable forms, `const` and `anyOf` are resolved first. */
 export function validateJsonSchema(schema: JsonSchema, path = 'schema', isRoot = true): void {
   validateNode(resolveJsonSchema(schema, path), path, isRoot, new Set())
 }
