@@ -133,7 +133,7 @@ The options that matter most:
 | Option | Values | What it does |
 | --- | --- | --- |
 | `activation` | `'int8'` (default), `'f32'`, `'f16'` | arithmetic of the decode matmuls |
-| `kvCache` | `'f32'` (default), `'f16'`, `'q8'` | KV cache storage; `'q8'` holds a 4x longer window in the same memory |
+| `kvCache` | `'f32'` (default), `'f16'`, `'q8'` | KV cache storage; `'f32'` is exact, `'q8'` (opt-in) holds a 3.5x longer window in the same memory and decodes faster deep into a conversation, with logits that differ slightly from `'f32'` |
 | `maxSeqLen` | tokens | size of the KV window |
 | `overflow` | `'error'` (default), `'sinks'` | `'sinks'` keeps the first tokens and a rolling window, for chats of any length |
 

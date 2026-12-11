@@ -76,11 +76,11 @@ The KV cache is what grows with conversation length (~224 KB per position at f32
 Bonsai-1.7B; `maxSeqLen` caps it). `kvCache` selects its **storage** precision - attention
 arithmetic always stays f32, values are compressed once at cache-write:
 
-| Mode | Bytes/value | KV memory | Requires |
+| Mode | Bytes/value | Per token, Bonsai-1.7B | Requires |
 | --- | --- | --- | --- |
-| `'f32'` (default) | 4 | 1x | - |
-| `'f16'` | 2 | 1/2 | `shader-f16` (silently falls back to f32 without it) |
-| `'q8'` | ~1.125 | ~1/4 | nothing - works on every WebGPU adapter |
+| `'f32'` (default) | 4 | 224 KB | - |
+| `'f16'` | 2 | 112 KB | `shader-f16` (silently falls back to f32 without it) |
+| `'q8'` | 1.125 | 63 KB | nothing - works on every WebGPU adapter |
 
 ```ts
 const engine = await createEngine({ modelUrl, kvCache: 'q8', maxSeqLen: 4096 })
@@ -95,8 +95,17 @@ greedy continuations against f32 on every Bonsai size and both kernel paths, and
 agrees on the 32 gated tokens (67 to 96 of 96 over three short runs, by decode mode), 24/24 after a 400-token prompt and 48/48 after a
 1500-token prompt (logits cosine >= 0.99997). Deep into a conversation `'q8'` and `'f16'`
 decode faster than `'f32'`, because attention reads fewer bytes ([numbers](#deep-context)).
-Reach for `'q8'` to run a 4x longer window in the same VRAM (or the same window on smaller
-GPUs); keep the default `'f32'` when bit-exact reproducibility is the point.
+`'f32'` is the default because it is the exact one; `'q8'` is the opt-in for long
+conversations and for memory. It holds a 3.5x longer window in the same VRAM, and its cost
+and gain on the 1.7B (integer decode, Chrome 159, MacBook Air M1, 0.29) are:
+
+| | `'f32'` | `'q8'` |
+| --- | --- | --- |
+| decode, 32-token prompt | 128 tok/s | 126 tok/s |
+| decode after a 4000-token prompt | 39 tok/s | 65 tok/s |
+| prefill, 4000 tokens | 19.5 s | 20.0 s |
+| logits against `'f32'`, 150-token prompt | - | differ by up to 0.6 (cosine 0.99995) |
+
 `engine.capabilities.kvCache` reports what is actually active.
 
 <a id="integer-decode"></a>
@@ -455,8 +464,8 @@ still fitted the GPU's caches at 4000 tokens and gains from 8000 on. What is lef
 is the arithmetic itself, which grows with the square of the prompt. In Safari no waited
 segment took longer than 1.2 s in any of these runs (WebKit ends a GPU job at three). The
 fused form NVIDIA adapters run (`attn1_flash`) keeps its order: it has not been measured.
-Sink mode (`overflow: 'sinks'`) keeps the old order in the scores kernel too: with the key
-rotation at read the new one measured slower, so its prefill is as fast as on 0.25.
+Sink mode (`overflow: 'sinks'`) took the new order in 0.29, when its scores kernels became the
+default cache's ([unbounded conversations](#unbounded-conversations)).
 
 The thread-per-row scores kernel (`attn1_scores`: WebKit's form of the stage at every depth,
 and the short form elsewhere) also adds four key words per loop step, as (a + b) + (c + d),
@@ -564,6 +573,7 @@ const engine = await createEngine({ modelUrl /* Bonsai-27B */, activation: 'f16'
 
 `engine.capabilities.activation` reports whether it engaged.
 
+<a id="unbounded-conversations"></a>
 ### Unbounded conversations (`overflow: 'sinks'`)
 
 By default a conversation that outgrows `maxSeqLen` throws. `overflow: 'sinks'` switches to a
@@ -581,14 +591,45 @@ their cache-relative position (the StreamingLLM reference scheme), so eviction i
 byte-exact compaction - nothing is ever re-rotated or, under q8, requantized. This is the
 combination llama.cpp cannot offer (its context shift rewrites roped K in place and is
 disabled for quantized K caches); here `q8 + sinks` is the flagship pairing: unbounded chat in
-a quarter of the memory. The guarantees follow the mode philosophy: within-mode decoding is
+28% of the memory. The guarantees follow the mode philosophy: within-mode decoding is
 exact and deterministic (same seed -> same tokens, across evictions; gated on real hardware),
-and **before the first eviction f32+sinks is bit-identical to default f32** (gated against the
-known-good ids). After an eviction the model genuinely forgets the evicted middle - that is
-the trade, by design: prefer it over hard failure for open-ended chat; prefer `'error'` plus
+and **before the first eviction f32+sinks is bit-identical to default f32**: the logits of a
+150-token prompt and of the decode steps after it, gated bit for bit in Chrome and Safari. A
+`'q8'` window quantizes unroped keys where plain `'q8'` quantizes roped ones, so its bits are
+its own; it is held to the q8 bar (above). After an eviction the model genuinely forgets the
+evicted middle - that is the trade, by design: prefer it over hard failure for open-ended chat; prefer `'error'` plus
 prompt-side trimming when every token of context must count. Prompts longer than the window
 still throw (`bitgpu/chat`'s `onOverflow` handles that side). Snapshots keep working - sink
 mode saves version-2 snapshots (restore requires sink mode with the same `sinkTokens`).
+
+What it costs, measured on the 1.7B before any eviction (integer decode, MacBook Air M1, the
+same session; 0.28 -> 0.29):
+
+| Chrome 159, tok/s | decode, 32-token prompt | decode after 4000 tokens | prefill, 4000 tokens |
+| --- | --- | --- | --- |
+| `'f32'`, no sinks | 128 | 39.5 | 19.5 s |
+| `'f32'` + sinks | 88 -> **126** | 31 -> **38** | 32.6 -> **21.3 s** |
+| `'q8'`, no sinks | 126 | 65 | 20.0 s |
+| `'q8'` + sinks | 86 -> **126** | 41 -> **60** | 28.0 -> **22.7 s** |
+
+| Safari 27.2, tok/s | decode, 32-token prompt | decode after 4000 tokens | prefill, 4000 tokens |
+| --- | --- | --- | --- |
+| `'f32'`, no sinks | 78 | 30.5 | 20.7 s |
+| `'f32'` + sinks | 75 -> 76 | 29.5 -> **28.6** | 32.5 -> **23.8 s** |
+| `'q8'`, no sinks | 71-73 | 44.5 | 22.7 s |
+| `'q8'` + sinks | 72 -> 73-74 | 35.5 -> **42-43** | 31.4 -> **24.8 s** |
+
+Up to 0.28 sink mode decoded one batch at a time (about 3 ms a token in Chrome at a short
+context) and scored the keys with one thread per key row where the default cache uses
+subgroups, summing each row in a long serial chain. In 0.29 a second batch stays in flight (a
+batch that has to evict first waits for the one before it) and the scores kernels rotate each
+key at read in the default's forms. Safari decodes one batch at a time with or without sinks
+(its time budget), so there only the kernels changed. What is left is the rotation itself:
+the cosine and sine tables are read with every key, which costs the most with `'q8'`, whose
+keys are the smallest. With an f32 cache in Safari, deep into a conversation, the window now
+decodes 3% slower than 0.28's, whose bits were not the default's: the exact form reads each
+key word twice (as itself and as its partner's partner), and a form that read each once, with
+the sums in the same order, did not give the default's bits on the M1.
 
 ### Speculative decoding: why only `promptLookup`
 

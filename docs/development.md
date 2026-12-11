@@ -22,8 +22,9 @@ committed reference fixtures in `test-fixtures/forward-<tag>/`, known-good greed
 parity, determinism, KV reuse/growth, prompt-lookup identity, KV snapshot save/restore round
 trips - including into a fresh engine - the f16/q8 KV-mode sections: within-mode exactness
 plus greedy agreement vs f32 out to a 1500-token prompt, the rolling-window section:
-pre-eviction bit-exactness, 600 tokens through a 192-token window, determinism across
-evictions) against the **built package** and prints `PACKAGE OK` or `REGRESSION`.
+pre-eviction bit-exactness of the f32 window's logits against the default cache's, 600 tokens
+through a 192-token window, determinism across evictions, pipelined decode against one batch
+at a time) against the **built package** and prints `PACKAGE OK` or `REGRESSION`.
 
 It needs model weights, which are not committed. Stage the baseline model (Bonsai-1.7B,
 ~240 MB) into `examples/model-1.7b-gguf`:
@@ -66,8 +67,9 @@ node scripts/verify-vision-tower.mjs <mmproj.gguf> [picture ...] [--kernels]
                                              #   --kernels also asks the three linear kernels for the same bits
 npm run test:safari                          # the real Safari via safaridriver: a long prompt on the real Bonsai-1.7B with
                                              #   default settings (WebKit kills GPU jobs that run 3 s - Chrome gates cannot
-                                             #   see that). Needs Safari 26+ and "Allow remote automation". Local only (Safari
-                                             #   on hosted CI Macs has no WebGPU adapter): run before every release.
+                                             #   see that), and the rolling window's bits against the default cache's. Needs
+                                             #   Safari 26+ and "Allow remote automation". Local only (Safari on hosted CI
+                                             #   Macs has no WebGPU adapter): run before every release.
 ```
 
 **The 1-bit hybrid against 0.28.** Since 0.29 the 1-bit hybrid (Bonsai-27B) loads the
