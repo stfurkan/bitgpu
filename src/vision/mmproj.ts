@@ -224,10 +224,10 @@ export async function loadMmproj(device: GPUDevice, url: string, opts: MmprojLoa
       }
       place(t, buf)
     }
-    // Read on to the end of the stream (the last tensor normally ends the file; at most 1 MiB
-    // more is read) before letting go: a cache (bitgpu/cache) then stores the file as its stream
-    // ends, inside this read, instead of in a cancel this load would not wait for (test:cache
-    // found the entry missing after such a load now and then).
+    // Read on to the end of the stream before letting go (at most 1 MiB more; the last tensor
+    // normally ends the file, a writer may pad it to the alignment): bitgpu/cache stores a file
+    // only once every byte of it has gone through, and it commits the entry before it hands out
+    // the last byte, so after this read a cached vision file is stored, padding or not.
     for (let extra = 0; extra < 1 << 20; ) {
       const { done, value } = await reader.read()
       if (done) break

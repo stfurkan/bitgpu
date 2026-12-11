@@ -78,6 +78,8 @@ const FILES = {
   'g.bin': { size: 3 * MB, o: SLOW },
   'h.bin': { size: 3 * MB, o: SLOW },
   'q.bin': { size: 3 * MB, o: { chunk: 256 << 10 } },
+  'k.bin': { size: 3 * MB, o: { chunk: 256 << 10 } },
+  'l.bin': { size: 3 * MB, o: { chunk: 256 << 10 } },
   'html.json': { body: Buffer.from('<!doctype html><title>spa</title>'), o: { type: 'text/html' } },
   'reset.bin': { size: 3 * MB, o: { resetAfter: MB, faultTimes: 1, chunk: 256 << 10 } },
   'stall.bin': { size: 3 * MB, o: { stallAfter: 512 << 10, faultTimes: 1, chunk: 128 << 10 } },
@@ -250,6 +252,28 @@ async function battery(a) {
       await r.cancel()
       const [, n] = await nreq(async () => readAll(await cache.fetchStream(u('h.bin'))))
       check('a cancel after the last announced byte keeps the entry', (await cache.has(u('h.bin'))) && n === 0, `${n} request(s)`)
+    }
+    for (const [how, name] of [['cancels without waiting for the cancel', 'k.bin'], ['drops the stream (no cancel, no read to the end)', 'l.bin']]) {
+      // the entry is committed before the last announced byte is handed out, so it is there
+      // the moment the reader has it, whatever the reader does next
+      const s = await cache.fetchStream(u(name))
+      const r = s.getReader()
+      let got = 0
+      while (got < a.expect[name].size) got += (await r.read()).value.byteLength
+      if (name === 'k.bin') r.cancel().catch(() => {})
+      const stored = await cache.has(u(name))
+      const [b, n] = await nreq(async () => readAll(await (await open()).fetchStream(u(name))))
+      check(`a reader that takes the last announced byte and ${how}: the entry is there at once, the next read makes no request`, stored && n === 0 && (await sha(b)) === a.expect[name].sha, `stored ${stored}, ${n} request(s)`)
+    }
+    {
+      // what the cancel rule above does not rely on: reader.cancel() settles only after the
+      // source's own cancel has (the streams standard), measured here in this browser
+      let srcDone = false
+      const s = new ReadableStream({ pull: (c) => c.enqueue(new Uint8Array(1)), cancel: async () => { await new Promise((res) => setTimeout(res, 50)); srcDone = true } }, { highWaterMark: 0 })
+      const r = s.getReader()
+      await r.read()
+      await r.cancel()
+      check("reader.cancel() resolves after the source's async cancel settled", srcDone)
     }
     {
       const ac = new AbortController()
@@ -463,7 +487,7 @@ async function battery(a) {
     // -- list / delete / has / estimate --
     {
       const list = await cache.list()
-      const want = ['b.json', 'a.bin', 'c.bin', 'd.bin', 'norange.bin', 'reset.bin', 'g.bin', 'h.bin', 'stall.bin', 'e.bin', 'f.bin', 'nolen.bin', 'fail500.bin', 'q.bin'].map((x) => u(x)).concat([u('a.bin', a.xbase)])
+      const want = ['b.json', 'a.bin', 'c.bin', 'd.bin', 'norange.bin', 'reset.bin', 'g.bin', 'h.bin', 'k.bin', 'l.bin', 'stall.bin', 'e.bin', 'f.bin', 'nolen.bin', 'fail500.bin', 'q.bin'].map((x) => u(x)).concat([u('a.bin', a.xbase)])
       const got = list.map((x) => x.url)
       check('list() names every stored file with its size', want.every((x) => got.includes(x)) && got.length === want.length && list.every((x) => typeof x.storedAt === 'number' && x.bytes > 0), `${got.length} entries`)
       const sizeOk = list.filter((x) => x.url.startsWith(`${a.base}/`)).every((x) => x.bytes === a.expect[x.url.split('/').pop()].size)
@@ -669,10 +693,8 @@ async function engineJob(a) {
           const vlocks = await vheld()
           const v3 = await createVision(e2, { mmprojUrl: vu, ...cache })
           v3.dispose()
-          // vision stops after the last tensor and cancels the stream: the entry is committed
-          // by that cancel, which the load does not wait for
-          let stored = false
-          for (let t = 0; t < 2000 && !(stored = await cache.has(vu)); t += 20) await new Promise((r) => setTimeout(r, 20))
+          // the cache commits before it hands out the last byte: stored once the load is done
+          const stored = await cache.has(vu)
           check(`${tag} a vision load that fails mid-stream lets go of the file: no write lock left, the next load stores it`, /fails on purpose/.test(vthrown?.message ?? '') && vlocks === 0 && stored, `${say(vthrown)}; ${vlocks} lock(s) after ${vwaited} ms`)
         }
         if (m.gguf) {

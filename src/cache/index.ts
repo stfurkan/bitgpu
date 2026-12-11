@@ -318,7 +318,7 @@ class Cache implements ModelCache {
           notStored(url, e)
         }
       }
-      return this.#download(url, res, writer, release)
+      return this.#download(url, res, writer, release, key)
     } catch (e) {
       release?.()
       throw e
@@ -372,38 +372,57 @@ class Cache implements ModelCache {
 
   /** A network body handed to the caller chunk by chunk. With a writer, each chunk is written to
    *  storage before it is handed on, and the next one is read only when the caller asks for it,
-   *  so the file never accumulates in memory. The entry is committed when the body ended with
-   *  every announced byte (or the caller cancelled after receiving every announced byte); a
-   *  network error, an abort, the caller cancelling earlier, or a failed write (quota) discards
-   *  it - the caller's read goes on from the network in the last case. */
-  #download(url: string, res: Response, writer: Writer | null, release: (() => void) | null): { stream: ReadableStream<Uint8Array>; total: number } {
+   *  so the file never accumulates in memory. The entry is committed, and the write lock
+   *  released, before the chunk holding the last announced byte is handed on (when the server
+   *  announced no length: when the body ends). So once a caller holds every byte the entry
+   *  exists, whatever the caller does next: read to the end, cancel with or without waiting for
+   *  the cancel, or drop the stream. A network error, an abort, the caller cancelling earlier,
+   *  or a failed write (quota) discards it - the caller's read goes on from the network in the
+   *  last case. */
+  #download(url: string, res: Response, writer: Writer | null, release: (() => void) | null, key?: string): { stream: ReadableStream<Uint8Array>; total: number } {
     const total = announced(res)
     const reader = (res.body ?? new Response(new Uint8Array(0)).body!).getReader()
     const onProgress = this.#o.onProgress
+    const store = this.#store
     let w = writer
     let loaded = 0
+    let committed = false
     const drop = async (): Promise<void> => {
       const x = w
       w = null
       await x?.abort().catch(() => {})
     }
     const end = (): void => release?.()
+    const commit = async (): Promise<void> => {
+      const x = w
+      w = null
+      if (!x) return
+      try {
+        await x.commit(loaded)
+        committed = true
+      } catch (e) {
+        notStored(url, e)
+      }
+    }
     const stream = new ReadableStream<Uint8Array>(
       {
         pull: async (c) => {
           try {
             const { done, value } = await reader.read()
             if (done) {
-              const x = w
-              w = null
-              if (x && total && loaded !== total) {
-                await x.abort().catch(() => {})
+              if (w && total && loaded !== total) {
+                await drop()
                 notStored(url, `the body had ${loaded} bytes, the server announced ${total}`)
-              } else if (x) {
-                await x.commit(loaded).catch((e: unknown) => notStored(url, e))
-              }
+              } else await commit()
               end()
               return c.close()
+            }
+            if (committed && key && store) {
+              // more bytes than announced (a server that cannot happen with HTTP framing, kept
+              // honest anyway): the stored copy is not this body, remove it
+              committed = false
+              await store.remove(key).catch(() => false)
+              notStored(url, `the body went on past the ${total} bytes the server announced`)
             }
             if (w) {
               try {
@@ -414,6 +433,10 @@ class Cache implements ModelCache {
               }
             }
             loaded += value.byteLength
+            if (w && total && loaded === total) {
+              await commit()
+              end()
+            }
             c.enqueue(value)
             onProgress?.({ url, loaded, total, cached: false })
           } catch (e) {
@@ -424,12 +447,8 @@ class Cache implements ModelCache {
         },
         cancel: async (r) => {
           await reader.cancel(r).catch(() => {})
-          // A reader that stops after the last announced byte (bitgpu/vision stops after the
-          // last tensor) has read the whole file: keep it. Anything shorter is discarded.
-          const x = w
-          w = null
-          if (x && total && loaded === total) await x.commit(loaded).catch((e: unknown) => notStored(url, e))
-          else await x?.abort().catch(() => {})
+          // a writer still open here has not seen every announced byte: discard it
+          await drop()
           end()
         },
       },

@@ -79,11 +79,12 @@ caches.
 A read of a file that is not stored is a plain CORS-mode `fetch`. Its body goes to the caller
 chunk by chunk, and each chunk is written to storage before it is handed on; the next chunk is
 read from the network only when the caller asks for it, so the file never sits whole in memory
-and a slow consumer (the GPU upload) or a slow disk holds the download back. The entry is
-committed - the meta record written - only when the body ended with every byte the server
-announced (its `Content-Length`), or when the caller stopped right after the last announced byte
-(`bitgpu/vision` stops after the last tensor). Without a length from the server the body is
-stored when it ends normally.
+and a slow consumer (the GPU upload) or a slow disk holds the download back. When the server
+announced a length (its `Content-Length`), the entry is committed - the meta record written - and
+the write lock released as soon as the last announced byte is written, before the chunk that
+holds it is handed to the caller: a caller that has every byte finds the entry there, whatever
+it does next (reads on to the end, cancels with or without waiting for the cancel, or drops the
+stream). Without a length from the server the body is stored when it ends normally.
 
 Nothing is stored, and nothing partial is left, when the download fails (a reset connection, an
 HTTP error), when the cache's `signal` aborts it, when the caller cancels the stream before the
@@ -124,7 +125,8 @@ origin; a per-context set where Web Locks are missing) and stores the file; the 
 the network without storing and never wait for the first. One entry results.
 
 **Cancel what you stop reading.** The write lock of a first read is released when its stream
-ends, fails or is cancelled. A consumer that drops a `fetchStream` stream half-read without
+has delivered its last announced byte, ends, fails or is cancelled. A consumer that drops a
+`fetchStream` stream half-read without
 `reader.cancel()` (or `stream.cancel()`) keeps the lock until the page closes, and until then no
 tab stores that file (reads still work, from the network). The engine, `bitgpu/vision` and
 `bitgpu/gguf` cancel on every error path (`npm run test:cache` fails a load mid-stream and checks
