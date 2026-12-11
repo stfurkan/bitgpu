@@ -315,8 +315,13 @@ What it guarantees:
   conversation until a turn runs); a prewarm is not replayed, so call `prewarm()` again if you
   rely on it (for `save({ delta: true })`). `reset()` during a recovery does nothing (the new
   chat starts empty).
-- `create()` failing for another reason (the network) rejects the waiting call with that error;
-  the next call tries again.
+- `create()` failing for another reason (the network) rejects the waiting call with that error,
+  and the next call tries `create()` again (also after an idle loss, whose failed recovery has
+  no call to report to: the next call meets the lost engine and recovers anew). Each attempt
+  counts toward `maxRecoveries`; past it the `DeviceLostError` is what calls get.
+- A send whose `signal` aborts while it waits for a recovery (on a hidden page that can be a
+  long wait) rejects at once with the signal's reason; the recovery goes on for later calls.
+- After `dispose()` every method, `countTokens` included, throws.
 
 The result is a `Chat` with three more members: `engine` (the current one), `recoveries`
 (recoveries since the last completed call) and `dispose()` (release the current parts and

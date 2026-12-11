@@ -2247,10 +2247,56 @@ await (async () => {
       delete (globalThis as { document?: unknown }).document
     }
   }
+  // create() failing for another reason, again and again: every call retries it and rejects with
+  // its error, never runs on the released engine, never hangs; past maxRecoveries the loss
+  {
+    let fail = false
+    const { chat, engines } = await setup({ maxRecoveries: 3, createFails: () => (fail ? new Error('network down') : null) })
+    fail = true
+    engines[0].kill() // an idle loss: its failed recovery is not lost, the next call meets it
+    await tick(5)
+    const msgs: string[] = []
+    for (let i = 0; i < 4; i++) {
+      const t0 = performance.now()
+      try { await chat.send([U('a')]); msgs.push('resolved') } catch (e) { msgs.push(`${(e as Error).name}: ${(e as Error).message} (${(performance.now() - t0) < 3000 ? 'prompt' : 'slow'})`) }
+    }
+    check('create() failing each time: each call retries it and rejects with its error, then the loss past maxRecoveries', engines.length === 1 && msgs.slice(0, 2).every((m) => /^Error: network down \(prompt\)/.test(m)) && /^DeviceLostError/.test(msgs[3]), JSON.stringify(msgs))
+  }
+  // an aborted signal while the call waits for a recovery (a hidden page) rejects it at once
+  {
+    const listeners = new Set<() => void>()
+    const doc = { visibilityState: 'hidden', addEventListener: (_: string, f: () => void) => listeners.add(f), removeEventListener: (_: string, f: () => void) => listeners.delete(f) }
+    ;(globalThis as { document?: unknown }).document = doc
+    try {
+      const { chat, engines, recovered } = await setup()
+      engines[0].kill()
+      await tick(5)
+      const ac = new AbortController()
+      const p = chat.send([U('a')], { signal: ac.signal })
+      await tick(10)
+      const t0 = performance.now()
+      ac.abort(new DOMException('stopped by the user', 'AbortError'))
+      let e: unknown = null
+      try { await p } catch (x) { e = x }
+      check('signal aborted during a recovery: the call rejects with the abort reason at once', (e as Error)?.name === 'AbortError' && /stopped by the user/.test((e as Error).message) && performance.now() - t0 < 50 && recovered.length === 0)
+      let e2: unknown = null
+      try { await chat.send([U('a')], { signal: AbortSignal.abort() }) } catch (x) { e2 = x }
+      check('an already aborted signal does not wait for the recovery either', (e2 as Error)?.name === 'AbortError')
+      doc.visibilityState = 'visible'
+      for (const f of [...listeners]) f()
+      const r = await chat.send([U('a')])
+      check('... and the recovery goes on for the next call', recovered.length === 1 && r.text === 'reply from engine 2')
+    } finally {
+      delete (globalThis as { document?: unknown }).document
+    }
+  }
   // dispose
   {
     const { chat, engines } = await setup({ vision: true })
     chat.dispose()
+    let ct: unknown = null
+    try { chat.countTokens([U('a')]) } catch (x) { ct = x }
+    check('dispose(): countTokens throws the disposed error like every other method', /was disposed/.test((ct as Error)?.message ?? ''))
     let e: unknown = null
     try { await chat.send([U('a')]) } catch (x) { e = x }
     check('dispose(): releases the parts, later calls reject, a loss after it recovers nothing', engines[0].disposed === 1 && /was disposed/.test((e as Error)?.message ?? '') && engines.length === 1)

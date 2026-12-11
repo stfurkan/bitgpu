@@ -214,11 +214,24 @@ export async function createRecoverableChat(o: RecoverableChatOptions): Promise<
       await recovering
     }
   }
+  /** `p`, or the abort reason as soon as `signal` aborts (a call waiting for a recovery, which
+   *  may wait for a hidden page indefinitely, gives up when its caller does). */
+  const abortable = <T>(p: Promise<T>, signal?: AbortSignal): Promise<T> => {
+    if (!signal) return p
+    if (signal.aborted) return Promise.reject(signal.reason)
+    return new Promise<T>((resolve, reject) => {
+      const onAbort = (): void => reject(signal.reason)
+      signal.addEventListener('abort', onAbort, { once: true })
+      p.then(resolve, reject).finally(() => signal.removeEventListener('abort', onAbort))
+    })
+  }
   /** Run `fn` on the current chat; on a device loss recover, then run it again (when nothing was
-   *  emitted and retry allows) or reject with the loss. */
-  const call = async <R>(fn: (c: Chat) => Promise<R>, emitted: () => boolean): Promise<R> => {
+   *  emitted and retry allows) or reject with the loss. A recovery whose create() failed for
+   *  another reason (also one started by an idle loss) is tried again by the next call: the
+   *  released chat's engine is still lost, so the call meets the loss and recovers anew. */
+  const call = async <R>(fn: (c: Chat) => Promise<R>, emitted: () => boolean, signal?: AbortSignal): Promise<R> => {
     for (;;) {
-      await ready()
+      await abortable(ready(), signal)
       const g = gen
       try {
         const r = await fn(cur.chat)
@@ -226,7 +239,7 @@ export async function createRecoverableChat(o: RecoverableChatOptions): Promise<
         return r
       } catch (e) {
         if (!isLost(e) || disposed) throw e
-        await recover(g, e.info, e)
+        await abortable(recover(g, e.info, e), signal)
         if (retry === 'never' || emitted()) throw e
       }
     }
@@ -249,7 +262,7 @@ export async function createRecoverableChat(o: RecoverableChatOptions): Promise<
         so.onToolCall?.(c)
       },
     }
-    return call((c) => c.send(messages, opts), () => out)
+    return call((c) => c.send(messages, opts), () => out, so.signal)
   }
 
   return {
@@ -299,7 +312,10 @@ export async function createRecoverableChat(o: RecoverableChatOptions): Promise<
       return gen()
     },
     prewarm: (messages: ChatMessage[], opts?: { tools?: ChatTool[] }) => call((c) => c.prewarm(messages, opts), () => false),
-    countTokens: (messages: ChatMessage[], opts?: { addGenerationPrompt?: boolean; think?: boolean; tools?: ChatTool[]; reasoningEffort?: ReasoningEffort; preserveThinking?: boolean }) => cur.chat.countTokens(messages, opts),
+    countTokens: (messages: ChatMessage[], opts?: { addGenerationPrompt?: boolean; think?: boolean; tools?: ChatTool[]; reasoningEffort?: ReasoningEffort; preserveThinking?: boolean }) => {
+      if (disposed) throw disposedError()
+      return cur.chat.countTokens(messages, opts)
+    },
     reset: (): void => {
       if (disposed) throw disposedError()
       if (failed) throw failed
