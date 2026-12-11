@@ -1929,5 +1929,250 @@ await (async () => {
   }
 })()
 
+// ── (P) createRecoverableChat on mock engines that lose their device ─────────────────────────
+console.log('\n(P) createRecoverableChat (mock engines; the GPU version is in test:lost)')
+await (async () => {
+  const { createRecoverableChat } = await import('../src/chat/index')
+  const { json, config } = miniTokenizer()
+  const tk = new ChatTokenizer(json, config)
+  class LostError extends Error {
+    override readonly name = 'DeviceLostError'
+    constructor(readonly info: { reason: string; message: string }) { super(`the GPU device was lost (${info.reason})`) }
+  }
+  type Eng = Engine & { kill(): void; disposed: number; dead: boolean; n: number; killAt: number | null; killOnCall: boolean; replies: string[] }
+  /** an engine whose device can be lost: kill() rejects what runs and everything after, like the real one */
+  const lostEngine = (n: number): Eng => {
+    let resolveLost!: (i: { reason: string; message: string }) => void
+    const lost = new Promise<{ reason: string; message: string }>((r) => (resolveLost = r))
+    let err: LostError | null = null
+    const e = {
+      n, disposed: 0, dead: false, killAt: null as number | null, killOnCall: false, replies: [] as string[],
+      lost,
+      kill(): void {
+        if (e.dead) return
+        e.dead = true
+        err = new LostError({ reason: 'unknown', message: `engine ${n}` })
+        resolveLost(err.info)
+      },
+      alive(): void { if (err) throw err },
+      async generate(_ids: number[], o: GenerateOptions = {}): Promise<GenerateResult> {
+        if (err) throw err
+        if (e.killOnCall) { e.kill(); throw err }
+        const toks = tk.encode(e.replies.shift() ?? `reply from engine ${n}`, false)
+        const out: number[] = []
+        for (const t of toks) {
+          await Promise.resolve()
+          if (e.killAt !== null && out.length === e.killAt) { e.kill(); throw err }
+          out.push(t)
+          o.onToken?.(t)
+        }
+        return { tokens: out, prefillMs: 1, decodeMs: 1, tokensPerSecond: 1, timing: { recordMs: 0, gpuMs: 0, readbackMs: 0 } }
+      },
+      async prefill(): Promise<{ prefillMs: number }> { if (err) throw err; return { prefillMs: 1 } },
+      resetCache(): void { if (err) throw err },
+      async saveCache() { if (err) throw err; return { version: 1 as const, kvCache: 'f32' as const, model: { layers: 1, kvHeads: 1, headDim: 32, hidden: 32, vocab: 300 }, ids: [1], data: new ArrayBuffer(0) } },
+      async restoreCache(): Promise<void> { if (err) throw err },
+      dispose(): void { e.disposed++; resolveLost({ reason: 'destroyed', message: '' }) },
+      capabilities: { maxSeqLen: 4096 },
+    }
+    return e as never
+  }
+  const tick = (ms = 0): Promise<void> => new Promise((r) => setTimeout(r, ms))
+  const U = (c: string): ChatMessage => ({ role: 'user', content: c })
+  const setup = async (o: { retry?: 'before-output' | 'never'; maxRecoveries?: number; waitForVisible?: boolean; vision?: boolean; dispose?: boolean; createFails?: () => Error | null; killEach?: () => boolean } = {}) => {
+    const engines: Eng[] = []
+    const visions: Array<{ disposed: number }> = []
+    const recovered: Array<{ attempt: number; info: { reason: string; message: string } }> = []
+    let partsDisposed = 0
+    const chat = await createRecoverableChat({
+      create: async () => {
+        const f = o.createFails?.()
+        if (f) throw f
+        const engine = lostEngine(engines.length + 1)
+        engine.killOnCall = o.killEach?.() ?? false
+        engines.push(engine)
+        const vision = { disposed: 0, dispose(): void { this.disposed++; if (engine.dead) throw new Error('vision dispose on a lost device') } }
+        visions.push(vision)
+        return { engine, chat: await createChat(engine, { tokenizer: { json, config } }), ...(o.vision ? { vision } : {}), ...(o.dispose ? { dispose: () => { partsDisposed++; throw new Error('dispose on a lost device') } } : {}) }
+      },
+      retry: o.retry, maxRecoveries: o.maxRecoveries, waitForVisible: o.waitForVisible,
+      onRecover: (e) => recovered.push(e),
+    })
+    return { chat, engines, visions, recovered, partsDisposed: () => partsDisposed }
+  }
+
+  // never lost: the same results as a plain chat on the same engine
+  {
+    const plainEng = lostEngine(1); plainEng.replies = ['one', 'two']
+    const plain = await createChat(plainEng, { tokenizer: { json, config } })
+    const { chat, engines } = await setup()
+    engines[0].replies = ['one', 'two']
+    const p1 = await plain.send([U('a')]), r1 = await chat.send([U('a')])
+    const p2 = await plain.send([U('a'), { role: 'assistant', content: p1.text }, U('b')]), r2 = await chat.send([U('a'), { role: 'assistant', content: r1.text }, U('b')])
+    check('no loss: tokens, text and cache reuse are those of a plain chat', JSON.stringify([r1.tokens, r1.text, r2.tokens, r2.reusedCache, r2.inputTokenIds]) === JSON.stringify([p1.tokens, p1.text, p2.tokens, p2.reusedCache, p2.inputTokenIds]) && r2.reusedCache)
+    check('no loss: the wrapper exposes the engine and the chat\'s tokenizer', chat.engine === engines[0] && chat.eosTokenId === tk.eosTokenId && chat.countTokens([U('a')]) === plain.countTokens([U('a')]))
+  }
+  // loss while idle: recovered at once, the next send runs on the new engine (full prefill)
+  {
+    const { chat, engines, recovered } = await setup({ vision: true })
+    await chat.send([U('a')])
+    engines[0].kill()
+    await tick(5)
+    check('idle loss: recovered without a call (engine.lost)', engines.length === 2 && recovered.length === 1 && recovered[0].attempt === 1 && recovered[0].info.message === 'engine 1' && chat.engine === engines[1])
+    check('idle loss: the old engine and vision encoder were released', engines[0].disposed === 1)
+    const r = await chat.send([U('a'), { role: 'assistant', content: 'x' }, U('b')])
+    check('idle loss: the next send works, a full prefill on the new engine', r.text === 'reply from engine 2' && !r.reusedCache && chat.recoveries === 0)
+  }
+  // loss before any output: the same call runs again on the new chat, its caller sees one reply
+  {
+    const { chat, engines, recovered } = await setup()
+    engines[0].killOnCall = true
+    let text = ''
+    const r = await chat.send([U('a')], { onText: (d) => (text += d) })
+    check('loss before output: retried silently on a new engine', r.text === 'reply from engine 2' && text === r.text && recovered.length === 1 && engines.length === 2)
+  }
+  // loss after output: that call rejects with the DeviceLostError, nothing twice; the next works
+  {
+    const { chat, engines, recovered } = await setup()
+    engines[0].killAt = 5
+    let text = ''
+    let e: unknown = null
+    try { await chat.send([U('a')], { onText: (d) => (text += d) }) } catch (x) { e = x }
+    check('loss after output: the call rejects with the DeviceLostError', (e as Error)?.name === 'DeviceLostError' && text === 'reply' && recovered.length === 1, `${(e as Error)?.name} ${JSON.stringify(text)}`)
+    const r = await chat.send([U('a')])
+    check('loss after output: the next call works on the new engine', r.text === 'reply from engine 2' && engines.length === 2)
+  }
+  // a call queued behind the one that was cut is run again (it had emitted nothing)
+  {
+    const { chat, engines } = await setup()
+    engines[0].killAt = 3
+    const p = chat.send([U('a')], { onText: () => {} })
+    const q = chat.send([U('b')])
+    const [rp, rq] = await Promise.allSettled([p, q])
+    check('queued behind a cut call: rejected the cut one, ran the queued one on the new engine', rp.status === 'rejected' && rq.status === 'fulfilled' && rq.value.text === 'reply from engine 2' && engines.length === 2)
+  }
+  // retry 'never'
+  {
+    const { chat, engines, recovered } = await setup({ retry: 'never' })
+    engines[0].killOnCall = true
+    let e: unknown = null
+    try { await chat.send([U('a')]) } catch (x) { e = x }
+    check("retry 'never': a loss before output rejects too, and the chat is recovered", (e as Error)?.name === 'DeviceLostError' && recovered.length === 1 && (await chat.send([U('a')])).text === 'reply from engine 2')
+  }
+  // repeated losses: up to maxRecoveries, then the error reaches the call and every later one
+  {
+    // every engine loses its device on its first call
+    const { chat, engines, recovered } = await setup({ maxRecoveries: 2, killEach: () => true })
+    const t0 = performance.now()
+    let e: unknown = null
+    try { await chat.send([U('a')]) } catch (x) { e = x }
+    const ms = performance.now() - t0
+    check('repeated losses: two recoveries, then the DeviceLostError', (e as Error)?.name === 'DeviceLostError' && recovered.map((r) => r.attempt).join() === '1,2' && engines.length === 3, `${recovered.length} recoveries, ${engines.length} engines`)
+    check('repeated losses: the second recovery waited (backoff 250 ms)', ms >= 240 && ms < 2000, `${ms.toFixed(0)} ms`)
+    let e2: unknown = null
+    try { await chat.send([U('b')]) } catch (x) { e2 = x }
+    check('repeated losses: later calls reject with it at once', e2 === e)
+    let e3: unknown = null
+    try { chat.reset() } catch (x) { e3 = x }
+    check('repeated losses: reset throws it too', e3 === e)
+  }
+  // a successful call resets the count
+  {
+    const { chat, engines } = await setup({ maxRecoveries: 1 })
+    engines[0].killOnCall = true
+    await chat.send([U('a')])
+    engines[1].killOnCall = true
+    const r = await chat.send([U('a')])
+    check('maxRecoveries counts recoveries in a row: a completed call resets it', r.text === 'reply from engine 3' && chat.recoveries === 0)
+  }
+  // release: vision.dispose + engine.dispose, or dispose() alone; their errors on a lost device are ignored
+  {
+    const a = await setup({ vision: true })
+    a.engines[0].killOnCall = true
+    await a.chat.send([U('a')])
+    check('release: vision.dispose() and engine.dispose() are called (a throwing vision dispose is ignored)', a.visions[0].disposed === 1 && a.engines[0].disposed === 1)
+    const b = await setup({ vision: true, dispose: true })
+    b.engines[0].killOnCall = true
+    const r = await b.chat.send([U('a')])
+    check('release: a given dispose() is called instead (its throw is ignored)', b.partsDisposed() === 1 && b.visions[0].disposed === 0 && b.engines[0].disposed === 0 && r.text === 'reply from engine 2')
+  }
+  // stream: before output a silent retry, after output the generator throws
+  {
+    const { chat, engines } = await setup()
+    engines[0].killOnCall = true
+    let acc = ''
+    for await (const d of chat.stream([U('a')])) acc += d
+    check('stream: a loss before the first delta is retried silently', acc === 'reply from engine 2')
+    engines[1].killAt = 4
+    acc = ''
+    let e: unknown = null
+    try { for await (const d of chat.stream([U('a')])) acc += d } catch (x) { e = x }
+    check('stream: a loss after a delta ends the stream with the DeviceLostError', (e as Error)?.name === 'DeviceLostError' && acc === 'repl' && engines.length === 3, JSON.stringify(acc))
+  }
+  // prewarm / save / restore / reset around a loss
+  {
+    const { chat, engines } = await setup()
+    await chat.send([U('a')])
+    const snap = await chat.save()
+    engines[0].kill()
+    await tick(5)
+    check('after a recovery save() has no conversation yet (null)', (await chat.save()) === null)
+    await chat.restore(snap!)
+    const r = await chat.send([U('a'), { role: 'assistant', content: 'reply from engine 1' }, U('b')])
+    check('a snapshot from before the loss restores into the new engine (cache reuse)', r.reusedCache === true)
+    engines[1].kill()
+    chat.reset() // during the recovery: a no-op (the new chat starts empty)
+    await tick(5)
+    await chat.prewarm([{ role: 'system', content: 's' }])
+    check('reset during a recovery does not throw; prewarm runs on the new engine', engines.length === 3 && chat.engine === engines[2])
+  }
+  // a load that fails for another reason reaches the call; the next call tries again
+  {
+    let fail = false
+    const { chat, engines } = await setup({ createFails: () => (fail ? new Error('network down') : null) })
+    engines[0].killOnCall = true
+    fail = true
+    let e: unknown = null
+    try { await chat.send([U('a')]) } catch (x) { e = x }
+    check('create() failing with another error rejects the call with that error', (e as Error)?.message === 'network down')
+    fail = false
+    const r = await chat.send([U('a')])
+    check('... and the next call recovers', r.text === 'reply from engine 2')
+  }
+  // waitForVisible: no engine is created while the page is hidden
+  {
+    const listeners = new Set<() => void>()
+    const doc = { visibilityState: 'hidden', addEventListener: (_: string, f: () => void) => listeners.add(f), removeEventListener: (_: string, f: () => void) => listeners.delete(f) }
+    ;(globalThis as { document?: unknown }).document = doc
+    try {
+      const { chat, engines, recovered } = await setup()
+      engines[0].kill()
+      await tick(30)
+      check('hidden page: no new engine while hidden', engines.length === 1 && recovered.length === 0 && listeners.size === 1)
+      const p = chat.send([U('a')])
+      await tick(10)
+      doc.visibilityState = 'visible'
+      for (const f of [...listeners]) f()
+      const r = await p
+      check('hidden page: recovered once visible, and a call made meanwhile ran on the new engine', engines.length === 2 && recovered.length === 1 && r.text === 'reply from engine 2' && listeners.size === 0)
+      doc.visibilityState = 'hidden'
+      const q = await setup({ waitForVisible: false })
+      q.engines[0].kill()
+      await tick(5)
+      check('waitForVisible false: recovered while hidden', q.engines.length === 2)
+    } finally {
+      delete (globalThis as { document?: unknown }).document
+    }
+  }
+  // dispose
+  {
+    const { chat, engines } = await setup({ vision: true })
+    chat.dispose()
+    let e: unknown = null
+    try { await chat.send([U('a')]) } catch (x) { e = x }
+    check('dispose(): releases the parts, later calls reject, a loss after it recovers nothing', engines[0].disposed === 1 && /was disposed/.test((e as Error)?.message ?? '') && engines.length === 1)
+  }
+})()
+
 console.log(failures === 0 ? '\nALL CHAT CHECKS PASSED' : `\n${failures} CHAT CHECK(S) FAILED`)
 process.exit(failures === 0 ? 0 : 1)

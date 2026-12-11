@@ -93,7 +93,11 @@ node scripts/probe-opfs.mjs                  # what a browser offers for storing
 npm run test:lost                            # device loss, no weights needed (also in CI): the device destroyed at rest and
                                              #   while generate / prefill / saveCache, chat and vision calls run; every call
                                              #   must fail with DeviceLostError within 5 s, dispose() must not count as a
-                                             #   loss, and a fresh engine must give the same tokens (the 1.7B too when staged)
+                                             #   loss, and a fresh engine must give the same tokens (the 1.7B too when staged);
+                                             #   then createRecoverableChat: losses while idle, before and after output,
+                                             #   repeated up to maxRecoveries, with a vision encoder, on a hidden page.
+                                             #   BROWSER=firefox runs it in Firefox (LOST_DENSE=0 leaves out the 1.7B, whose
+                                             #   300-token prefill there outlasts the 5 s budget before the in-flight kill)
 node scripts/verify-vision-tower.mjs <mmproj.gguf> [picture ...] [--kernels]
                                              # one vision file against numpy, without its language model (the 9B / 27B towers);
                                              #   --kernels also asks the three linear kernels for the same bits

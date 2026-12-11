@@ -140,9 +140,10 @@ After a loss:
 - `err.info` holds the browser's `reason` and `message`.
 
 The engine does not recover by itself. Dispose of it and create a new one; the weights download
-again unless a `fetchStream` / `fetchArrayBuffer` override serves them from a cache. A
-conversation saved with `saveCache` (or `chat.save()`) before the loss restores into the new
-engine.
+again unless a `fetchStream` / `fetchArrayBuffer` override serves them from a cache (such as
+`bitgpu/cache`). A conversation saved with `saveCache` (or `chat.save()`) before the loss
+restores into the new engine. `createRecoverableChat` in `bitgpu/chat` does the replacing for a
+chat ([details](chat.md#surviving-a-lost-gpu-device-createrecoverablechat)); by hand:
 
 ```ts
 import { createEngine, DeviceLostError } from 'bitgpu'

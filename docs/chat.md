@@ -261,6 +261,69 @@ and responses) are verified byte-exact against transformers.js (`npm run test:ch
 GPU gate proves the reuse paths bit-exact on real hardware. Prefer your own tokenizer? Skip
 `bitgpu/chat` entirely - the engine API is unchanged.
 
+## Surviving a lost GPU device (`createRecoverableChat`)
+
+A browser can take the GPU device away (see [the engine's notes](engine.md#when-the-gpu-device-is-lost));
+the engine then fails every call with `DeviceLostError` for good. `createRecoverableChat` wraps
+your own engine + chat setup and replaces it when that happens:
+
+```ts
+import { createEngine } from 'bitgpu'
+import { createChat, createRecoverableChat } from 'bitgpu/chat'
+import { openModelCache } from 'bitgpu/cache'
+import { preset, engineOptions, chatOptions } from 'bitgpu/models'
+
+const p = preset('bonsai-1.7b')
+const cache = await openModelCache()
+const chat = await createRecoverableChat({
+  create: async () => {
+    const engine = await createEngine({ ...engineOptions(p), ...cache }) // cache: no second download
+    return { engine, chat: await createChat(engine, { ...chatOptions(p), ...cache }) }
+  },
+  onRecover: ({ attempt, info }) => status(`GPU reset (${info.reason}), reloaded the model`),
+})
+await chat.send(messages, { onText })  // a Chat: send, stream, prewarm, save, restore, reset ...
+```
+
+`create()` may also return `vision` (a `bitgpu/vision` encoder) and/or `dispose`; on a recovery
+the old parts are released with `dispose()` when given, else `vision.dispose()` and
+`engine.dispose()` (an error from these on the lost device is ignored). Options: `retry`
+(`'before-output'`, the default, or `'never'`), `maxRecoveries` (default 3), `waitForVisible`
+(default true), `onRecover`.
+
+What it guarantees:
+
+- **Nothing is replayed but the call the loss interrupted.** The app passes the whole message
+  list on every send, so the first send on the new engine prefills it (a full prefill, not a
+  cache extension) and the conversation goes on; no snapshot is needed.
+- **A call whose reply had not started** (no `onText`, `onThink` or `onToolCall` yet, no stream
+  delta) runs again on the new chat; its caller sees one ordinary result. Calls queued behind it
+  are run again the same way.
+- **A call whose reply had started** rejects with the `DeviceLostError` once the new chat is
+  ready, so nothing is emitted twice; the text it emitted stays with the app. The next call
+  works. A `stream()` ends the same way: retried before its first delta, ended with the error
+  after it. With `retry: 'never'` every call caught by the loss rejects (the chat is still
+  replaced for the next one).
+- **A loss while idle** is noticed through `engine.lost` and recovered at once, or, with
+  `waitForVisible` (the default) on a hidden page, when the page is visible again (there is no
+  document in a worker, so it does not wait there).
+- **Recoveries in a row** without a call completing between them are capped by
+  `maxRecoveries`; the first starts at once, later ones wait 250, 500, 1000 ... ms (at most 4 s).
+  Past the cap the `DeviceLostError` reaches the call and every later one.
+- **Snapshots**: a `ChatSnapshot` saved before the loss is plain data and `restore()`s into the
+  new engine. `save()` right after a recovery returns `null` (the new engine holds no
+  conversation until a turn runs); a prewarm is not replayed, so call `prewarm()` again if you
+  rely on it (for `save({ delta: true })`). `reset()` during a recovery does nothing (the new
+  chat starts empty).
+- `create()` failing for another reason (the network) rejects the waiting call with that error;
+  the next call tries again.
+
+The result is a `Chat` with three more members: `engine` (the current one), `recoveries`
+(recoveries since the last completed call) and `dispose()` (release the current parts and
+stop; later calls reject). `npm run test:lost` checks all of this with the device destroyed
+under real engines in Chrome and Firefox 162, and that a chat that never loses its device gives
+a plain chat's tokens.
+
 ## Pictures in messages
 
 With a model that has a vision file and an encoder from [`bitgpu/vision`](vision.md), a

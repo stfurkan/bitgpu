@@ -6,21 +6,32 @@
 // must NOT count as a loss, and a fresh engine created afterwards must give the tokens an engine
 // gave before any loss. Nothing may take longer than TIMEOUT_MS.
 //
+// bitgpu/chat's createRecoverableChat on the same device losses: a chat that never loses its
+// device gives a plain chat's tokens; a loss while idle is recovered at once and the next send
+// gives a cold chat's tokens; a loss before any output is retried silently (same tokens, nothing
+// twice); a loss after output rejects that call with DeviceLostError and the next call works;
+// repeated losses stop at maxRecoveries with DeviceLostError; the old vision encoder and engine
+// (or the given dispose) are released; a hidden page waits for visibility before recovering.
+//
 // Models: the synthetic 1-bit hybrid (and its synthetic vision file), and the dense 1.7B when it
 // is staged (examples/model-1.7b-gguf; skipped otherwise). Stage the synthetic model first:
-// `python3 tools/gen-synth-qwen35.py && npm run build` (== npm run test:lost).
+// `python3 tools/gen-synth-qwen35.py && npm run build` (== npm run test:lost). Chrome by default;
+// BROWSER=firefox runs the same page in the installed Firefox (scripts/lib/harness.mjs).
 import { readFileSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
-import { REPO, blankPage, launchChrome, serveRepo } from './lib/harness.mjs'
+import { REPO, blankPage, browserName, launchChrome, runInBrowser, serveRepo } from './lib/harness.mjs'
 
 const SYNTH = join(REPO, 'examples', 'model-synth-qwen35')
 if (!existsSync(join(SYNTH, 'manifest.json'))) { console.log('stage the model first: python3 tools/gen-synth-qwen35.py'); process.exit(1) }
 if (!existsSync(join(REPO, 'dist', 'index.js'))) { console.log('build first: npm run build'); process.exit(1) }
-const dense = existsSync(join(REPO, 'examples', 'model-1.7b-gguf', 'manifest.json'))
+// LOST_DENSE=0 leaves the 1.7B out (in Firefox 162 its 300-token prefill outlasts TIMEOUT_MS
+// before the in-flight cases reach their kill point, so those four checks time out there)
+const dense = process.env.LOST_DENSE !== '0' && existsSync(join(REPO, 'examples', 'model-1.7b-gguf', 'manifest.json'))
 const server = await serveRepo({ pages: { '/': blankPage('lost') } })
 const base = server.base
 const ids = JSON.parse(readFileSync(join(REPO, 'test-fixtures', 'forward-synth-qwen35', 'params.json'), 'utf8')).ids
-const browser = await launchChrome()
+const chrome = browserName() === 'chrome'
+const browser = chrome ? await launchChrome() : null
 
 // Runs in the page. Returns [name, ok, detail] rows.
 const pageRun = async ({ base, ids, dense }) => {
@@ -208,22 +219,201 @@ const pageRun = async ({ base, ids, dense }) => {
     check('chat: a fresh engine gives the same first turn', again.tokens.join() === first.tokens.join(), `[${again.tokens}] vs [${first.tokens}]`)
     e2.dispose()
   }
+
+  // bitgpu/chat: createRecoverableChat
+  {
+    const { createRecoverableChat } = await import(`${base}/dist/chat.js`)
+    const tokenizer = miniTokenizer()
+    const vo = { mmprojUrl: `${synthUrl}/mmproj-synth.gguf` }
+    const img = { width: 64, height: 48, data: new Uint8Array(64 * 48 * 3).map((_, i) => (i * 37) & 255) }
+    const until = async (cond, ms = TIMEOUT_MS) => { const t0 = performance.now(); while (!cond() && performance.now() - t0 < ms) await new Promise((r) => setTimeout(r, 10)); return cond() }
+    // the conversation: a prompt whose reply has visible text early (this model's tokens are
+    // random bytes; some prompts end at once or hold back incomplete characters)
+    const ref = await createEngine({ modelUrl: synthUrl, tune: false })
+    const refChat = await createChat(ref, { tokenizer })
+    let P = null, r1 = null
+    for (const q of ['hello there', 'tell me something', 'abc', 'what is this', 'a longer question, please answer it']) {
+      refChat.reset()
+      const deltas = []
+      const r = await refChat.send([{ role: 'user', content: q }], { maxTokens: 24, onText: (d) => deltas.push(d) })
+      if (deltas.length >= 2 && r.tokens.length >= 8) { P = q; r1 = r; break }
+    }
+    check('recoverable: a prompt with visible text found for this model', P !== null)
+    const U1 = [{ role: 'user', content: P }]
+    const conv2 = [...U1, { role: 'assistant', content: r1.text }, { role: 'user', content: 'and more' }]
+    const r2 = await refChat.send(conv2, { maxTokens: 12 }) // reuses the cache (live)
+    ref.dispose()
+    const coldE = await createEngine({ modelUrl: synthUrl, tune: false })
+    const cold2 = await (await createChat(coldE, { tokenizer })).send(conv2, { maxTokens: 12 }) // a new engine's full prefill
+    coldE.dispose()
+    // create(): a new engine + chat (+ vision), with hooks that take the device away
+    const mk = (o = {}) => {
+      const st = { made: [], recovered: [], killOnCall: false, killEvery: false, disposedVision: 0, disposedEngine: 0, disposedParts: 0 }
+      const create = async () => {
+        const e = await createEngine({ modelUrl: synthUrl, tune: false })
+        const gen = e.generate
+        e.generate = (tids, go) => {
+          const p = gen(tids, go)
+          if (st.killOnCall || st.killEvery) { st.killOnCall = false; e.device.destroy() } // during the prefill: before any output
+          return p
+        }
+        const realDispose = e.dispose
+        e.dispose = () => { st.disposedEngine++; realDispose() }
+        const parts = { engine: e, chat: await createChat(e, { tokenizer }) }
+        if (o.vision) {
+          const v = await createVision(e, vo)
+          const vd = v.dispose
+          v.dispose = () => { st.disposedVision++; vd() }
+          parts.vision = v
+          st.visions = [...(st.visions ?? []), v]
+        }
+        if (o.dispose) parts.dispose = () => { st.disposedParts++; parts.vision?.dispose(); realDispose(); throw new Error('throws on purpose') }
+        st.made.push(e)
+        return parts
+      }
+      return { st, opts: { create, onRecover: (x) => st.recovered.push(x), ...o.opts } }
+    }
+    // never lost: a plain chat's tokens
+    {
+      const { st, opts } = mk()
+      const rc = await createRecoverableChat(opts)
+      const a = await rc.send(U1, { maxTokens: 24 })
+      const b = await rc.send(conv2, { maxTokens: 12 })
+      let streamed = ''
+      rc.reset()
+      const it = rc.stream(U1, { maxTokens: 24 })
+      let fin
+      for (;;) { const n = await it.next(); if (n.done) { fin = n.value; break } streamed += n.value }
+      check('recoverable, never lost: the same tokens as a plain chat (two turns, cache reused, stream)', a.tokens.join() === r1.tokens.join() && b.tokens.join() === r2.tokens.join() && b.reusedCache === r2.reusedCache && fin.tokens.join() === r1.tokens.join() && streamed === fin.text, `[${a.tokens}] [${b.tokens}] reused ${b.reusedCache}`)
+      check('recoverable, never lost: one engine, no recovery', st.made.length === 1 && st.recovered.length === 0 && rc.engine === st.made[0])
+      rc.dispose()
+    }
+    // a loss while idle
+    {
+      const { st, opts } = mk({ vision: true })
+      const rc = await createRecoverableChat(opts)
+      await rc.send(U1, { maxTokens: 24 })
+      const old = rc.engine
+      const v0 = await st.visions[0].encode(img)
+      old.device.destroy()
+      const ok = await until(() => st.recovered.length === 1)
+      check('recoverable, loss while idle: recovered without a call', ok && st.made.length === 2 && rc.engine === st.made[1] && typeof st.recovered[0].info.reason === 'string' && st.recovered[0].attempt === 1, JSON.stringify(st.recovered))
+      check('recoverable, loss while idle: the old vision encoder and engine were released', st.disposedVision === 1 && st.disposedEngine === 1, `vision ${st.disposedVision}, engine ${st.disposedEngine}`)
+      const b = await rc.send(conv2, { maxTokens: 12 })
+      check("recoverable, loss while idle: the next send is a new engine's full prefill (a cold chat's tokens)", !b.reusedCache && b.tokens.join() === cold2.tokens.join(), `[${b.tokens}] vs [${cold2.tokens}]`)
+      const v1 = await st.visions[1].encode(img)
+      let same = v1.rows.length === v0.rows.length
+      for (let i = 0; same && i < v1.rows.length; i++) same = Object.is(v1.rows[i], v0.rows[i])
+      check('recoverable, loss while idle: the new vision encoder encodes the same rows', same)
+      rc.dispose()
+      check('recoverable: dispose() releases the current parts', st.disposedVision === 2 && st.disposedEngine === 2)
+    }
+    // a loss before any output: retried silently
+    {
+      const { st, opts } = mk()
+      const rc = await createRecoverableChat(opts)
+      st.killOnCall = true
+      let text = ''
+      const r = await settle(rc.send(U1, { maxTokens: 24, onText: (d) => (text += d) }))
+      check('recoverable, loss before output: the call resolves with the reply a plain chat gives', !r.error && !r.timeout && r.value.tokens.join() === r1.tokens.join() && text === r.value.text, say(r))
+      check('recoverable, loss before output: one recovery, nothing emitted twice', st.recovered.length === 1 && st.made.length === 2)
+      st.killOnCall = true
+      let streamed = ''
+      for await (const d of rc.stream(U1, { maxTokens: 24 })) streamed += d
+      check('recoverable, loss before output: a stream is retried the same way', streamed === r1.text && st.recovered.length === 2)
+      rc.dispose()
+    }
+    // a loss after output: that call rejects, the next works
+    {
+      const { st, opts } = mk()
+      const rc = await createRecoverableChat(opts)
+      let text = '', n = 0
+      const r = await settle(rc.send(U1, { maxTokens: 24, onText: (d) => { text += d; if (++n === 1) rc.engine.device.destroy() } }))
+      expectLost('recoverable, loss after output: that call rejects with DeviceLostError', r)
+      check('recoverable, loss after output: the output so far was emitted once, the chat recovered', text.length > 0 && r1.text.startsWith(text) && st.recovered.length === 1 && st.made.length === 2, JSON.stringify(text))
+      const q = await rc.send(U1, { maxTokens: 24 })
+      check('recoverable, loss after output: the next call gives the plain reply', q.tokens.join() === r1.tokens.join())
+      // a call queued behind a cut one runs again on the new engine
+      n = 0
+      const p1 = settle(rc.send(U1, { maxTokens: 24, onText: () => { if (++n === 1) rc.engine.device.destroy() } }))
+      const p2 = settle(rc.send(U1, { maxTokens: 24 }))
+      const [a, b] = [await p1, await p2]
+      check('recoverable: a call queued behind a cut one runs on the new engine', isLost(a) && !b.error && b.value?.tokens.join() === r1.tokens.join(), `${say(a)} / ${say(b)}`)
+      rc.dispose()
+    }
+    // repeated losses up to maxRecoveries
+    {
+      const { st, opts } = mk({ opts: { maxRecoveries: 2 } })
+      const rc = await createRecoverableChat(opts)
+      st.killEvery = true
+      const r = await settle(rc.send(U1, { maxTokens: 24 }))
+      expectLost('recoverable, repeated losses: after maxRecoveries the call rejects with DeviceLostError', r)
+      check('recoverable, repeated losses: two recoveries (1, 2), three engines', st.recovered.map((x) => x.attempt).join() === '1,2' && st.made.length === 3, JSON.stringify(st.recovered.map((x) => x.attempt)))
+      const r2b = await settle(rc.send(U1, { maxTokens: 24 }))
+      check('recoverable, repeated losses: a later call rejects with the same error at once', r2b.error === r.error && r2b.ms < 100, say(r2b))
+      rc.dispose()
+    }
+    // a given dispose() is used instead; its throw does not stop the recovery
+    {
+      const { st, opts } = mk({ vision: true, dispose: true })
+      const rc = await createRecoverableChat(opts)
+      st.killOnCall = true
+      const r = await settle(rc.send(U1, { maxTokens: 24 }))
+      check('recoverable: the given dispose() releases the old parts (it throws; the recovery goes on)', !r.error && st.disposedParts === 1 && st.disposedVision === 1 && st.disposedEngine === 0 && r.value.tokens.join() === r1.tokens.join(), `${say(r)} parts ${st.disposedParts} vision ${st.disposedVision} engine ${st.disposedEngine}`)
+      rc.dispose()
+    }
+    // a hidden page waits
+    {
+      let vis = 'hidden'
+      Object.defineProperty(document, 'visibilityState', { get: () => vis, configurable: true })
+      try {
+        const { st, opts } = mk()
+        const rc = await createRecoverableChat(opts)
+        rc.engine.device.destroy()
+        await new Promise((r) => setTimeout(r, 400))
+        check('recoverable, hidden page: no new engine while hidden', st.made.length === 1 && st.recovered.length === 0)
+        const p = settle(rc.send(U1, { maxTokens: 24 }))
+        await new Promise((r) => setTimeout(r, 50))
+        vis = 'visible'
+        document.dispatchEvent(new Event('visibilitychange'))
+        const r = await p
+        check('recoverable, hidden page: recovered once visible; a send made meanwhile gives the plain reply', !r.error && st.recovered.length === 1 && st.made.length === 2 && r.value.tokens.join() === r1.tokens.join(), say(r))
+        rc.dispose()
+        vis = 'hidden'
+        const w = mk({ opts: { waitForVisible: false } })
+        const rc2 = await createRecoverableChat(w.opts)
+        rc2.engine.device.destroy()
+        check('recoverable, waitForVisible false: recovers while hidden', await until(() => w.st.recovered.length === 1))
+        rc2.dispose()
+      } finally {
+        delete document.visibilityState
+      }
+    }
+  }
   return rows
 }
 
 let fail = 0
 try {
-  const page = await browser.newPage()
-  page.on('pageerror', (e) => { console.log('  [pageerror]', String(e)); fail++ })
-  await page.goto(`${base}/`)
-  const rows = await page.evaluate(pageRun, { base, ids, dense })
+  let rows
+  if (chrome) {
+    const page = await browser.newPage()
+    page.on('pageerror', (e) => { console.log('  [pageerror]', String(e)); fail++ })
+    await page.goto(`${base}/`)
+    rows = await page.evaluate(pageRun, { base, ids, dense })
+  } else {
+    // BROWSER=firefox (or safari): the same page through the harness (it posts its rows back)
+    console.log(`===== ${browserName()} =====`)
+    rows = await runInBrowser(server, pageRun, { base, ids, dense }, { timeoutMs: 30 * 60000 })
+    if (!Array.isArray(rows)) rows = [['the page ran and posted its result back', false, rows?.err ?? JSON.stringify(rows)]]
+  }
   for (const [name, ok, detail] of rows) {
     console.log(`  [${ok ? 'PASS' : 'FAIL'}] ${name}${detail ? '  ' + detail : ''}`)
     if (!ok) fail++
   }
-  if (!dense) console.log('  [skip] the 1.7B cases: examples/model-1.7b-gguf is not staged')
+  if (!dense) console.log(`  [skip] the 1.7B cases: ${process.env.LOST_DENSE === '0' ? 'LOST_DENSE=0' : 'examples/model-1.7b-gguf is not staged'}`)
 } finally {
-  await browser.close()
+  await browser?.close()
   server.close()
 }
 console.log(fail ? `\nDEVICE LOSS GATE FAIL (${fail})` : '\nDEVICE LOSS GATE PASS')

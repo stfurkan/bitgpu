@@ -23,6 +23,8 @@ export { JsonMachine, validateJsonSchema } from './json'
 export type { JsonSchema } from './json'
 export { ToolBodyMachine, ToolBodyMachineXml, ToolCallSplitter, makeToolFilter, parseToolCall, parseToolCallXml, validateTools } from './tools'
 export type { ChatTool, ToolCall, ToolChoice } from './tools'
+export { createRecoverableChat } from './recover'
+export type { RecoverableChat, RecoverableChatOptions, RecoverableParts } from './recover'
 
 /** Sampling settings from the Ternary-Bonsai-2 2B / 4B / 9B model cards, as {@link ChatSendOptions}
  *  fields: spread the one that matches the turn's `think` setting. The cards advise against
