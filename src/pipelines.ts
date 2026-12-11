@@ -8,8 +8,10 @@ import { isWebKit } from './runtime'
 // The weight-scale kernels are written in core WGSL: scales bound as packed u32, read through
 // scale_at(). Where the device has shader-f16 this rewrites that one binding and helper to a
 // native f16 array (same buffer bytes, same f32 value, no unpack per read: measured 6-16% of
-// decode time on Apple silicon, the scale being read once per inner-loop step).
-const SCALE_DECL = /^(@group\(0\) @binding\(\d+\) var<storage, read> (scales|embScales): array<)u32(>;.*packed f16.*)$/m
+// decode time on Apple silicon, the scale being read once per inner-loop step). Both patterns
+// match code only: the bundled kernels carry no comments (scripts/gen-shaders.ts), the files in
+// shaders/ do, and the rewrite is the same for either.
+const SCALE_DECL = /^(@group\(0\) @binding\(\d+\) var<storage, read> (scales|embScales): array<)u32(>;)/m
 const SCALE_READ = /^fn scale_at\(i: u32\) -> f32 \{ let v = unpack2x16float\((scales|embScales)\[i >> 1u\]\); return select\(v\.x, v\.y, \(i & 1u\) == 1u\); \}$/m
 function nativeF16Scales(code: string, name: string): string {
   if (!SCALE_DECL.test(code)) return code // not a weight-scale kernel
