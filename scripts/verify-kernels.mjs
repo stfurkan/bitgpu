@@ -243,7 +243,7 @@ const VARIANT_CASES = {
   attention_wg_kv16_roll: attn(true),
   // G = 1 (the default): one query head per kv head, so H = KV here
   attn1_scores_kv16: { params: [['u', KVH], ['u', KVH], ['u', D_], ['u', LTOT], ['f', 1 / Math.sqrt(D_)], ['u', 0], ['u', 0], ['u', 0]], ins: [['f32', KVH * D_], ['t', LTOT * KVH * D_], ['f32', LTOT * (D_ / 2)], ['f32', LTOT * (D_ / 2)]], outs: [['f32', KVH * LTOT, 'exact']], dispatch: [Math.ceil((KVH * LTOT) / 64), 1] },
-  attn1_scores_sg_kv16: { sg: true, params: [['u', KVH], ['u', KVH], ['u', D_], ['u', LTOT], ['f', 1 / Math.sqrt(D_)], ['u', 0], ['u', 0], ['u', 0]], ins: [['f32', KVH * D_], ['t', LTOT * KVH * D_]], outs: [['f32', KVH * LTOT, 'exact']], dispatch: [KVH * Math.ceil(LTOT / 8), 1] },
+  attn1_scores_sg_kv16: { sg: true, params: [['u', KVH], ['u', KVH], ['u', D_], ['u', LTOT], ['f', 1 / Math.sqrt(D_)], ['u', 0], ['u', 0], ['u', 0]], ins: [['f32', KVH * D_], ['t', LTOT * KVH * D_], ['f32', LTOT * (D_ / 2)], ['f32', LTOT * (D_ / 2)]], outs: [['f32', KVH * LTOT, 'exact']], dispatch: [KVH * Math.ceil(LTOT / 8), 1] },
   // defaults: one subgroup, one lane (needs D_ / 4 == the subgroup size, as the sg cases above)
   attn1_flash_kv16: { sg: true, params: [['u', KVH], ['u', KVH], ['u', D_], ['u', LTOT], ['f', 1 / Math.sqrt(D_)], ['u', 0], ['u', 0], ['u', 0]], ins: [['f32', KVH * D_], ['t', LTOT * KVH * D_], ['t', LTOT * KVH * D_], ['f32', LTOT * (D_ / 2)], ['f32', LTOT * (D_ / 2)]], outs: [['f32', Math.ceil(LTOT / 128) * KVH * (D_ + 4), 'unwritten'], ['f32', KVH * D_, 'exact']], dispatch: [KVH * Math.ceil(LTOT / 128), 1] },
   attn1_softmix_kv16: { params: [['u', H_], ['u', KVH], ['u', D_], ['u', LTOT], ['u', 0], ['u', 0], ['u', 0], ['u', 0]], ins: [['f32', H_ * LTOT], ['t', LTOT * KVH * D_]], outs: [['f32', H_ * D_, 'exact']], dispatch: [(H_ * D_) / 4, 1] },
@@ -542,7 +542,7 @@ const runAttn1 = async ({ src, cases, unrollUrl, unroll }) => {
       const uS = uni(params(H, KV, D, L0, scale, S, r0)), uM = uni(params2(H, KV, D, L0, S, r0))
       const sg = sgForm === true, un = sgForm === 'unrolled'
       const kSoft = un ? pSoftU : pSoft, kM = un ? pMU : pM, kRed = un ? pRedU : pRed
-      pass.setPipeline(pS); pass.setBindGroup(0, bind(pS, sg ? [uS, qBuf, ...kB, sc] : [uS, qBuf, ...kB, qBuf, qBuf, sc]))
+      pass.setPipeline(pS); pass.setBindGroup(0, bind(pS, [uS, qBuf, ...kB, qBuf, qBuf, sc]))
       pass.dispatchWorkgroups(...(sg ? grid(S * Math.ceil(Lm / 8) * KV) : grid(Math.ceil((S * Lm * KV) / 64))), 1)
       pass.setPipeline(kSoft); pass.setBindGroup(0, bind(kSoft, [uM, sc, sum])); pass.dispatchWorkgroups(...grid(S * H), 1)
       pass.setPipeline(kM); pass.setBindGroup(0, bind(kM, [uM, sc, ...vB, part])); pass.dispatchWorkgroups(...grid(S * chunks * KV), 1)
@@ -595,25 +595,92 @@ const runAttn1 = async ({ src, cases, unrollUrl, unroll }) => {
         out.push({ name: `${label}rows${S > 3 ? S : ''} ${name}`, mad: diff + (nz > 0 ? 0 : 1), ref: 1, exact: true })
       }
     }
-    if (!q8) {
-      // ROLL = 1 (keys rotated at read by their cache row) against ROLL = 0 on keys rotated here
-      const half = D / 2, f = Math.fround
-      const k = new Float32Array(L * KV * D).map(() => rnd() * 2), kr = new Float32Array(k.length)
+    {
+      // ROLL = 1 (overflow: 'sinks': keys cached unroped, rotated at read by their cache row).
+      // f32 cache: against ROLL = 0 on the same keys roped on the GPU by rope.wgsl, as the cache
+      // write does - bit for bit, in each form (thread per row, its WebKit-unrolled form, and
+      // subgroups). q8 cache: against a float64 sum over the dequantized, rotated keys, and the
+      // unrolled form against the source one, bit for bit. Rows: S queries in one dispatch
+      // against each query alone, bit for bit.
+      const half = D / 2
       const cosT = new Float32Array(L * half), sinT = new Float32Array(L * half)
       for (let i = 0; i < cosT.length; i++) { const t = rnd() * 6; cosT[i] = Math.cos(t); sinT[i] = Math.sin(t) }
-      for (let j = 0; j < L; j++) for (let g = 0; g < KV; g++) for (let d = 0; d < D; d++) {
-        const o = (j * KV + g) * D, rot = d < half ? -k[o + d + half] : k[o + d - half], rb = j * half + (d % half)
-        kr[o + d] = f(f(k[o + d] * cosT[rb]) + f(rot * sinT[rb]))
+      const cT = up(cosT), sT = up(sinT)
+      const sgOk = sgSize && D4 % sgSize === 0 && D4 / sgSize <= 4 && G <= 8
+      const rollForms = [['roll', mk(src['attn1_scores' + sfx], { ROLL: 1, G }), mk(src['attn1_scores' + sfx], { G }), false], ['roll unrolled', mkU('attn1_scores' + sfx, { ROLL: 1, G }), null, false]]
+      if (sgOk) rollForms.push(['roll sg', mk(src['attn1_scores_sg' + sfx], { ROLL: 1, SG: sgSize, G, PC: 8, NSG: D4 / sgSize }), mk(src['attn1_scores_sg' + sfx], { SG: sgSize, G, PC: 8, NSG: D4 / sgSize }), true])
+      const scoresOf = (p, pS, sg, keys, tabs, S, r0, L0, outB) => {
+        const Lm = L0 + S - 1
+        p.setPipeline(pS); p.setBindGroup(0, bind(pS, [uni(params(H, KV, D, L0, scale, S, r0)), qRoll, ...keys, ...tabs, outB]))
+        p.dispatchWorkgroups(...(sg ? grid(S * Math.ceil(Lm / 8) * KV) : grid(Math.ceil((S * Lm * KV) / 64))), 1)
       }
-      const s0 = sto(H * L), s1 = sto(H * L), pS = mk(src.attn1_scores, { G }), pS1 = mk(src.attn1_scores, { ROLL: 1, G })
-      const e2 = device.createCommandEncoder(), p2 = e2.beginComputePass(), u2 = uni(params(H, KV, D, L, scale))
-      p2.setPipeline(pS); p2.setBindGroup(0, bind(pS, [u2, qB, up(kr), qB, qB, s0])); p2.dispatchWorkgroups(Math.ceil((KV * L) / 64))
-      p2.setPipeline(pS1); p2.setBindGroup(0, bind(pS1, [u2, qB, up(k), up(cosT), up(sinT), s1])); p2.dispatchWorkgroups(Math.ceil((KV * L) / 64))
+      const RS = L >= 4 ? 3 : 1, RR0 = 2 // rows: RS queries from row RR0, the last seeing L positions
+      const qRoll = up(new Float32Array((RR0 + RS) * H * D).map(() => rnd() * 2))
+      const e2 = device.createCommandEncoder(), p2 = e2.beginComputePass()
+      let kRoped = null
+      if (!q8) { // the keys roped as the cache write ropes them: rope.wgsl, [positions, KV, D] with full-width tables
+        const cosF = new Float32Array(L * D), sinF = new Float32Array(L * D)
+        for (let j = 0; j < L; j++) for (let d = 0; d < D; d++) { cosF[j * D + d] = cosT[j * half + (d % half)]; sinF[j * D + d] = sinT[j * half + (d % half)] }
+        kRoped = sto(L * KV * D)
+        const pRope = mk(src.rope)
+        p2.setPipeline(pRope); p2.setBindGroup(0, bind(pRope, [uni(params2(L, KV, D, 0)), kB[0], up(cosF), up(sinF), kRoped])); p2.dispatchWorkgroups(...grid(Math.ceil((L * KV * D) / 64)), 1)
+      }
+      const res = rollForms.map(([label, pS, p0, sg]) => {
+        const one = sto(H * L), zero = sto(H * L), all = sto(RS * H * L), each = Array.from({ length: RS }, () => sto(H * L))
+        scoresOf(p2, pS, sg, kB, [cT, sT], 1, RR0 + RS - 1, L, one)
+        if (p0 && !q8) scoresOf(p2, p0, sg, [kRoped], [qRoll, qRoll], 1, RR0 + RS - 1, L, zero)
+        scoresOf(p2, pS, sg, kB, [cT, sT], RS, RR0, L - RS + 1, all)
+        for (let s1 = 0; s1 < RS; s1++) scoresOf(p2, pS, sg, kB, [cT, sT], 1, RR0 + s1, L - RS + 1 + s1, each[s1])
+        return { label, one, zero, all, each, p0 }
+      })
       p2.end(); device.queue.submit([e2.finish()])
-      const r0 = await read(s0, H * L), r1 = await read(s1, H * L)
-      let m2 = 0, ref2 = 0
-      for (let i = 0; i < r0.length; i++) { m2 = Math.max(m2, Math.abs(r0[i] - r1[i])); ref2 = Math.max(ref2, Math.abs(r0[i])) }
-      out.push({ name: name.replace('f32', 'roll scores'), mad: m2, ref: ref2 })
+      const bits = async (b, n) => new Uint32Array((await read(b, n)).buffer)
+      // float64 reference of the last query's scores (q8: the dequantized keys)
+      let ref64 = null
+      if (q8) {
+        const kw = new Uint32Array(await (async () => { const rb = device.createBuffer({ size: L * KV * D, usage: U.MAP_READ | U.COPY_DST }); const e = device.createCommandEncoder(); e.copyBufferToBuffer(kB[0], 0, rb, 0, L * KV * D); device.queue.submit([e.finish()]); await rb.mapAsync(GPUMapMode.READ); const o = rb.getMappedRange().slice(0); rb.destroy(); return o })())
+        const ks = await read(kB[1], L * KV * D / 32)
+        const qv = await read(qRoll, (RR0 + RS) * H * D)
+        const deq = (r, d) => { const byte = (kw[r * D / 4 + (d >> 2)] >>> (8 * (d & 3))) & 255; const sb = byte >= 128 ? byte - 256 : byte; return Math.max(sb / 127, -1) * ks[r * D / 32 + (d >> 5)] }
+        ref64 = new Float64Array(H * L)
+        const qr0 = (RR0 + RS - 1) * H * D
+        for (let j = 0; j < L; j++) for (let kh = 0; kh < KV; kh++) for (let g = 0; g < G; g++) {
+          let acc = 0
+          for (let d = 0; d < D; d++) {
+            const r = j * KV + kh, c = cosT[j * half + (d % half)], sn = sinT[j * half + (d % half)]
+            const rot = d < half ? -deq(r, d + half) : deq(r, d - half)
+            acc += qv[qr0 + (kh * G + g) * D + d] * (deq(r, d) * c + rot * sn)
+          }
+          ref64[(kh * G + g) * L + j] = acc * scale
+        }
+      }
+      const src0 = await bits(res[0].one, H * L)
+      for (const { label, one, zero, all, each, p0 } of res) {
+        const a1 = await bits(one, H * L)
+        if (p0 && !q8) { // ROLL = 1 == ROLL = 0 on the roped keys
+          const z = await bits(zero, H * L)
+          let diff = 0; for (let i = 0; i < a1.length; i++) if (a1[i] !== z[i]) diff++
+          out.push({ name: `${label} == roped ${name}`, mad: diff, ref: 1, exact: true })
+        }
+        if (label === 'roll unrolled') { // as WebKit compiles it: the source form's bits
+          let diff = 0; for (let i = 0; i < a1.length; i++) if (a1[i] !== src0[i]) diff++
+          out.push({ name: `${label} == source ${name}`, mad: diff, ref: 1, exact: true })
+        }
+        if (ref64) {
+          const v = new Float32Array(a1.buffer)
+          let m = 0, rf = 0; for (let i = 0; i < v.length; i++) { m = Math.max(m, Math.abs(v[i] - ref64[i])); rf = Math.max(rf, Math.abs(ref64[i])) }
+          out.push({ name: `${label} vs float64 ${name}`, mad: m, ref: rf })
+        }
+        if (RS > 1) { // rows == one query at a time
+          const Lm = L, A_ = await bits(all, RS * H * Lm)
+          let diff = 0
+          for (let s1 = 0; s1 < RS; s1++) {
+            const L1 = L - RS + 1 + s1, B_ = await bits(each[s1], H * L)
+            for (let h = 0; h < H; h++) for (let j = 0; j < L1; j++) if (A_[(s1 * H + h) * Lm + j] !== B_[h * L1 + j]) diff++
+          }
+          out.push({ name: `${label} rows ${name}`, mad: diff, ref: 1, exact: true })
+        }
+      }
     }
   }
   const val = await device.popErrorScope()
@@ -626,7 +693,7 @@ console.log('\ndecode attention (attn1 scores, soft, mix, reduce) vs the online 
   page.on('console', (m) => { if (m.type() === 'error') console.log('  [page error]', m.text()) })
   await page.goto(`http://127.0.0.1:${port}/`)
   await page.waitForFunction(() => !!navigator.gpu, { timeout: 10000 })
-  const src = Object.fromEntries(['attn1_scores', 'attn1_scores_sg', 'attn1_soft', 'attn1_mix', 'attn1_reduce', 'attn1_scores_kv8', 'attn1_scores_sg_kv8', 'attn1_mix_kv8', 'attn1_flash', 'attn1_flash_kv8', 'attn1_flash_reduce', 'attn1_softmix', 'attn1_softmix_kv8', 'reference/attention_online_cache', 'reference/attention_online_cache_kv8'].map((n) => [n.replace('reference/', ''), readFileSync(join(REPO, 'shaders', `${n}.wgsl`), 'utf8')]))
+  const src = Object.fromEntries(['rope', 'attn1_scores', 'attn1_scores_sg', 'attn1_soft', 'attn1_mix', 'attn1_reduce', 'attn1_scores_kv8', 'attn1_scores_sg_kv8', 'attn1_mix_kv8', 'attn1_flash', 'attn1_flash_kv8', 'attn1_flash_reduce', 'attn1_softmix', 'attn1_softmix_kv8', 'reference/attention_online_cache', 'reference/attention_online_cache_kv8'].map((n) => [n.replace('reference/', ''), readFileSync(join(REPO, 'shaders', `${n}.wgsl`), 'utf8')]))
   const cases = []
   let seed = 11
   for (const q8 of [false, true]) for (const [H, KV, D, L] of [[8, 2, 256, 1], [8, 2, 256, 37], [8, 2, 256, 430], [16, 4, 256, 1500], [4, 2, 128, 65], [16, 8, 128, 130], [16, 8, 128, 200], [16, 8, 128, 300]]) cases.push({ name: `${q8 ? 'q8 ' : 'f32'} H=${H} KV=${KV} D=${D} L=${L}`, H, KV, D, L, q8, seed: seed++ })

@@ -16,11 +16,19 @@
 // one subgroup and gave a thread two columns; with a q8 cache that killed the GPU process on
 // GitHub's hosted Mac runners, a virtualized Apple GPU. This form runs there.)
 //
+// ROLL = 1 (overflow: 'sinks' on the dense models): the cache holds UNROPED keys and a thread
+// rotates its column of row j at read by the row's cache position, own * cos + partner * sin
+// with the partner column D / 8 vec4 away (negated in the first half): the arithmetic of the
+// RoPE at the cache write (rmsnorm_rope_sg.wgsl, rope.wgsl), so on an f32 cache a rotated column
+// has the bits of the column roped at write, and the scores those of ROLL = 0 on the roped
+// cache. cosT / sinT are the RoPE tables [positions, D/2]; with ROLL = 0 they are bound to any
+// buffer and not read.
+//
 // Requires SG = the adapter's uniform subgroup size, G <= 8, NSG <= 4 and
-// PC * G <= 64. No ROLL form: the rolling window uses attn1_scores.wgsl. Queries (S, R0) as
-// in attn1_scores.wgsl.
+// PC * G <= 64. Queries (S, R0) as in attn1_scores.wgsl.
 enable subgroups;
 override SG: u32 = 32u;
+override ROLL: u32 = 0u;
 override G: u32 = 1u;         // query heads per kv head (H / KV), at most 8
 override PC: u32 = 8u;        // positions per workgroup
 override NSG: u32 = 1u;       // subgroups per workgroup: D / 4 / SG
@@ -29,7 +37,9 @@ struct Params { H: u32, KV: u32, D: u32, L: u32, scale: f32, S: u32, R0: u32, _2
 @group(0) @binding(0) var<uniform> p: Params;
 @group(0) @binding(1) var<storage, read> q: array<vec4<f32>>;    // [rows, H, D/4]
 @group(0) @binding(2) var<storage, read> kc: array<vec4<kv_t>>;  // cache [cap*KV, D/4]
-@group(0) @binding(3) var<storage, read_write> scores: array<f32>; // [S, H, L + S - 1]
+@group(0) @binding(3) var<storage, read> cosT: array<vec4<f32>>; // [positions, D/8] (ROLL)
+@group(0) @binding(4) var<storage, read> sinT: array<vec4<f32>>; // [positions, D/8] (ROLL)
+@group(0) @binding(5) var<storage, read_write> scores: array<f32>; // [S, H, L + S - 1]
 
 var<workgroup> ws: array<f32, 256>;   // [NSG, 64]: a subgroup's sums per (position, head) (NSG > 1)
 
@@ -55,8 +65,17 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
   for (var g = 0u; g < G; g = g + 1u) { qv[g] = q[qb + g * D4]; }
   for (var n = 0u; n < PC; n = n + 1u) {
     let j = ch * PC + n;
-    let row = min(j, Ls - 1u) * p.KV + k;
-    let kk = vec4<f32>(kc[row * D4 + c0]);
+    let jc = min(j, Ls - 1u);
+    let row = jc * p.KV + k;
+    var kk = vec4<f32>(kc[row * D4 + c0]);
+    if (ROLL == 1u) {
+      let H4 = D4 / 2u;
+      let lo = c0 < H4;
+      let pc = select(c0 - H4, c0 + H4, lo);
+      let b = vec4<f32>(kc[row * D4 + pc]);
+      let t = jc * H4 + c0 % H4;
+      kk = kk * cosT[t] + select(b, -b, lo) * sinT[t];
+    }
     var d: array<f32, 8>;
     for (var g = 0u; g < G; g = g + 1u) { d[g] = dot(qv[g], kk); }
     for (var g = 0u; g < G; g = g + 1u) {

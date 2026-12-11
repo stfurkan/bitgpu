@@ -73,15 +73,15 @@ export const ATT_PC = 8
 /** Position lanes of attn1_mix: its workgroup is head_dim / 4 columns x lanes, 64 threads or more. */
 export const attLanes = (headDim: number): number => Math.max(1, Math.floor(256 / headDim))
 /** Subgroups per workgroup of the scores stage's subgroup form (attn1_scores_sg), or 0 for the
- *  thread-per-row kernel. The columns of a key row must fill whole subgroups, a thread holds
- *  at most 8 query heads, and the rolling window (keys rotated at read) has only the
- *  thread-per-row form. A head wider than one subgroup's columns (head_dim 256 at subgroup
- *  size 32: the hybrids) takes several subgroups per workgroup, where `split` says the device
- *  lays subgroups out as the kernel assumes (probeSubgroupSplit). */
-export const attScoresSG = (A: { heads: number; kv_heads: number; head_dim: number; hybrid?: unknown }, useSG: boolean, sgMax: number, roll: boolean, split: boolean): number => {
+ *  thread-per-row kernel. The columns of a key row must fill whole subgroups and a thread holds
+ *  at most 8 query heads; both forms have the rolling window's form (keys rotated at read). A
+ *  head wider than one subgroup's columns (head_dim 256 at subgroup size 32: the hybrids)
+ *  takes several subgroups per workgroup, where `split` says the device lays subgroups out as
+ *  the kernel assumes (probeSubgroupSplit). */
+export const attScoresSG = (A: { heads: number; kv_heads: number; head_dim: number }, useSG: boolean, sgMax: number, split: boolean): number => {
   const D4 = A.head_dim / 4,
     G = A.heads / A.kv_heads
-  if (!(useSG && !(roll && !A.hybrid) && sgMax > 0 && D4 % sgMax === 0 && G <= 8 && ATT_PC * G <= 64)) return 0
+  if (!(useSG && sgMax > 0 && D4 % sgMax === 0 && G <= 8 && ATT_PC * G <= 64)) return 0
   const n = D4 / sgMax
   return n === 1 || (split && n <= 4) ? n : 0
 }
@@ -225,7 +225,7 @@ export function planKernels(cfg: KernelCfg) {
     if (attShort || (attStages && !attSG)) specs.push([`attn1_scores${sfx}`, { ROLL: roll && !A.hybrid ? 1 : 0, G }])
     if (attShort) specs.push([`attn1_softmix${sfx}`])
     if (attStages) {
-      if (attSG) specs.push([`attn1_scores_sg${sfx}`, { SG: sgMax, G, PC: ATT_PC, NSG: attSG }])
+      if (attSG) specs.push([`attn1_scores_sg${sfx}`, { ROLL: roll && !A.hybrid ? 1 : 0, SG: sgMax, G, PC: ATT_PC, NSG: attSG }])
       specs.push(['attn1_soft'], [`attn1_mix${sfx}`, { G, P: ATT_P, D4, LN }], ['attn1_reduce', { P: ATT_P, LN }])
     }
   }

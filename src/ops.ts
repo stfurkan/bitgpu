@@ -526,13 +526,8 @@ export function createOps(env: OpsEnv) {
         const f = isFull(name)
         pass.dispatchWorkgroups(f ? x : 1, f ? y : 1, 1)
       }
-      if (attSG) {
-        setup(pass, kS, fS, kv8 ? [qr, Kc[li], Ksc[li]] : [qr, Kc[li]], [sc])
-        go(kS, n * Math.ceil(Lm / ATT_PC) * KV)
-      } else {
-        setup(pass, kS, fS, kv8 ? [qr, Kc[li], Ksc[li], ...tabs] : [qr, Kc[li], ...tabs], [sc])
-        go(kS, Math.ceil((n * Lm * KV) / 64))
-      }
+      setup(pass, kS, fS, kv8 ? [qr, Kc[li], Ksc[li], ...tabs] : [qr, Kc[li], ...tabs], [sc])
+      go(kS, attSG ? n * Math.ceil(Lm / ATT_PC) * KV : Math.ceil((n * Lm * KV) / 64))
       setup(pass, 'attn1_soft', fM, [], [sc, sm])
       go('attn1_soft', n * H)
       setup(pass, kM, fM, kv8 ? [sc, Vc[li], Vsc[li]] : [sc, Vc[li]], [pt])

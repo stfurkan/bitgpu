@@ -410,7 +410,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   const sgPer = A.head_dim / 4 / sgMax
   const splitOk = new Map<number, boolean>()
   if (useSG && Number.isInteger(sgPer)) for (const n of [sgPer, 2 * sgPer, 4 * sgPer, 8 * sgPer]) if (n > 1 && n * sgMax <= 256) splitOk.set(n, await probeSubgroupSplit(device, sgMax, n))
-  const attSG = attScoresSG(A, useSG, sgMax, roll, splitOk.get(sgPer) === true)
+  const attSG = attScoresSG(A, useSG, sgMax, splitOk.get(sgPer) === true)
   // Decode attention has three forms that give a prefilled row exactly the decode step's
   // values: a two-kernel one that is the lightest on a short context (attn1_softmix), the four
   // stages, and the fused kernel (attn1_flash). Which is fastest where depends on the GPU:
