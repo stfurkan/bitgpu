@@ -745,29 +745,33 @@ export function parseToolCallXml(raw: string, tools: readonly ChatTool[]): ToolC
   const tool = resolveTool(found)
   const schema = tool.function.parameters
   const props = schema?.properties ?? {}
+  // own keys only: a parameter named toString, constructor or __proto__ is an ordinary key, never
+  // an inherited lookup, and storing it never touches a prototype
+  const propOf = (k: string): JsonSchema | undefined => (Object.hasOwn(props, k) ? (props[k] as JsonSchema) : undefined)
   const args: Record<string, unknown> = {}
+  const put = (k: string, v: unknown): void => void Object.defineProperty(args, k, { value: v, enumerable: true, writable: true, configurable: true })
   const re = /<parameter=([^>]*)>([\s\S]*?)<\/parameter>/g
   for (let m = re.exec(raw); m !== null; m = re.exec(raw)) {
     const key = m[1]
     const valText = m[2].replace(/^\n/, '').replace(/\n$/, '') // strip the template's scaffolding newlines
-    const pschema = props[key] as JsonSchema | undefined
+    const pschema = propOf(key)
     if (isNullable(pschema) && valText === 'null') {
-      args[key] = null // a nullable parameter: the text `null` is null (also for strings)
+      put(key, null) // a nullable parameter: the text `null` is null (also for strings)
       continue
     }
     if (pschema?.oneOf !== undefined || (pschema?.type !== undefined && pschema.type !== 'string')) {
       try {
-        args[key] = JSON.parse(valText)
+        put(key, JSON.parse(valText))
       } catch {
         return { name: '', arguments: {}, raw }
       }
     } else {
-      args[key] = valText
+      put(key, valText)
     }
   }
   if (schema) {
-    for (const req of schema.required ?? []) if (!(req in args)) return { name: '', arguments: {}, raw }
-    if (schema.additionalProperties === false) for (const k of Object.keys(args)) if (!(k in props)) return { name: '', arguments: {}, raw }
+    for (const req of schema.required ?? []) if (!Object.hasOwn(args, req)) return { name: '', arguments: {}, raw }
+    if (schema.additionalProperties === false) for (const k of Object.keys(args)) if (!Object.hasOwn(props, k)) return { name: '', arguments: {}, raw }
   }
   return { name, arguments: args, raw }
 }

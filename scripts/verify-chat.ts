@@ -1929,6 +1929,28 @@ await (async () => {
   }
 })()
 
+// ── (Q) XML tool arguments with keys that name Object.prototype members ─────────────────────
+console.log('\n(Q) XML tool arguments: own keys only')
+{
+  // JSON.parse makes "__proto__" an own key, as a schema loaded from JSON has it
+  const props = JSON.parse('{"toString": {"type": "integer"}, "constructor": {"type": "string"}, "__proto__": {"type": "object"}, "q": {"type": "string"}}')
+  const T = (extra: object = {}): ChatTool[] => [{ type: 'function', function: { name: 'f', parameters: { type: 'object', additionalProperties: false, properties: props, ...extra } } }]
+  const x = (body: string, tools = T()): ReturnType<typeof parseToolCallXml> => parseToolCallXml(`<function=f>\n${body}</function>`, tools)
+  const p = (k: string, v: string): string => `<parameter=${k}>\n${v}\n</parameter>\n`
+  const own = (o: object, k: string): unknown => Object.getOwnPropertyDescriptor(o, k)?.value
+  const r = x(p('toString', '5') + p('constructor', 'c') + p('__proto__', '{"polluted": 1}'))
+  check('a parameter named toString is an own key with its declared type', r.name === 'f' && Object.hasOwn(r.arguments, 'toString') && own(r.arguments, 'toString') === 5, JSON.stringify(r.arguments))
+  check('constructor too', Object.hasOwn(r.arguments, 'constructor') && own(r.arguments, 'constructor') === 'c')
+  check('a parameter named __proto__ is an own key; no prototype is touched', Object.hasOwn(r.arguments, '__proto__') && JSON.stringify(Object.getOwnPropertyDescriptor(r.arguments, '__proto__')?.value) === '{"polluted":1}' && Object.getPrototypeOf(r.arguments) === Object.prototype && ({} as Record<string, unknown>).polluted === undefined)
+  const strict: ChatTool[] = [{ type: 'function', function: { name: 'f', parameters: { type: 'object', additionalProperties: false, properties: { q: { type: 'string' } } } } }]
+  check('an undeclared toString / valueOf / __proto__ is refused under additionalProperties false (no inherited lookup)', x(p('q', 'a') + p('toString', 'x'), strict).name === '' && x(p('q', 'a') + p('valueOf', 'x'), strict).name === '' && x(p('q', 'a') + p('__proto__', 'x'), strict).name === '' && x(p('q', 'a'), strict).name === 'f')
+  const req: ChatTool[] = JSON.parse('[{"type": "function", "function": {"name": "f", "parameters": {"type": "object", "required": ["valueOf"], "properties": {"valueOf": {"type": "string"}}}}}]')
+  check('a required parameter named valueOf must really be given (no inherited match)', x('', req).name === '' && own(x(p('valueOf', 'v'), req).arguments, 'valueOf') === 'v')
+  const loose: ChatTool[] = [{ type: 'function', function: { name: 'f', parameters: { type: 'object', properties: { q: { type: 'string' } } } } }]
+  const u = x(p('hasOwnProperty', '7') + p('__proto__', 'z'), loose)
+  check('undeclared keys (additionalProperties not false) stay raw strings, own, prototype untouched', u.name === 'f' && own(u.arguments, 'hasOwnProperty') === '7' && Object.hasOwn(u.arguments, '__proto__') && Object.getPrototypeOf(u.arguments) === Object.prototype)
+}
+
 // ── (P) createRecoverableChat on mock engines that lose their device ─────────────────────────
 console.log('\n(P) createRecoverableChat (mock engines; the GPU version is in test:lost)')
 await (async () => {
