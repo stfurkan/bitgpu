@@ -35,7 +35,10 @@ const LOADS = [
 // the lines of dist/index.js whose createBuffer calls make the weight buffers and the K/V buffers
 const built = readFileSync(join(REPO, 'dist', 'index.js'), 'utf8').split('\n')
 const lineOf = (re) => built.findIndex((l) => re.test(l)) + 1
-const LINES = { weights: [lineOf(/const gbuf = \(len\) => device\.createBuffer\(/)], kv: [lineOf(/Kc\[li\] = device\.createBuffer\(/), lineOf(/Vc\[li\] = device\.createBuffer\(/)] }
+// (JavaScriptCore runs ES modules with proper tail calls, so in Safari the frame of gbuf, whose
+// body is the createBuffer call, is gone and its callers' lines show instead: count those too)
+const gbufCalls = built.flatMap((l, i) => (/\bgbuf\(/.test(l) && !/const gbuf =/.test(l) ? [i + 1] : []))
+const LINES = { weights: [lineOf(/const gbuf = \(len\) => device\.createBuffer\(/), ...gbufCalls], kv: [lineOf(/Kc\[li\] = device\.createBuffer\(/), lineOf(/Vc\[li\] = device\.createBuffer\(/)] }
 if ([...LINES.weights, ...LINES.kv].some((n) => n === 0)) { console.log('dist/index.js: the weight or K/V createBuffer line was not found; update this script'); process.exit(1) }
 const has17 = staged('1.7b-gguf', 'Bonsai-1.7B-Q1_0.gguf') && staged('1.7b-gguf', 'tokenizer.json')
 const fx = JSON.parse(readFileSync(join(REPO, 'test-fixtures', 'forward-1.7b-gguf', 'params.json'), 'utf8'))
