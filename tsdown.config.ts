@@ -16,7 +16,9 @@ export default defineConfig({
   dts: true,
   clean: true,
   treeshake: true,
-  sourcemap: true,
+  // No source maps: the output is not minified (it reads like the sources), and in 0.28 the maps
+  // were 1.5 MB of the package's 2.5 MB unpacked. None emitted, so no file points at a .map.
+  sourcemap: false,
   // alwaysBundle inlines the two libraries; onlyBundle fails the build if anything else from
   // node_modules ever ends up in the output (the zero-runtime-dependency guarantee).
   deps: {
