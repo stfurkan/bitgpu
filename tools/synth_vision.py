@@ -20,7 +20,7 @@ from PIL import Image
 import vision_numpy as vn
 
 # heads of 72 values and a 72-wide ffn: the 9B / 27B layout (vit_flash with 144 threads, an
-# `ffn_up` too narrow for the tiled linear kernel, an F16 `ffn_down`)
+# `ffn_up` whose width is not a multiple of 32, an F16 `ffn_down` whose rows are not either)
 C, HEADS, BLOCKS, FFN, PATCH, SIDE = 288, 4, 2, 72, 16, 6
 T_F32, T_F16, T_Q8_0 = 0, 1, 8
 

@@ -6,6 +6,9 @@
 //   FMT 1  F16: two values per word, read with unpack2x16float (core WGSL, no shader-f16).
 //          The 9B / 27B towers keep `ffn_down` this way (its rows are 4304 long: not a
 //          multiple of 32)
+//
+// The encoder runs the Q8_0 and F16 matrices through the tiled vit_lintq (same bits) and this
+// kernel for the F32 patch embedding; the gates run every matrix through it as the reference.
 //   FMT 0  F32 bits (the patch embedding)
 //
 // A thread computes one output column for sixteen consecutive rows: it decodes each weight word

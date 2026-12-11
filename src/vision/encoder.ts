@@ -8,10 +8,10 @@
 // runs through small scratch buffers; only the residual stream, the attention output and the
 // query, key and value rows are held for the whole picture.
 //
-// Kernels: the Q8_0 matrices whose output width is a multiple of 32 go through the tiled
-// vit_lintq16 (integer codes as f16 in workgroup memory; needs shader-f16 on the device) or
-// vit_lintq, the others (F16 / F32 matrices, the 4304-wide `ffn_up` of the 9B / 27B towers)
-// through vit_linear; all three give the same bits. The attention is the one-pass vit_flash.
+// Kernels: the Q8_0 matrices go through the tiled vit_lintq16 (integer codes as f16 in workgroup
+// memory; needs shader-f16 on the device) or vit_lintq, the F16 matrices (the 9B / 27B towers'
+// `ffn_down`) through vit_lintq's F16 form, the F32 patch embedding through vit_linear; all give
+// vit_linear's bits. The attention is the one-pass vit_flash.
 import type { Lin, Norm, VisionWeights } from './mmproj'
 import { patchOrder, patchify, resizePositions, type Rgb } from './preprocess'
 import { VISION_SHADERS } from './shaders.generated'
@@ -44,7 +44,7 @@ export async function createEncoder(device: GPUDevice, W: VisionWeights): Promis
   const D = C / H
   const all = [W.patch, W.mm0, W.mm2, ...W.layers.flatMap((l) => [l.qkv, l.out, l.up, l.down])]
   const fmts = new Set<number>(all.map((L) => L.fmt))
-  const tileable = (L: Lin): boolean => L.fmt === 2 && L.nOut % 32 === 0
+  const tileable = (L: Lin): boolean => L.fmt === 2 || L.fmt === 1
   const pipes = new Map<string, Promise<GPUComputePipeline>>()
   const pipe = (name: string, constants?: Record<string, number>): Promise<GPUComputePipeline> => {
     const key = name + JSON.stringify(constants ?? {})
@@ -57,12 +57,16 @@ export async function createEncoder(device: GPUDevice, W: VisionWeights): Promis
   const tiled = device.features.has('shader-f16' as GPUFeatureName) ? 'vit_lintq16' : 'vit_lintq'
   const D4 = D / 4
   const flashConsts = { D4, NT: Math.max(128, 8 * D4) }
-  const [pNorm, pSplit, pFlash, ...pLinList] = await Promise.all([pipe('vit_norm'), pipe('vit_split'), pipe('vit_flash', flashConsts), ...[...fmts].map((f) => pipe('vit_linear', { FMT: f })), ...(all.some(tileable) ? [pipe(tiled)] : [])])
+  // (the F16 form always holds f32 values: an f16 copy could differ for values f16 cannot hold
+  // exactly once converted, and the bits must be vit_linear's)
+  const tiledPipe = (kind: string, fmt: number): Promise<GPUComputePipeline> => (fmt === 1 ? pipe('vit_lintq', { FMT: 1 }) : pipe(kind))
+  const [pNorm, pSplit, pFlash, ...pLinList] = await Promise.all([pipe('vit_norm'), pipe('vit_split'), pipe('vit_flash', flashConsts), ...[...fmts].map((f) => pipe('vit_linear', { FMT: f })), ...all.filter(tileable).map((L) => tiledPipe(tiled, L.fmt))])
   const pLin = new Map([...fmts].map((f, i) => [f, pLinList[i]]))
 
   // test hooks: __VIT_BUDGET_MS the time budget, __VIT_LOG receives every submission's ms,
-  // __VIT_LINEAR = 'vit_linear' | 'vit_lintq' | 'vit_lintq16' runs every tileable matrix through
-  // that kernel (the gates check that the three give the same bits)
+  // __VIT_LINEAR = 'vit_linear' | 'vit_lintq' | 'vit_lintq16' runs every Q8_0 matrix through
+  // that kernel, and the F16 ones through vit_linear for the first and vit_lintq's F16 form for
+  // the other two (the gates check that all give the same bits)
   const hooks = globalThis as { __VIT_BUDGET_MS?: number; __VIT_LOG?: number[]; __VIT_LINEAR?: string }
 
   async function run(img: Rgb, signal?: AbortSignal): Promise<{ rows: Float32Array; grid: [number, number]; stats: EncodeStats }> {
@@ -72,7 +76,7 @@ export async function createEncoder(device: GPUDevice, W: VisionWeights): Promis
     const order = patchOrder(gw, gh, merge)
     const linKind = hooks.__VIT_LINEAR ?? tiled
     if (!['vit_linear', 'vit_lintq', 'vit_lintq16'].includes(linKind)) throw new Error(`bitgpu/vision: unknown __VIT_LINEAR ${linKind}`)
-    const pTiled = linKind === 'vit_linear' ? null : await pipe(linKind)
+    const pTiled = linKind === 'vit_linear' ? null : new Map<number, GPUComputePipeline>(await Promise.all([...fmts].filter((f) => f === 1 || f === 2).map(async (f) => [f, await tiledPipe(linKind, f)] as const)))
     const temps: GPUBuffer[] = []
     const buf = (floats: number): GPUBuffer => {
       const b = device.createBuffer({ size: floats * 4, usage: S_ | CD | CS })
@@ -138,7 +142,7 @@ export async function createEncoder(device: GPUDevice, W: VisionWeights): Promis
         const fields = [yo, L.nIn, L.nOut, o.add ? 1 : 0, o.res ? 1 : 0, o.act ? 1 : 0, t0, nRows]
         const bufs = [x, L.w, L.sc ?? L.bias, add, o.res ?? add, y]
         // tiled: a workgroup per 64 rows x 32 columns; vit_linear: a thread per 16 rows x 1 column
-        if (pTiled && tileable(L)) dispatch(pass, pTiled, fields, bufs, (L.nOut / 32) * Math.ceil(nRows / 64))
+        if (pTiled && tileable(L)) dispatch(pass, pTiled.get(L.fmt)!, fields, bufs, Math.ceil(L.nOut / 32) * Math.ceil(nRows / 64))
         else dispatch(pass, pLin.get(L.fmt)!, fields, bufs, by64(Math.ceil(nRows / 16) * L.nOut))
       }
       const norm = (pass: GPUComputePassEncoder, N: Norm, x: GPUBuffer, t0: number, nRows: number, y: GPUBuffer, yo: number): void =>

@@ -92,8 +92,7 @@ besides the GPU copy). `vision.dispose()` frees the weights; pictures already en
 usable, so a page short of memory can encode and then drop the encoder.
 
 Time per picture, Ternary-Bonsai-2 2B's tower, MacBook Air M1, Chrome 159, against 0.28's
-kernels in the same session (the 9B / 27B tower takes about twice as long: its 4304-wide
-`ffn_up` and its `F16` `ffn_down` stay on the untiled kernel):
+kernels in the same session (the 9B / 27B tower, wider and three blocks deeper, below it):
 
 | tokens | picture | Chrome 159 | 0.28, Chrome 159 | llama.cpp (Metal), for scale | prefill of the tokens, 2B |
 | --- | --- | --- | --- | --- | --- |
@@ -103,6 +102,10 @@ kernels in the same session (the 9B / 27B tower takes about twice as long: its 4
 | 576 | 768 x 768 | 2.6 s | 5.7 s | 1.7 s | |
 | 768 | 1024 x 768 | 4.0 s | 8.8 s | | 3.3 s |
 | 2040 | 1920 x 1080 | 17.4 s | 54 s | | 9 s |
+
+The 9B / 27B tower takes 1.9 s at 300 tokens and 4.1 s at 576 (the 9B's file; same machine,
+interleaved best of three after a cool-down). Before its 4304-wide `ffn_up` and its `F16`
+`ffn_down` went through the tiled kernel as well it took 2.6 s and 5.6 s, with the same bits.
 
 Safari 27.2 has not been timed with these kernels yet; with 0.28's it took about Chrome's time
 (2.6 s at 300 tokens, 48 s at 2,040). Firefox 162 on the same Mac takes 4.5-5.1 s at 300 tokens
@@ -114,10 +117,10 @@ makes the top of the range slow: a phone photo at the default ceiling (2,067 tok
 about 18 s to encode on this machine. With `maxTokens: 1024` the same photo runs at 1152 x 864
 (972 tokens) in about 6 s, with 576 (540 tokens) in 2.8 s.
 
-The Q8_0 matrices go through a tiled kernel that holds a block of weights in workgroup memory
-for 64 rows at a time (as f16 where the device has `shader-f16`, which the engine asks for; the
-bits are the same either way), and the attention runs in one pass per block of 64 rows, with
-no matrix of scores in memory.
+The Q8_0 and F16 matrices go through a tiled kernel that holds a block of weights in workgroup
+memory for 64 rows at a time (the Q8_0 codes as f16 where the device has `shader-f16`, which the
+engine asks for, the F16 values as f32; the bits are the same either way), and the attention
+runs in one pass per block of 64 rows, with no matrix of scores in memory.
 
 On an NVIDIA L4 (Chrome 159 on Linux, Vulkan; 0.28's kernels) the same tower takes 0.47 s for
 300 tokens, 1.1 s for 576, 1.7 s for 768 and 10.4 s for 2040 (11.4 s for the phone photo), the
@@ -155,7 +158,8 @@ It is checked against two references that share no code with the kernels:
 - **numpy** (`tools/vision_numpy.py`, float64, weights read straight from the GGUF) and Pillow.
   The resized pixels are identical; the embeddings differ by 0.6 to 2.6 parts in 100,000
   (relative error) on the 2B's tower, from 48 to 2,040 tokens (0.28's kernels: 2.2 to 2.9 at
-  300 to 2,040), and by 0.3 to 0.8 on the 4B, 9B and 27B towers (300 and 160 tokens).
+  300 to 2,040), and by 0.3 to 0.8 on the 4B, 9B and 27B towers (300 and 160 tokens, and 576 on
+  the 9B's).
 - **llama.cpp** (build 11960), Ternary-Bonsai-2 2B with the `Q2_0` weights:
   - embeddings against its Metal backend: cosine 0.99974 to 0.99999 on four pictures. llama.cpp
     rounds to f16 in several places; its own CPU and Metal backends agree with each other less
