@@ -27,6 +27,7 @@ jobs:
       - run: npm run test:gguf
       - run: npm run test:unpack
       - run: npm run test:fetch
+      - run: npm run test:models
       # explicit build: --ignore-scripts skips the `prepare` build that npm ci used to run
       - run: npm run build
       - run: npm run check:publish

@@ -90,6 +90,7 @@ jobs:
       - run: npm run test:gguf
       - run: npm run test:unpack
       - run: npm run test:fetch
+      - run: npm run test:models
       # What each built entry may contain and import (no engine code in bitgpu/cache, ...).
       - run: npm run build && npm run check:bundle
       - name: Tag must match package.json version
@@ -97,14 +98,15 @@ jobs:
         run: |
           pkg="v$(npm pkg get version | tr -d '"')"
           [ "$pkg" = "$GITHUB_REF_NAME" ] || { echo "tag $GITHUB_REF_NAME does not match package version $pkg"; exit 1; }
-      # The demo, the worker example and the READMEs load the package and the manifests by
-      # version; the release commit bumps them with package.json.
+      # The demo, the worker example, the READMEs and the bitgpu/models presets load the package
+      # and the manifests by version; the release commit bumps them with package.json (the
+      # presets with `npm run gen:presets -- --offline`).
       - name: Pinned URLs must name this version
         if: github.event_name == 'push'
         run: |
           v="$(npm pkg get version | tr -d '"')"
           fail=0
-          for f in README.md models/README.md examples/chat.html examples/worker.js; do
+          for f in README.md models/README.md examples/chat.html examples/worker.js src/models/presets.generated.ts; do
             pins=$(grep -oE '(esm\.sh/bitgpu@|stfurkan/bitgpu@v)[0-9]+\.[0-9]+\.[0-9]+' "$f" || true)
             [ -n "$pins" ] || { echo "$f: no pinned version found"; fail=1; }
             for p in $pins; do
@@ -112,6 +114,10 @@ jobs:
             done
           done
           exit $fail
+      # The presets are exactly what the committed manifests, scripts/presets/*.json and this
+      # version give (no network).
+      - name: Presets must match their inputs
+        run: npm run gen:presets -- --check
       # prepublishOnly runs the build + publint/attw before the actual publish.
       - name: Publish
         if: github.event_name == 'push'
