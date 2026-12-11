@@ -37,29 +37,61 @@ export const blankPage = (title = 'bitgpu') => `<!doctype html><link rel="icon" 
 /**
  * Serves the repo at http://127.0.0.1:<free port>. Streams files (the weights are several GB),
  * follows the staged model-dir symlinks.
- *   pages   { '/path': html }   answers these paths with the HTML (e.g. { '/': blankPage() })
+ *   pages   { '/path': html }   answers these paths with the HTML (e.g. { '/': blankPage() }); a
+ *                               value { type, body } answers with that content type instead (a
+ *                               worker script: { type: 'text/javascript', body: '...' })
  *   mounts  { '/prefix/': dir } serves a URL prefix from another directory
+ *   routes  { '/path': (req, res, url, headers) => void }  answers these paths with the function
+ *                               (`headers` are the ones every response of this server carries;
+ *                               see faultyFile() for interrupted, stalled and failing downloads)
  *   range   answer Range requests with 206 (fromGguf reads headers by range)
- *   cors    add access-control-allow-origin: *
+ *   cors    add access-control-allow-origin: * (and expose the length and range headers, answer
+ *           preflight OPTIONS requests, and send cross-origin-resource-policy: cross-origin), so
+ *           a page on another origin can read the files with CORS-mode fetch, isolated or not
+ *   isolate cross-origin isolation for every response (pages, scripts, worker scripts, files):
+ *           cross-origin-opener-policy: same-origin plus cross-origin-embedder-policy
+ *           require-corp (true or 'require-corp') or credentialless ('credentialless')
+ *   onRequest ({ method, path, range }) => void, called for every request (to count them)
  * It also answers /__job, /__log and /__done for runInFirefox(). close() drops open connections
  * first (a keep-alive connection otherwise keeps the process alive).
  */
-export async function serveRepo({ root = REPO, pages = {}, mounts = {}, range = false, cors = false } = {}) {
+export async function serveRepo({ root = REPO, pages = {}, mounts = {}, routes = {}, range = false, cors = false, isolate = false, onRequest = null } = {}) {
   const jobs = new Map()
+  const coep = isolate === true ? 'require-corp' : isolate || null
+  const common = {
+    'cache-control': 'no-store',
+    ...(coep ? { 'cross-origin-opener-policy': 'same-origin', 'cross-origin-embedder-policy': coep } : {}),
+    ...(cors
+      ? {
+          'access-control-allow-origin': '*',
+          'access-control-expose-headers': 'content-length, content-range, accept-ranges',
+          'cross-origin-resource-policy': 'cross-origin',
+        }
+      : coep ? { 'cross-origin-resource-policy': 'same-origin' } : {}),
+  }
   const server = createServer((req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1')
     const p = decodeURIComponent(url.pathname)
-    if (p === '/__job' || p === '/__log' || p === '/__done') return postBack(jobs, p, url, req, res)
-    if (Object.hasOwn(pages, p)) return void res.writeHead(200, { 'content-type': 'text/html', 'cache-control': 'no-store' }).end(pages[p])
+    onRequest?.({ method: req.method, path: p, range: req.headers.range ?? null })
+    if (cors && req.method === 'OPTIONS')
+      return void res.writeHead(204, { ...common, 'access-control-allow-methods': 'GET, HEAD', 'access-control-allow-headers': req.headers['access-control-request-headers'] ?? 'range', 'access-control-max-age': '600' }).end()
+    if (p === '/__job' || p === '/__log' || p === '/__done') return postBack(jobs, p, url, req, res, common)
+    if (Object.hasOwn(routes, p)) return void routes[p](req, res, url, common)
+    if (Object.hasOwn(pages, p)) {
+      const page = pages[p]
+      const { type, body } = typeof page === 'string' ? { type: 'text/html', body: page } : page
+      return void res.writeHead(200, { ...common, 'content-type': type }).end(body)
+    }
     const abs = normalize(p) // absolute: '..' cannot climb above '/'
     const pre = Object.keys(mounts).find((k) => abs.startsWith(k))
     const path = pre ? join(mounts[pre], abs.slice(pre.length)) : join(root, abs)
-    if (abs.split(/[/\\]/).includes('..') || !existsSync(path) || !statSync(path).isFile()) return void res.writeHead(404).end()
+    if (abs.split(/[/\\]/).includes('..') || !existsSync(path) || !statSync(path).isFile()) return void res.writeHead(404, common).end()
     const size = statSync(path).size
-    const head = { 'content-type': MIME[extname(path)] ?? 'application/octet-stream', 'cache-control': 'no-store', ...(cors ? { 'access-control-allow-origin': '*' } : {}) }
+    const head = { ...common, 'content-type': MIME[extname(path)] ?? 'application/octet-stream' }
     const m = range ? /bytes=(\d+)-(\d*)/.exec(req.headers.range ?? '') : null
     if (m) {
       const a = Number(m[1]), b = Math.min(m[2] ? Number(m[2]) : size - 1, size - 1)
+      if (a >= size) return void res.writeHead(416, { ...head, 'content-range': `bytes */${size}` }).end()
       res.writeHead(206, { ...head, 'content-range': `bytes ${a}-${b}/${size}`, 'content-length': b - a + 1 })
       if (req.method === 'HEAD') return void res.end()
       return void createReadStream(path, { start: a, end: b }).pipe(res)
@@ -76,16 +108,70 @@ export async function serveRepo({ root = REPO, pages = {}, mounts = {}, range = 
   }
 }
 
+/**
+ * A route (for serveRepo's `routes`) that serves `bytes` (a Buffer) the way a misbehaving server
+ * or network would, for download-failure tests:
+ *   resetAfter  N   send the headers (with the full length) and N bytes, then reset the connection
+ *   stallAfter  N   send N bytes, then nothing more until the client goes away
+ *   failTimes   k   the first k requests get HTTP 500, later ones the file
+ *   noLength        no content-length header (chunked transfer)
+ *   ignoreRange     answer a Range request with 200 and the whole file
+ *   chunk, delayMs  write the body in chunks of `chunk` bytes, `delayMs` apart (default: one write)
+ *   type            content type (default application/octet-stream)
+ * Range requests are honoured (206) unless ignoreRange is set. `count()` is the number of requests
+ * the route has answered.
+ */
+export function faultyFile(bytes, { resetAfter = -1, stallAfter = -1, failTimes = 0, noLength = false, ignoreRange = false, chunk = 0, delayMs = 0, type = 'application/octet-stream' } = {}) {
+  let n = 0
+  const route = (req, res, url, common) => {
+    n++
+    if (n <= failTimes) return void res.writeHead(500, { ...common, 'content-type': 'text/plain' }).end('injected failure')
+    let body = bytes
+    let status = 200
+    const head = { ...common, 'content-type': type }
+    const m = ignoreRange ? null : /bytes=(\d+)-(\d*)/.exec(req.headers.range ?? '')
+    if (m) {
+      const a = Number(m[1]), b = Math.min(m[2] ? Number(m[2]) : bytes.length - 1, bytes.length - 1)
+      if (a >= bytes.length) return void res.writeHead(416, { ...head, 'content-range': `bytes */${bytes.length}` }).end()
+      body = bytes.subarray(a, b + 1)
+      status = 206
+      head['content-range'] = `bytes ${a}-${b}/${bytes.length}`
+    }
+    if (!noLength) head['content-length'] = body.length
+    res.writeHead(status, head)
+    if (req.method === 'HEAD') return void res.end()
+    const cut = resetAfter >= 0 ? resetAfter : stallAfter >= 0 ? stallAfter : body.length
+    const step = chunk > 0 ? chunk : Math.max(1, cut)
+    let at = 0
+    const next = () => {
+      if (res.destroyed) return
+      if (at >= cut) {
+        if (resetAfter >= 0) return void req.socket.destroy()
+        if (stallAfter >= 0) return // hold the connection open; the client aborts or the server closes it
+        return void res.end()
+      }
+      const end = Math.min(at + step, cut)
+      res.write(body.subarray(at, end))
+      at = end
+      if (delayMs > 0) setTimeout(next, delayMs)
+      else setImmediate(next)
+    }
+    next()
+  }
+  route.count = () => n
+  return route
+}
+
 // The page-posts-back endpoints. GET /__job?id=N is a page that runs job N's function once and
 // POSTs its result to /__done?id=N; POST /__log?id=N prints a line.
-function postBack(jobs, p, url, req, res) {
+function postBack(jobs, p, url, req, res, common = {}) {
   const job = jobs.get(url.searchParams.get('id'))
   if (!job) return void res.writeHead(404).end()
   if (p === '/__job') {
-    if (job.served) return void res.writeHead(200, { 'content-type': 'text/html', 'cache-control': 'no-store' }).end(`${blankPage('bitgpu job')}<body>this job already ran`)
+    if (job.served) return void res.writeHead(200, { ...common, 'content-type': 'text/html' }).end(`${blankPage('bitgpu job')}<body>this job already ran`)
     job.served = true
     const q = `?id=${job.id}`
-    return void res.writeHead(200, { 'content-type': 'text/html', 'cache-control': 'no-store' }).end(`${blankPage('bitgpu job')}<body>running...<script type="module">
+    return void res.writeHead(200, { ...common, 'content-type': 'text/html' }).end(`${blankPage('bitgpu job')}<body>running...<script type="module">
 const log = (s) => fetch('/__log${q}', { method: 'POST', body: String(s) });
 globalThis.__log = log;
 addEventListener('error', (e) => log('[pageerror] ' + e.message));
