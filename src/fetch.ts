@@ -9,6 +9,21 @@
 // The caller-supplied overrides (fetchJson, fetchArrayBuffer, fetchStream, fetchRange) replace
 // these functions where the options name them; the callers choose between the two.
 
+/** The byte length a stream returned by a `fetchStream` override will deliver, when its
+ *  provider knows it (bitgpu/cache records it on the streams it returns, as a non-enumerable
+ *  property under this registered symbol). The override's signature is a plain
+ *  `ReadableStream`, so this is how a total for progress reports travels with it. */
+const STREAM_LENGTH = Symbol.for('bitgpu.streamLength')
+
+/** `stream` with its length recorded (see STREAM_LENGTH). */
+export function withLength<T extends ReadableStream<Uint8Array>>(stream: T, length: number): T {
+  if (length > 0) Object.defineProperty(stream, STREAM_LENGTH, { value: length })
+  return stream
+}
+
+/** The length recorded on a stream, 0 when none is. */
+export const lengthOf = (stream: ReadableStream<Uint8Array>): number => Number((stream as unknown as Record<symbol, unknown>)[STREAM_LENGTH] ?? 0) || 0
+
 /** Options every read takes. */
 export interface ReadOptions {
   /** Aborts the request and the reading of its body. */

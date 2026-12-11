@@ -27,7 +27,8 @@ export interface VisionOptions {
   mmprojUrl?: string
   /** Stream the vision file from somewhere else (a cache, OPFS). Default: `fetch`. */
   fetchStream?: (url: string) => Promise<ReadableStream<Uint8Array>>
-  /** Download progress, in bytes (`total` is 0 when the server sends no length). */
+  /** Download progress, in bytes (`total` is 0 when the server sends no length, and with a
+   *  `fetchStream` override unless its stream records one, as bitgpu/cache's streams do). */
   onProgress?: (loaded: number, total: number) => void
   /** Fewest image tokens a picture is scaled up to. Default 8. */
   minTokens?: number

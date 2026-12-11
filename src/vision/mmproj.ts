@@ -3,7 +3,7 @@
 // parsed from the first bytes, then every tensor is cut out of the stream in file order, turned
 // into the layout the kernels read, uploaded and dropped, so the page never holds more than one
 // tensor (18 MB at most) besides the GPU copy.
-import { fetchStream } from '../fetch'
+import { fetchStream, lengthOf } from '../fetch'
 import { OutOfData, parseHeader, type Header } from '../gguf-header'
 
 /** A weight matrix on the GPU, in vit_linear's terms. */
@@ -78,8 +78,10 @@ export interface MmprojLoadOptions {
 export async function loadMmproj(device: GPUDevice, url: string, opts: MmprojLoadOptions = {}): Promise<VisionWeights> {
   let total = 0
   let stream: ReadableStream<Uint8Array>
-  if (opts.fetchStream) stream = await opts.fetchStream(url)
-  else ({ stream, total } = await fetchStream(url, 'bitgpu/vision', { signal: opts.signal }))
+  if (opts.fetchStream) {
+    stream = await opts.fetchStream(url)
+    total = lengthOf(stream) // known when the override records it (bitgpu/cache does)
+  } else ({ stream, total } = await fetchStream(url, 'bitgpu/vision', { signal: opts.signal }))
   const reader = stream.getReader()
   const made: GPUBuffer[] = []
   let gpuBytes = 0

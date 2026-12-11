@@ -46,6 +46,10 @@
     "./vision": {
       "types": "./dist/vision.d.ts",
       "default": "./dist/vision.js"
+    },
+    "./cache": {
+      "types": "./dist/cache.d.ts",
+      "default": "./dist/cache.js"
     }
   },
   "scripts": {
