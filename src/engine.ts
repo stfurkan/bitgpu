@@ -13,6 +13,7 @@
 // decode loops and snapshots. Loading lives in src/loader.ts, the kernel set in
 // src/pipelines.ts, dispatch in src/runtime.ts, the kernel choice per op in src/ops.ts, and
 // the per-architecture layer runners in src/layers/.
+import { deviceRequest, probeAdapter } from './adapter'
 import { GpuOutOfMemoryError, WebGPUUnavailableError } from './errors'
 import { fetchBytes, fetchJson } from './fetch'
 import { createDenseLayer } from './layers/dense'
@@ -219,12 +220,9 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
 
   const auxReader = createAuxReader(aux)
 
-  const adapter = await navigator.gpu.requestAdapter({ powerPreference }) // pick the discrete GPU on multi-GPU machines, not the weak iGPU
-  if (!adapter) throw new WebGPUUnavailableError('No suitable WebGPU adapter was found.')
-  const hasSG = adapter.features.has('subgroups' as GPUFeatureName)
-  const info = (adapter.info ?? {}) as GPUAdapterInfo & { subgroupMinSize?: number; subgroupMaxSize?: number } // subgroup sizes live on GPUAdapterInfo
-  const sgMax = info.subgroupMaxSize ?? 32
-  const sgMin = info.subgroupMinSize ?? sgMax
+  const probe = await probeAdapter(powerPreference)
+  const { adapter } = probe
+  const sgMax = probe.subgroupMaxSize
   const forceNoSG = opts.forceNoSubgroups ?? false
   // No-subgroup reduction workgroup size. Snapped to a power of two in [32, 256]: the _wg kernels'
   // tree reductions halve the stride each step, so any other size silently drops partial sums.
@@ -234,14 +232,14 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   // uniform 16/32/64 (16 = Arm Mali) -> head_dim/SG<=8. The subgroup attention kernel covers
   // dimension lane + t*SG for t in [0, D/SG), so head_dim must divide evenly (128 always does;
   // an exotic head_dim like 80 takes the strided _wg fallback instead of silently dropping dims).
-  const useSG = hasSG && sgMin === sgMax && (sgMax === 16 || sgMax === 32 || sgMax === 64) && A.head_dim % sgMax === 0 && !forceNoSG
+  const useSG = probe.subgroups && probe.subgroupMinSize === sgMax && (sgMax === 16 || sgMax === 32 || sgMax === 64) && A.head_dim % sgMax === 0 && !forceNoSG
   // f16 KV STORAGE (math stays f32; one rounding at cache-write). 'f16' silently falls back to
   // f32 where shader-f16 is missing, so callers can request it unconditionally.
   // On the hybrid only the full-attention layers hold KV (see kvLayers); they read it through
   // the same decode attention kernels as the dense models (attn1, q8 forms included), so 'q8'
   // works there. f16 storage is not enabled for the hybrid (no gate covers it), so 'f16' falls
   // back to f32 on it (use 'q8' for a quantized hybrid cache).
-  const kv16 = opts.kvCache === 'f16' && !A.hybrid && adapter.features.has('shader-f16' as GPUFeatureName)
+  const kv16 = opts.kvCache === 'f16' && !A.hybrid && probe.shaderF16
   // q8: packed snorm8 K/V with one f32 scale per 32-element block (q8_0-style). Pure core WGSL
   // (pack4x8snorm), so unlike f16 it needs no adapter feature - available everywhere.
   const kv8 = opts.kvCache === 'q8'
@@ -257,27 +255,15 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   // f16 activation-compute for the decode matmuls: needs shader-f16 AND the subgroup path; falls
   // back to f32 without them (like kvCache:'f16'). Decode-only precision mode; residual stream f32.
   // (Ternary models run f32 activations: their kernels and the rotation have no f16 variants yet.)
-  const actF16 = opts.activation === 'f16' && useSG && !fmt.ternary && adapter.features.has('shader-f16' as GPUFeatureName)
-  const features: GPUFeatureName[] = []
-  if (useSG) features.push('subgroups' as GPUFeatureName)
+  const actF16 = opts.activation === 'f16' && useSG && !fmt.ternary && probe.shaderF16
   // Weight scales are f16 on the GPU. With shader-f16 the kernels read them as a native f16
   // array; without it the same bytes are read as packed u32 and unpacked in core WGSL (see
   // nativeF16Scales). Both readers produce the same f32 value, so outputs do not depend on it.
-  const scaleF16 = opts.nativeF16Scales !== false && adapter.features.has('shader-f16' as GPUFeatureName)
-  if (kv16 || actF16 || scaleF16) features.push('shader-f16' as GPUFeatureName)
-  // timestamp-query: purely diagnostic (true GPU-side kernel timing for the dev profiler). Requested
-  // whenever the adapter offers it; it never changes decode behavior and shipping paths never use it.
-  const hasTS = adapter.features.has('timestamp-query' as GPUFeatureName)
-  if (hasTS) features.push('timestamp-query' as GPUFeatureName)
-  // ---- device limits negotiation ----
-  // Run at WebGPU's guaranteed-minimum limits whenever the model fits them (low-end/mobile devices
-  // keep working exactly as before), and request precisely the raised limits a bigger model needs,
-  // gated on what the adapter can grant. Every buffer the loader will create is sized here FROM THE
-  // MANIFEST, before the device is requested: a model this adapter cannot hold fails loudly now,
-  // instead of "loading fine" with invalid buffers and generating garbage (binding-limit violations
-  // are deferred VALIDATION errors, which no out-of-memory scope ever catches).
-  const DEFAULT_BINDING = 134217728 // maxStorageBufferBindingSize guaranteed minimum (128 MiB)
-  const DEFAULT_BUFFER = 268435456 // maxBufferSize guaranteed minimum (256 MiB)
+  const scaleF16 = opts.nativeF16Scales !== false && probe.shaderF16
+  const hasTS = probe.timestampQuery // requested whenever the adapter offers it (see deviceRequest)
+  // ---- device limits negotiation (see deviceRequest) ----
+  // Every buffer the loader will create is sized here FROM THE MANIFEST, before the device is
+  // requested, so a model this adapter cannot hold fails now.
   const tables = signTables(manifest, auxReader.readU8)
   const headShared = isHeadShared(T, tables.signIdentity)
   const plan = planWeights(manifest, headShared)
@@ -291,25 +277,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   // maxSeqLen capacity, the largest prefill-segment activation, and the widest logits scratch.
   const kvLayerBytes = maxSeqLen * A.kv_heads * A.head_dim * KVB
   needBind = Math.max(needBind, kvLayerBytes, PREFILL_SEG * Math.max(A.heads * A.head_dim, A.intermediate) * 4, 32 * A.vocab * 4)
-  const requiredLimits: Record<string, number> = {}
-  if (needBind > DEFAULT_BINDING) {
-    if (needBind > adapter.limits.maxStorageBufferBindingSize)
-      throw new GpuOutOfMemoryError(
-        `this model needs a ${Math.ceil(needBind / 1048576)} MiB storage binding but the adapter's maxStorageBufferBindingSize is ${Math.floor(adapter.limits.maxStorageBufferBindingSize / 1048576)} MiB`,
-      )
-    requiredLimits.maxStorageBufferBindingSize = needBind
-  }
-  if (needBind > DEFAULT_BUFFER) {
-    if (needBind > adapter.limits.maxBufferSize)
-      throw new GpuOutOfMemoryError(
-        `this model needs a ${Math.ceil(needBind / 1048576)} MiB buffer but the adapter's maxBufferSize is ${Math.floor(adapter.limits.maxBufferSize / 1048576)} MiB`,
-      )
-    requiredLimits.maxBufferSize = needBind
-  }
-  const device = await adapter.requestDevice({
-    requiredFeatures: features,
-    requiredLimits: Object.keys(requiredLimits).length ? requiredLimits : undefined,
-  })
+  const device = await adapter.requestDevice(deviceRequest(probe, { subgroups: useSG, shaderF16: kv16 || actF16 || scaleF16, needBind }))
   holder.device = device // createEngine destroys it if anything below throws
   // awareness: shared mem <=8KB < 16KB min, WG <=256; binding sizes negotiated above
 
@@ -356,7 +324,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   const popKey = pop ? tuneKey(adapter, `w${pop.wbits}|g${fmt.group}|mb${pop.mb}|h${A.hidden}|i${A.intermediate}|v${A.vocab}|L${A.layers}`) : ''
   // WebKit takes one fixed shape instead of timing the candidates (POP_WEBKIT in src/tune.ts);
   // the record then only keeps the outcome of the load-time check.
-  const popFixed = !!pop && isWebKit() && !popO.def && !popO.shapes
+  const popFixed = !!pop && probe.webkit && !popO.def && !popO.shapes
   if (pop && popFixed) pop.def = POP_WEBKIT
   let popTune = false // time the candidate shapes after the load
   let popStore = false // keep the outcome
@@ -395,7 +363,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   // globalThis.__ATT_FLASH (boolean) and __ATT_SHORT (positions) force a choice.
   const attPlan = attFlash(A, useSG, sgMax, roll, kv8, (n) => splitOk.get(n) === true)
   const attHook = globalThis as { __ATT_FLASH?: boolean; __ATT_SHORT?: number }
-  const attNvidia = /nvidia/i.test(info.vendor ?? '')
+  const attNvidia = probe.nvidia
   const attFlashOn = !!attPlan && (attHook.__ATT_FLASH ?? attNvidia)
   const attShortMax = attHook.__ATT_SHORT ?? (attNvidia ? ATT_SHORT_NVIDIA : 0)
   const attFl = attFlashOn ? attPlan : null
@@ -406,7 +374,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   let compiled = false
   // WebKit: the listed kernels are compiled with their constants folded and their inner loops
   // written out (src/unroll.ts).
-  const unroll = isWebKit() ? WEBKIT_UNROLL : null
+  const unroll = probe.webkit ? WEBKIT_UNROLL : null
   const pipelinesP = compilePipelines(device, kernels.specs, scaleF16, unroll).then((p) => {
     compiled = true
     return p
@@ -2025,7 +1993,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
     nativeF16Scales: scaleF16,
     overflow: roll ? 'sinks' : 'error',
     maxSeqLen,
-    adapter: { vendor: info.vendor, architecture: info.architecture, device: info.device, description: info.description },
+    adapter: { vendor: probe.vendor, architecture: probe.architecture, device: probe.device, description: probe.description },
     limits: {
       // the DEVICE limits (what dispatches are actually validated against), not the adapter's maximums
       maxStorageBufferBindingSize: Number(device.limits.maxStorageBufferBindingSize),
