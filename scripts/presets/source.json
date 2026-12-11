@@ -1,0 +1,18 @@
+{
+  "about": "Input of scripts/gen-presets.ts (bitgpu/models). Per preset: display name, the Hugging Face repo of the weights (and of the vision file), the repo of the tokenizer files, the memory guide, the sampling sets, and per packing the directory under models/ whose manifest and aux file it uses; the first packing listed is the default. Names, repos, tokenizer repos, memory guides and the 27B ternary sampling sets are the ones examples/chat.html uses; 'BONSAI2_SAMPLING' / 'BONSAI_27B_SAMPLING' name bitgpu/chat's exports. '8 GB+' marks the models in the README's speed table, measured on a MacBook Air M1 with 8 GB of RAM (the README says the 9B and the 27B models need more); the 16 GB+ and 24 GB+ guides are the demo's.",
+  "models": {
+    "bonsai-1.7b": { "name": "Bonsai 1.7B", "repo": "prism-ml/Bonsai-1.7B-gguf", "tokenizer": "onnx-community/Bonsai-1.7B-ONNX", "memoryGuide": "8 GB+", "packings": { "Q1_0": "bonsai-1.7b-gguf" } },
+    "bonsai-4b": { "name": "Bonsai 4B", "repo": "prism-ml/Bonsai-4B-gguf", "tokenizer": "onnx-community/Bonsai-4B-ONNX", "memoryGuide": "8 GB+", "packings": { "Q1_0": "bonsai-4b-gguf" } },
+    "bonsai-8b": { "name": "Bonsai 8B", "repo": "prism-ml/Bonsai-8B-gguf", "tokenizer": "onnx-community/Bonsai-8B-ONNX", "memoryGuide": "8 GB+", "packings": { "Q1_0": "bonsai-8b-gguf" } },
+    "bonsai-27b": { "name": "Bonsai 27B", "repo": "prism-ml/Bonsai-27B-gguf", "tokenizer": "prism-ml/Bonsai-27B-unpacked", "memoryGuide": "16 GB+", "sampling": "BONSAI_27B_SAMPLING", "packings": { "Q1_0": "bonsai-27b-gguf" } },
+    "ternary-bonsai-2-2b": { "name": "Ternary Bonsai 2 2B", "repo": "prism-ml/Ternary-Bonsai-2-2B-gguf", "tokenizer": "prism-ml/Ternary-Bonsai-2-4B-mlx-2bit", "memoryGuide": "8 GB+", "sampling": "BONSAI2_SAMPLING", "packings": { "PTQ1_0": "ternary-bonsai-2-2b-ptq1_0-gguf", "PQ2_0": "ternary-bonsai-2-2b-gguf" } },
+    "ternary-bonsai-2-4b": { "name": "Ternary Bonsai 2 4B", "repo": "prism-ml/Ternary-Bonsai-2-4B-gguf", "tokenizer": "prism-ml/Ternary-Bonsai-2-4B-mlx-2bit", "memoryGuide": "8 GB+", "sampling": "BONSAI2_SAMPLING", "packings": { "PTQ1_0": "ternary-bonsai-2-4b-ptq1_0-gguf", "PQ2_0": "ternary-bonsai-2-4b-gguf" } },
+    "ternary-bonsai-2-9b": { "name": "Ternary Bonsai 2 9B", "repo": "prism-ml/Ternary-Bonsai-2-9B-gguf", "tokenizer": "prism-ml/Ternary-Bonsai-2-4B-mlx-2bit", "memoryGuide": "16 GB+", "sampling": "BONSAI2_SAMPLING", "packings": { "PTQ1_0": "ternary-bonsai-2-9b-ptq1_0-gguf", "PQ2_0": "ternary-bonsai-2-9b-gguf" } },
+    "ternary-bonsai-2-27b": { "name": "Ternary Bonsai 2 27B", "repo": "prism-ml/Ternary-Bonsai-2-27B-gguf", "tokenizer": "prism-ml/Ternary-Bonsai-2-27B-mlx-2bit", "memoryGuide": "24 GB+",
+      "sampling": { "thinking": { "temperature": 1, "topP": 0.95, "topK": 20, "minP": 0.05 }, "nonThinking": { "temperature": 0.7, "topP": 0.8, "topK": 20, "presencePenalty": 1.5, "penaltyLastN": 64 } },
+      "packings": { "PTQ1_0": "ternary-bonsai-2-27b-ptq1_0-gguf" } },
+    "ternary-bonsai-2.5-27b": { "name": "Ternary Bonsai 2.5 27B", "repo": "prism-ml/Ternary-Bonsai-2.5-27B-GGUF", "tokenizer": "prism-ml/Ternary-Bonsai-2.5-27B-mlx-2bit", "memoryGuide": "24 GB+",
+      "sampling": { "thinking": { "temperature": 1, "topP": 0.95, "topK": 20 }, "nonThinking": { "temperature": 0.7, "topP": 0.8, "topK": 20, "presencePenalty": 1.5, "penaltyLastN": 64 } },
+      "packings": { "PTQ1_0": "ternary-bonsai-2.5-27b-ptq1_0-gguf" } }
+  }
+}

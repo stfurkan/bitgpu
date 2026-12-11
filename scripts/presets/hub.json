@@ -1,0 +1,204 @@
+{
+  "about": "Written by scripts/gen-presets.ts (refresh): the Hugging Face commit each preset pins, and the sizes (and LFS SHA-256) of the files used at that commit.",
+  "fetched": "2026-12-11",
+  "repos": {
+    "onnx-community/Bonsai-1.7B-ONNX": {
+      "sha": "89d9efdafdad2249a8c8f1568ecf2f1707866d31",
+      "files": {
+        "tokenizer.json": {
+          "size": 9117036
+        },
+        "tokenizer_config.json": {
+          "size": 5261
+        }
+      }
+    },
+    "onnx-community/Bonsai-4B-ONNX": {
+      "sha": "584f02f4ca20c85ff8b5d38d2323cef2d24decd0",
+      "files": {
+        "tokenizer.json": {
+          "size": 9117036
+        },
+        "tokenizer_config.json": {
+          "size": 4598
+        }
+      }
+    },
+    "onnx-community/Bonsai-8B-ONNX": {
+      "sha": "a5694a132e4050cef2dc335528016ce7e56504c9",
+      "files": {
+        "tokenizer.json": {
+          "size": 9117036
+        },
+        "tokenizer_config.json": {
+          "size": 4598
+        }
+      }
+    },
+    "prism-ml/Bonsai-1.7B-gguf": {
+      "sha": "210a9e99f79cb184909d49595906526eb2b3dd9a",
+      "files": {
+        "Bonsai-1.7B-Q1_0.gguf": {
+          "size": 248302272,
+          "sha256": "3d7c6c90dd98717a203adb22d5eacd2581850e40aa5327e144b97766cae5f7e3"
+        }
+      }
+    },
+    "prism-ml/Bonsai-27B-gguf": {
+      "sha": "f10afb355f104535e3e3e98cf7ab7795c72bd292",
+      "files": {
+        "Bonsai-27B-Q1_0.gguf": {
+          "size": 3803452480,
+          "sha256": "17ef842e47450caeb8eaa3ebfbbab5d2f2278b62b79be107985fb69a2f819aa0"
+        },
+        "Bonsai-27B-mmproj-Q8_0.gguf": {
+          "size": 629246880,
+          "sha256": "eb561d41a7bbeb0fcf04883c8af11078ef6cae0a66862a0b68443cfca495269d"
+        }
+      }
+    },
+    "prism-ml/Bonsai-27B-unpacked": {
+      "sha": "d619b27283ac02b4199ced97a89419529dc0bfac",
+      "files": {
+        "tokenizer.json": {
+          "size": 12807982,
+          "sha256": "5f9e4d4901a92b997e463c1f46055088b6cca5ca61a6522d1b9f64c4bb81cb42"
+        },
+        "tokenizer_config.json": {
+          "size": 16718
+        }
+      }
+    },
+    "prism-ml/Bonsai-4B-gguf": {
+      "sha": "78f2c2bacd0904ffaba24b4873ed975e5818354a",
+      "files": {
+        "Bonsai-4B-Q1_0.gguf": {
+          "size": 572270624,
+          "sha256": "4524b3f997f0f06444e568d1f26e2efd69effa3218c7ad3047432fb171e42168"
+        }
+      }
+    },
+    "prism-ml/Bonsai-8B-gguf": {
+      "sha": "48516770dd04643643e9f9019a2a349cf26c5dbd",
+      "files": {
+        "Bonsai-8B-Q1_0.gguf": {
+          "size": 1158654496,
+          "sha256": "284a335aa3fb2ced3b1b01fcb40b08aa783e3b70832767f0dd2e3fdfa134bd54"
+        }
+      }
+    },
+    "prism-ml/Ternary-Bonsai-2-27B-gguf": {
+      "sha": "839bd57023c1558945afea70a74fa83c054f35f9",
+      "files": {
+        "Ternary-Bonsai-2-27B-PTQ1_0.gguf": {
+          "size": 5946648928,
+          "sha256": "53107f530aa52eb00912263ab1ee29bd199261c87cd7b4ad4ca1318c1fe33ee3"
+        },
+        "Ternary-Bonsai-2-27B-mmproj-Q8_0.gguf": {
+          "size": 629246976,
+          "sha256": "6807ede61d570bb86ba34b756a0fa109edc33668604de867c6ea6d8f1d631903"
+        }
+      }
+    },
+    "prism-ml/Ternary-Bonsai-2-27B-mlx-2bit": {
+      "sha": "24b5937a4a104a44f790b6ccbd0c79b6fabd4299",
+      "files": {
+        "tokenizer.json": {
+          "size": 12809320,
+          "sha256": "0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3"
+        },
+        "tokenizer_config.json": {
+          "size": 17928
+        }
+      }
+    },
+    "prism-ml/Ternary-Bonsai-2-2B-gguf": {
+      "sha": "a6032a5089ac27e96be3a80c7b42d1ad0bd89887",
+      "files": {
+        "Ternary-Bonsai-2-2B-PQ2_0.gguf": {
+          "size": 517312992,
+          "sha256": "d5f01a4ecaf49239653308ee732ad1a0c5f802c0ddb997549fc7b694c8b45928"
+        },
+        "Ternary-Bonsai-2-2B-PTQ1_0.gguf": {
+          "size": 429183456,
+          "sha256": "36061ad406df8a4903a6db005be350c50fabfaf717f9ef0acf4b76adcd9929fa"
+        },
+        "Ternary-Bonsai-2-2B-mmproj-Q8_0.gguf": {
+          "size": 364664352,
+          "sha256": "ac9934e8d7966d0d62442c202ec8fdad99a045dea79366c1a4a246a46f5c0533"
+        }
+      }
+    },
+    "prism-ml/Ternary-Bonsai-2-4B-gguf": {
+      "sha": "50ebba61be85e5be07e8083db468ace0fc1bac43",
+      "files": {
+        "Ternary-Bonsai-2-4B-PQ2_0.gguf": {
+          "size": 1146465120,
+          "sha256": "d406b1e912c0d2a4c124ad10bf38a76ae662fdc4d24b176451403dc7b7f30409"
+        },
+        "Ternary-Bonsai-2-4B-PTQ1_0.gguf": {
+          "size": 949549920,
+          "sha256": "56711263ec9a9ffeaa74a3a0e58dece8127cf9268404746c721113ca76994d60"
+        },
+        "Ternary-Bonsai-2-4B-mmproj-Q8_0.gguf": {
+          "size": 366894624,
+          "sha256": "db939d5f9b7014137810205e91d05e5f54afd72b0b3af9d33bd7d82f7906a55d"
+        }
+      }
+    },
+    "prism-ml/Ternary-Bonsai-2-4B-mlx-2bit": {
+      "sha": "dff2caaa23fa8706164c44c10f1b58feb405f76a",
+      "files": {
+        "tokenizer.json": {
+          "size": 12807982,
+          "sha256": "5f9e4d4901a92b997e463c1f46055088b6cca5ca61a6522d1b9f64c4bb81cb42"
+        },
+        "tokenizer_config.json": {
+          "size": 16710
+        }
+      }
+    },
+    "prism-ml/Ternary-Bonsai-2-9B-gguf": {
+      "sha": "82265ccc78ddaac4700286a35e9badcc32376dd9",
+      "files": {
+        "Ternary-Bonsai-2-9B-PQ2_0.gguf": {
+          "size": 2416851840,
+          "sha256": "7a89ab48f5038c704480f60781f9b8d4035351f5f6beb7d11fad80001fde23f9"
+        },
+        "Ternary-Bonsai-2-9B-PTQ1_0.gguf": {
+          "size": 1997486976,
+          "sha256": "3561df7ac7d26a71ffa991ac2db740b10841c3a350aa2676ccd3ff5d428b4e8b"
+        },
+        "Ternary-Bonsai-2-9B-mmproj-Q8_0.gguf": {
+          "size": 624229664,
+          "sha256": "e0cb6f6988cea323ef798cd77d019bbb819af75582f034eaab0e7232314953db"
+        }
+      }
+    },
+    "prism-ml/Ternary-Bonsai-2.5-27B-GGUF": {
+      "sha": "28a7093cc25bc151cc2b284c5570f12ce343fdcf",
+      "files": {
+        "Ternary-Bonsai-2.5-27B-PTQ1_0.gguf": {
+          "size": 5993834848,
+          "sha256": "929560ec9d37cf3cadd4b00cc87b51c570082a628dd830b4692dc0b2ed18dbbe"
+        },
+        "Ternary-Bonsai-2.5-27B-mmproj-Q8_0.gguf": {
+          "size": 629246976,
+          "sha256": "6807ede61d570bb86ba34b756a0fa109edc33668604de867c6ea6d8f1d631903"
+        }
+      }
+    },
+    "prism-ml/Ternary-Bonsai-2.5-27B-mlx-2bit": {
+      "sha": "aa432fd0e17612f6684e728d4d3c42b6656bcabb",
+      "files": {
+        "tokenizer.json": {
+          "size": 19989343,
+          "sha256": "87a7830d63fcf43bf241c3c5242e96e62dd3fdc29224ca26fed8ea333db72de4"
+        },
+        "tokenizer_config.json": {
+          "size": 17928
+        }
+      }
+    }
+  }
+}

@@ -18,7 +18,7 @@ import { DeviceLostError, GpuOutOfMemoryError, WebGPUUnavailableError } from './
 import { fetchBytes, fetchJson } from './fetch'
 import { createDenseLayer } from './layers/dense'
 import { createHybridLayer, hybridScratchPerTok as hybridScratchBytesPerTok, RECUR_FLUSH } from './layers/hybrid'
-import { checkManifest, createAuxReader, createWeightLoader, finalNormName, isHeadShared, openDataStream, planWeights, signTables, synthRope, weightFormat } from './loader'
+import { checkManifest, createAuxReader, createWeightLoader, DEFAULT_MAX_SEQ, finalNormName, isHeadShared, kvLayerIndices, largestBinding, openDataStream, planWeights, PREFILL_SEG, signTables, synthRope, weightFormat } from './loader'
 import { createOps, type KvCache, type LayerEnv } from './ops'
 import { attFlash, attScoresSG, compilePipelines, planKernels, probeSubgroupSplit, WEBKIT_UNROLL, type PopCfg } from './pipelines'
 import { POP_CANDIDATES, POP_WEBKIT, tuneGet, tuneKey, tunePop, tuneSet, type PopUse } from './tune'
@@ -100,8 +100,6 @@ interface EngineInternal extends Engine {
   debugStep(tok: number, pos: number, o?: { pop?: boolean; snr?: boolean; sim?: boolean }): Promise<{ logits: Float32Array; snr: Array<[string, number]> }>
 }
 
-const DEFAULT_MAX_SEQ = 2048
-const PREFILL_SEG = 256 // prefill segment length; see runPrefill for why prefills are segmented
 // WebKit (Safari, and every browser on iOS) loses the GPU device when ONE submission runs for
 // about 3 seconds: measured on Safari 27.2 / M1, a 1.7B prefill segment passes at 128 tokens
 // (2.7 s) and dies at 144 (3.0 s); the 4B passes at 40 (2.5 s) and dies at 56 (3.5 s). The failure
@@ -292,8 +290,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
     throw new Error(`bitgpu: kvCache 'q8' needs head_dim divisible by 32 (got ${A.head_dim}); use 'f16' or 'f32' for this model`)
   // Non-weight bindings that also count against the limit: a per-layer KV buffer at full
   // maxSeqLen capacity, the largest prefill-segment activation, and the widest logits scratch.
-  const kvLayerBytes = maxSeqLen * A.kv_heads * A.head_dim * KVB
-  needBind = Math.max(needBind, kvLayerBytes, PREFILL_SEG * Math.max(A.heads * A.head_dim, A.intermediate) * 4, 32 * A.vocab * 4)
+  needBind = largestBinding(A, needBind, maxSeqLen, KVB)
   const device = await adapter.requestDevice(deviceRequest(probe, { subgroups: useSG, shaderF16: kv16 || actF16 || scaleF16, needBind }))
   holder.device = device // createEngine destroys it if anything below throws
   // awareness: shared mem <=8KB < 16KB min, WG <=256; binding sizes negotiated above
@@ -632,8 +629,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   // the cache, ~1.5 GB on the 27B at 4096 ctx). Kc/Vc stay indexed BY LAYER INDEX; linear-layer slots
   // are left empty (array holes) and never read - only the full branch of hybridLayer touches
   // Kc[li]/Vc[li]. Every loop that walks the cache iterates kvLayers, not [0, A.layers).
-  const kvLayers: number[] = []
-  for (let li = 0; li < A.layers; li++) if (!A.hybrid || A.hybrid.layer_types[li] === 'full') kvLayers.push(li)
+  const kvLayers = kvLayerIndices(A)
   for (const li of kvLayers) {
     Kc[li] = device.createBuffer({ size: kvCapacity * KV * Dh * KVB, usage: S_ | CS | CD })
     Vc[li] = device.createBuffer({ size: kvCapacity * KV * Dh * KVB, usage: S_ | CS | CD })

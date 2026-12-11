@@ -288,6 +288,53 @@ export function planWeights(manifest: Manifest, headShared: boolean): { needBind
   return { needBind, weightBytes }
 }
 
+/** The KV window when `maxSeqLen` is not given. */
+export const DEFAULT_MAX_SEQ = 2048
+/** Prefill segment length; see the engine's runPrefill for why prefills are segmented. */
+export const PREFILL_SEG = 256
+
+/** Layers that keep a KV cache: every layer of a dense model, only the full-attention layers of
+ *  the hybrid (its gated-DeltaNet layers carry a fixed recurrent state instead). */
+export function kvLayerIndices(A: ManifestArch): number[] {
+  const out: number[] = []
+  for (let li = 0; li < A.layers; li++) if (!A.hybrid || A.hybrid.layer_types[li] === 'full') out.push(li)
+  return out
+}
+
+/** The largest single storage binding a load needs: the largest weight buffer (`weightBind`,
+ *  from planWeights), a layer's K or V buffer at full `maxSeqLen` capacity, the largest
+ *  prefill-segment activation, or the widest logits scratch. `kvBytesPerValue`: 4 (f32 cache),
+ *  2 (f16), 1 (q8; its block scales are separate, smaller buffers). */
+export function largestBinding(A: ManifestArch, weightBind: number, maxSeqLen: number, kvBytesPerValue: number): number {
+  const kvLayerBytes = maxSeqLen * A.kv_heads * A.head_dim * kvBytesPerValue
+  return Math.max(weightBind, kvLayerBytes, PREFILL_SEG * Math.max(A.heads * A.head_dim, A.intermediate) * 4, 32 * A.vocab * 4)
+}
+
+/** GPU bytes one cached position takes over all KV layers (its K and V rows, and with q8 their
+ *  block scales: one f32 per 32 values). */
+export function kvBytesPerPosition(A: ManifestArch, kvBytesPerValue: number, q8: boolean): number {
+  const row = A.kv_heads * A.head_dim * kvBytesPerValue + (q8 ? A.kv_heads * (A.head_dim / 32) * 4 : 0)
+  return kvLayerIndices(A).length * 2 * row
+}
+
+/** A model's memory figures by the engine's own arithmetic, from its manifest and aux file,
+ *  without a GPU (bitgpu/models' generator bakes them into the presets): the weight buffers'
+ *  total, the KV bytes per position, and the largest binding, at the given window and cache
+ *  precision (default: the engine's defaults, 2048 positions of f32). `manifest` is checked and
+ *  annotated in place, as createEngine does; pass a copy. */
+export function memoryPlan(manifest: Manifest, aux: ArrayBuffer, o: { maxSeqLen?: number; kvBytesPerValue?: number; q8?: boolean } = {}): { weightBytes: number; weightBind: number; kvBytesPerToken: number; largestBufferBytes: number } {
+  checkManifest(manifest)
+  const tables = signTables(manifest, createAuxReader(aux).readU8)
+  const plan = planWeights(manifest, isHeadShared(manifest.tensors, tables.signIdentity))
+  const kvb = o.kvBytesPerValue ?? 4
+  return {
+    weightBytes: plan.weightBytes,
+    weightBind: plan.needBind,
+    kvBytesPerToken: kvBytesPerPosition(manifest.arch, kvb, o.q8 ?? false),
+    largestBufferBytes: largestBinding(manifest.arch, plan.needBind, o.maxSeqLen ?? DEFAULT_MAX_SEQ, kvb),
+  }
+}
+
 /** The data file as a byte stream (the engine's fetch options decide how it is obtained). */
 export async function openDataStream(opts: EngineOptions, dataUrl: string): Promise<ReadableStream<Uint8Array>> {
   if (opts.fetchStream) return opts.fetchStream(dataUrl)
