@@ -233,6 +233,10 @@ staged: the same tokens greedy and with seeded sampling, on a cache-reusing seco
 `stream()`, with a forced tool call, with a schema holding a `$ref` and a nullable member, after a
 `restore()`, and the same `countTokens` and snapshot bytes. It also checks pictures in every form
 above with eager and lazy vision, a second `load()` and an aborted one, abort mid-stream, device
-losses with and without `recover`, the pending calls when the worker is terminated, throws at its
-top level, leaves a rejection unhandled or the client is disposed, malformed and unknown messages,
-and the cache in the worker (the second load makes no request).
+losses with and without `recover` (also with a vision encoder loaded by `loadVision()`, which the
+recovery loads again for the new engine), the pending calls when the worker is terminated, throws
+at its top level, leaves a rejection unhandled, gets a `messageerror` or the client is disposed,
+malformed and unknown messages, and the cache in the worker (the second load makes no request).
+The `messageerror` is dispatched on the `Worker` object by the test: no way was found to make a
+browser fire a real one from a same-origin dedicated worker (what it posts is either cloned or
+refused in the worker with a `DataCloneError`), so that case checks the client's handler only.

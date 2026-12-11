@@ -26,8 +26,11 @@
 //   - device loss in the worker: DeviceLostError (instanceof the class bitgpu exports, with info),
 //     client.lost, later calls rejected, a new load() works; with recover: a loss before output
 //     is retried with the same tokens, one after output rejects and the next call works
+//   - recover with a lazily loaded encoder: a loss before output is retried on a new engine with
+//     a new encoder (the same tokens), one after output rejects, then pictures work again
 //   - pending promises: worker.terminate(), a throw at the top level of the worker, an unhandled
-//     rejection in it and client.dispose() reject load / send / stream / save / countTokens at
+//     rejection in it, a messageerror (synthetic: dispatched on the Worker object; a real one
+//     could not be made) and client.dispose() reject load / send / stream / save / countTokens at
 //     once and later calls too; an unknown request type and another protocol version are answered
 //     with errors; a malformed answer is refused
 //   - bitgpu/cache in the worker: the second load (and a lazy vision load) make no request
@@ -443,6 +446,30 @@ async function pageRun(a) {
       const np = await settle(t3.send(pic(raw()), { maxTokens: 4 }))
       check('a text-only host refuses a picture', np.error && /serves no pictures/.test(np.error.message), say(np))
       c3.dispose()
+      // recover with a lazily loaded encoder: after a loss the new engine gets an encoder too
+      const w4 = W()
+      const c4 = connectWorker(w4)
+      const recs4 = []
+      const lv = await c4.load({ engine: ENG, chat: CHAT, recover: { onRecover: (e) => recs4.push(e) } })
+      await lv.loadVision({ mmprojUrl })
+      const v1 = await lv.send(pic(raw()), { maxTokens: 12 })
+      check('recover + lazy vision: a picture after loadVision() gives the main thread\'s tokens', eq(v1.tokens, refRaw.tokens))
+      const mm = new URL(mmprojUrl).pathname
+      const m0 = await count(mm)
+      await test(w4, 'killOnSubmit')
+      const v2 = await settle(lv.send(pic(raw()), { maxTokens: 12 }))
+      check('recover + lazy vision: a loss before output is retried on a new engine and a new encoder: the main thread\'s tokens', !v2.error && eq(v2.value?.tokens, refRaw.tokens) && recs4.length === 1, say(v2))
+      check('recover + lazy vision: the recovery loaded the vision file again (no cache here)', (await count(mm)) - m0 === 1, `${(await count(mm)) - m0} request(s)`)
+      const v3 = await settle(lv.send([...pic(raw()), { role: 'assistant', content: v2.value?.text ?? '' }, { role: 'user', content: 'More?' }], { maxTokens: 8 }))
+      check('recover + lazy vision: the next turn with the picture works', !v3.error && v3.value.tokens.length > 0, say(v3))
+      await test(w4, 'killOnText')
+      const v4 = await settle(lv.send(pic(raw()), { maxTokens: 12 }))
+      check('recover + lazy vision: a loss after output rejects that send with DeviceLostError', v4.error?.name === 'DeviceLostError', say(v4))
+      const v5 = await settle(lv.send(pic(raw()), { maxTokens: 12 }))
+      check('recover + lazy vision: then a picture works again, the main thread\'s tokens', !v5.error && eq(v5.value?.tokens, refRaw.tokens) && recs4.length === 2, say(v5))
+      const ds4 = await test(w4, 'devices')
+      check('recover + lazy vision: the lost devices are gone, one lives', live(ds4) === 1 && ds4.length === 3, JSON.stringify(ds4))
+      c4.dispose()
     }
 
     // ================= device loss =================
@@ -522,6 +549,11 @@ async function pageRun(a) {
     await pendingCase('a throw at the top level of the worker', { script: '__w-throw.js', load: false, re: /worker failed/ }, async () => {})
     await pendingCase('an unhandled rejection in the worker', { load: true, re: /unhandled rejection/ }, (w) => test(w, 'reject'))
     await pendingCase('client.dispose()', { load: true, sync: true, re: /disposed/ }, (w, c) => c.dispose())
+    // A real messageerror could not be made here: what a same-origin dedicated worker can post is
+    // either cloned or refused on its own side (a shared WebAssembly memory without isolation
+    // throws DataCloneError in the worker). So the event is dispatched on the Worker object:
+    // this checks the client's handler, not the browser's delivery of the event.
+    await pendingCase('a messageerror (synthetic, dispatched on the Worker object)', { load: true, sync: true, re: /messageerror/ }, (w) => w.dispatchEvent(new MessageEvent('messageerror')))
 
     // ================= the cache inside the worker =================
     {

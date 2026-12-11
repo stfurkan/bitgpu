@@ -3,7 +3,10 @@
 //
 // Storage part (no GPU needed): the built dist/cache.js on the main thread and in a dedicated
 // module worker, once without cross-origin isolation and once each under COOP same-origin with
-// COEP require-corp and with COEP credentialless (crossOriginIsolated asserted). For each backend
+// COEP require-corp and with COEP credentialless (crossOriginIsolated asserted; under credentialless
+// first on a control page without bitgpu code: Chrome and Firefox must isolate it, and a browser
+// that does not - Safari 27.2 - gets one SKIP line for that expectation and every storage check
+// still runs, comparing crossOriginIsolated with the control page's value). For each backend
 // forced ('opfs', 'cache-api'; in the worker also OPFS through sync access handles) and 'auto':
 //   - a first read of each kind (fetchJson, fetchArrayBuffer, fetchStream) goes to the network
 //     and stores; a second makes no request (counted on the server) and returns the same bytes;
@@ -169,7 +172,7 @@ async function battery(a) {
   const nsDir = async (name = ns) => (await (await navigator.storage.getDirectory()).getDirectoryHandle('bitgpu-cache')).getDirectoryHandle(name)
   const names = async (d) => { const o = []; for await (const k of d.keys()) o.push(k); return o }
   try {
-    check('crossOriginIsolated', self.crossOriginIsolated === a.isolated, `${self.crossOriginIsolated}`)
+    check(a.isolatedAsControl ? 'crossOriginIsolated (as on the control page)' : 'crossOriginIsolated', self.crossOriginIsolated === a.isolated, `${self.crossOriginIsolated}`)
     const cache = await open()
     const B = cache.backend
     check('backend', want === 'auto' ? B !== 'none' : B === want, B)
@@ -803,10 +806,23 @@ const report = (rows) => {
 let runSeq = 0
 console.log(`bitgpu/cache gate in ${BROWSER}`)
 if (STORAGE) {
+  // COEP credentialless is not implemented everywhere (Safari 27.2 isolates under require-corp
+  // only). A control page with no bitgpu code, served with COOP same-origin + COEP
+  // credentialless, says what this browser does. Chrome and Firefox must isolate it. Where the
+  // browser does not, the storage checks of that mode all run, and only the expectation that
+  // the page is isolated is replaced by the control page's answer, with a SKIP line saying so.
+  const ctlSrv = await serveRepo({ pages: { '/': blankPage('credentialless control') }, isolate: 'credentialless' })
+  const control = await runInBrowser(ctlSrv, async () => ({ isolated: self.crossOriginIsolated, ua: navigator.userAgent }), null, { timeoutMs: 120000 })
+  ctlSrv.close()
+  const credIsolates = control?.isolated === true
+  if (control?.err) { console.log(`  [FAIL] the credentialless control page failed: ${control.err}`); failed++ }
+  else if (BROWSER !== 'safari' || credIsolates) report([[`control page (no bitgpu code) under COOP same-origin + COEP credentialless is cross-origin isolated in ${BROWSER}`, credIsolates, `crossOriginIsolated ${control.isolated}`]])
   for (const mode of ['plain', 'require-corp', 'credentialless']) {
     const srv = await serveMain(mode === 'plain' ? false : mode)
-    const arg = { src: battery.toString(), mod: `${srv.base}/dist/cache.js`, base: srv.base, xbase: xsrv.base, nbase: nsrv.base, expect, isolated: mode !== 'plain', mode, run: `r${++runSeq}${Date.now().toString(36)}` }
+    const asControl = mode === 'credentialless' && BROWSER === 'safari' && control && !control.err && !credIsolates
+    const arg = { src: battery.toString(), mod: `${srv.base}/dist/cache.js`, base: srv.base, xbase: xsrv.base, nbase: nsrv.base, expect, isolated: asControl ? false : mode !== 'plain', isolatedAsControl: asControl, mode, run: `r${++runSeq}${Date.now().toString(36)}` }
     console.log(`-- storage, ${mode === 'plain' ? 'not isolated' : `COOP same-origin + COEP ${mode}`}`)
+    if (asControl) console.log(`  SKIP: ${BROWSER} (${/Version\/[\d.]+/.exec(control.ua)?.[0] ?? control.ua}) does not cross-origin isolate a page under COEP credentialless (the control page with no bitgpu code reports crossOriginIsolated false), so this mode's "crossOriginIsolated is true" expectation is skipped and each battery checks the control page's value instead; every storage check below runs`)
     const out = await runInBrowser(srv, storageJob, arg, { timeoutMs: 10 * 60000 })
     srv.close()
     if (out?.err) { console.log(`  [FAIL] the page failed: ${out.err}`); failed++ } else report(out)

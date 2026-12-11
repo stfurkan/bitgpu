@@ -173,8 +173,11 @@ host must send `Access-Control-Allow-Origin` (the Hugging Face Hub and jsDelivr 
 satisfies `Cross-Origin-Embedder-Policy: require-corp`, and `credentialless` too; the cache uses
 no `SharedArrayBuffer`. Safari 27.2 does not make a page served with COEP `credentialless`
 cross-origin isolated (`crossOriginIsolated` stays false; `require-corp` works); the cache
-behaves the same there, so test:cache's seven `crossOriginIsolated` checks of the credentialless
-runs fail in Safari and every other check passes. A host without CORS headers fails the read (`TypeError: Failed to fetch`)
+behaves the same there. test:cache first loads a control page without bitgpu code under COEP
+`credentialless`: Chrome and Firefox must isolate it, and in a browser that does not (Safari
+27.2) the test prints one SKIP line for the "isolated" expectation of that mode, checks
+`crossOriginIsolated` against the control page's value instead, and runs every storage check.
+A host without CORS headers fails the read (`TypeError: Failed to fetch`)
 and nothing is stored. Under `require-corp` a dedicated worker's script must itself be served
 with the COEP header, or the worker does not start.
 
