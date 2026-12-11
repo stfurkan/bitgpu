@@ -80,7 +80,7 @@ npm run test:cache                           # bitgpu/cache (also in CI): the st
                                              #   vision, gguf and chat entries loading through it (synthetic model, and the
                                              #   1.7B when staged). --storage-only / --engine-only; --measure times the 1.7B's
                                              #   weights with and without it. BROWSER=firefox / safari as below
-npm run test:models:browser                  # bitgpu/models in Chrome: the 1.7B loaded purely from its preset (the page's fetch
+npm run test:models:browser                  # bitgpu/models in Chrome (BROWSER=firefox / safari too): the 1.7B loaded purely from its preset (the page's fetch
                                              #   sends the jsDelivr and Hub URLs to models/ and the staged files), and every
                                              #   staged model's gpuBytes / kvBytesPerToken / largestBufferBytes against the
                                              #   buffers a real load creates

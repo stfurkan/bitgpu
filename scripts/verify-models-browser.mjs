@@ -1,4 +1,5 @@
-// GPU checks for bitgpu/models (`npm run test:models:browser`, Chrome; needs staged weights):
+// GPU checks for bitgpu/models (`npm run test:models:browser`; needs staged weights). Chrome by
+// default; BROWSER=firefox or safari runs the same page there (scripts/lib/harness.mjs):
 //
 //  1. Bonsai-1.7B loaded purely from its preset: createEngine({ ...engineOptions(p) }) and
 //     createChat(engine, { ...chatOptions(p) }) with the page's fetch redirecting the preset's
@@ -19,7 +20,6 @@ import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { REPO, blankPage, browserName, runInBrowser, serveRepo } from './lib/harness.mjs'
 
-if (browserName() !== 'chrome') { console.log('this check runs in Chrome only (unset BROWSER)'); process.exit(2) }
 if (!existsSync(join(REPO, 'dist', 'models.js'))) { console.log('build first: npm run build'); process.exit(2) }
 const staged = (tag, file) => existsSync(join(REPO, 'examples', `model-${tag}`, file))
 // preset id, packing, models/ directory, staged directory, weights file
@@ -125,7 +125,7 @@ async function job({ base, has17, ids, known, loads, lines }) {
   return rows
 }
 
-console.log(`bitgpu/models in Chrome: ${has17 ? '1.7B from its preset, ' : '(1.7B not staged) '}${LOADS.length} staged model(s) against their presets`)
+console.log(`bitgpu/models in ${browserName()}: ${has17 ? '1.7B from its preset, ' : '(1.7B not staged) '}${LOADS.length} staged model(s) against their presets`)
 const out = await runInBrowser(srv, job, { base: srv.base, has17, ids: fx.ids, known: fx.known_good, loads: LOADS, lines: LINES }, { timeoutMs: 30 * 60000 })
 srv.close()
 let failed = 0
