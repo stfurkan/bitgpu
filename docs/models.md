@@ -21,8 +21,8 @@ const engine = await createEngine({
 The Qwen3.5 hybrid **Bonsai-27B** loads exactly the same way - `fromGguf` on
 `prism-ml/Bonsai-27B-gguf/resolve/main/Bonsai-27B-Q1_0.gguf` with `kvCache: 'q8'` and, say,
 `maxSeqLen: 4096` - or via its [committed manifest](../models/) like the dense models. Its vision
-file is read by the separate [`bitgpu/vision`](vision.md) entry (checked on the 2B; this model's
-tower against a numpy reference only). Text chat AND tool calling
+file is read by the separate [`bitgpu/vision`](vision.md) entry (its tower matches numpy, and on
+an NVIDIA L4 the reply to a picture and a question was llama.cpp's, token for token). Text chat AND tool calling
 work through `bitgpu/chat` unchanged - the Qwen3.5 template's XML tool protocol is auto-detected and
 enforced like the dense models' JSON protocol (verified end-to-end on the real 27B) - but the GGUF
 repo ships no tokenizer, so point `createChat` at
@@ -49,8 +49,9 @@ So `PTQ1_0` wins a first visit on any ordinary connection (at 100 Mbit/s the 2B 
 (1.8 s on the 4B); the [demo](https://stfurkan.github.io/bitgpu/examples/chat.html) uses it.
 The GGUF repos ship no tokenizer: point `createChat` at
 [prism-ml/Ternary-Bonsai-2-4B-mlx-2bit](https://huggingface.co/prism-ml/Ternary-Bonsai-2-4B-mlx-2bit)
-for `tokenizer.json` + `tokenizer_config.json` (one tokenizer for the 2B, 4B and 9B). bitgpu
-runs the text trunk. The 27B members of the family (Ternary-Bonsai-2-27B, 2.5-27B) use the same
+for `tokenizer.json` + `tokenizer_config.json` (one tokenizer for the 2B, 4B and 9B). The
+language model is in `bitgpu`, the picture tower in the separate [`bitgpu/vision`](vision.md)
+entry. The 27B members of the family (Ternary-Bonsai-2-27B, 2.5-27B) use the same
 code paths and have manifests under `models/`. Both were run on an NVIDIA T4 and an L4 (Chrome 158,
 Vulkan): greedy decode, integer and float, reproduces llama.cpp's 48 reference tokens, at 15
 tok/s integer and 5 float on the T4, 20-22 and 14 on the L4. Integer decode passed the

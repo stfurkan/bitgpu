@@ -17,11 +17,11 @@ convert.
 | `ternary-bonsai-2-9b-gguf` | 4096 / 32 | 2.42 GB | [prism-ml/Ternary-Bonsai-2-9B-gguf](https://huggingface.co/prism-ml/Ternary-Bonsai-2-9B-gguf) (`Ternary-Bonsai-2-9B-PQ2_0.gguf`) |
 | `ternary-bonsai-2-27b-ptq1_0-gguf` | 5120 / 64 | 5.95 GB | [prism-ml/Ternary-Bonsai-2-27B-gguf](https://huggingface.co/prism-ml/Ternary-Bonsai-2-27B-gguf) (`Ternary-Bonsai-2-27B-PTQ1_0.gguf`; about 6.7 GB of GPU memory; matches llama.cpp on NVIDIA T4 and L4, not yet run on Apple silicon) |
 | `ternary-bonsai-2.5-27b-ptq1_0-gguf` | 5120 / 64 | 5.99 GB | [prism-ml/Ternary-Bonsai-2.5-27B-GGUF](https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF) (`Ternary-Bonsai-2.5-27B-PTQ1_0.gguf`; same architecture as the 2 27B, checked the same way) |
-| `ternary-bonsai-2-{2b,4b,9b}-ptq1_0-gguf` | same | 429 MB / 950 MB / 2.0 GB | the same repos' `...-PTQ1_0.gguf`: the same weights in 17% fewer bytes, about 1-2 s more load time (see the [README](../docs/models.md#any-supported-gguf-zero-steps-bitgpugguf)) |
+| `ternary-bonsai-2-{2b,4b,9b}-ptq1_0-gguf` | same | 429 MB / 950 MB / 2.0 GB | the same repos' `...-PTQ1_0.gguf`: the same weights in 17% fewer bytes, about 1-2 s more load time (see [packings](../docs/models.md#any-supported-gguf-zero-steps-bitgpugguf) in docs/models.md) |
 
 The manifests of the Ternary-Bonsai-2 models and the 27B models also name the model's vision
 file (`vision.mmproj`: `...-mmproj-Q8_0.gguf` in the same Hub repo, 0.36 GB for the 2B and 4B,
-0.62 GB for the 9B and 27B). Nothing fetches it unless an app calls `createVision(engine)` from
+0.62-0.63 GB for the 9B and 27B). Nothing fetches it unless an app calls `createVision(engine)` from
 [`bitgpu/vision`](../docs/vision.md).
 
 GGUF is the only weight container (format: [docs/FORMAT.md](../docs/FORMAT.md)). The
