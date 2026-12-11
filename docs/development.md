@@ -96,8 +96,18 @@ npm run test:lost                            # device loss, no weights needed (a
                                              #   loss, and a fresh engine must give the same tokens (the 1.7B too when staged);
                                              #   then createRecoverableChat: losses while idle, before and after output,
                                              #   repeated up to maxRecoveries, with a vision encoder, on a hidden page.
-                                             #   BROWSER=firefox runs it in Firefox (LOST_DENSE=0 leaves out the 1.7B, whose
-                                             #   300-token prefill there outlasts the 5 s budget before the in-flight kill)
+                                             #   BROWSER=firefox runs it in Firefox. The greedy and sampled in-flight cases
+                                             #   wait 5 s plus twice the 300-token prefill they run before their kill point,
+                                             #   timed in that browser (5.2 s on the 1.7B in Firefox 162); the call must still
+                                             #   reject within a second of the loss. LOST_DENSE=0 leaves out the 1.7B
+npm run test:worker                          # bitgpu/worker + bitgpu/worker/host (also in CI), not isolated and under COOP +
+                                             #   COEP require-corp: the worker's tokens against bitgpu/chat on the main thread
+                                             #   (synthetic model, and the 1.7B when staged; greedy, seeded, stream, tools,
+                                             #   format, save / restore, countTokens), pictures with eager and lazy vision,
+                                             #   a second load() frees the old device first, abort, device loss with and
+                                             #   without recover, terminate / top-level throw / unhandled rejection / dispose
+                                             #   reject every pending call, the cache in the worker. BROWSER=firefox / safari;
+                                             #   --measure: the 1.7B's decode rate in the worker and on the main thread
 node scripts/verify-vision-tower.mjs <mmproj.gguf> [picture ...] [--kernels]
                                              # one vision file against numpy, without its language model (the 9B / 27B towers);
                                              #   --kernels also asks the three linear kernels for the same bits
@@ -118,7 +128,7 @@ the same environment variables apply to all of them:
 | `CHROME_BIN` | the Chrome executable (default `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome`) |
 | `CHROME_ARGS` | extra Chrome switches, split on whitespace, after the defaults (`--enable-unsafe-webgpu`, and on macOS `--enable-gpu --use-angle=metal`); a switch named here replaces a default of the same name |
 | `BROWSER_HEADLESS=0` | shows the Chrome window |
-| `BROWSER=safari` / `firefox` | runs the vision gates (`test:vision`, `test:vision:live`, `verify-vision-tower.mjs`), `test:cache` and `probe-opfs.mjs` in that browser; the scripts that drive Chrome's page directly refuse it |
+| `BROWSER=safari` / `firefox` | runs the vision gates (`test:vision`, `test:vision:live`, `verify-vision-tower.mjs`), `test:cache`, `test:lost`, `test:worker` and `probe-opfs.mjs` in that browser; the scripts that drive Chrome's page directly refuse it |
 | `FIREFOX` | the Firefox binary or `.app` the Firefox runner opens pages with |
 
 On Linux with an NVIDIA GPU (a Colab VM, for example) Chrome needs the Vulkan switches and a
@@ -190,7 +200,7 @@ Or serve the repo root (`python3 -m http.server 8000`) and open
 `http://localhost:8000/examples/verify.html` in a WebGPU browser and click Run. The release
 workflow runs this gate on every model before publishing (see Releasing). CI on every push covers
 the CPU-checkable parts (types, sampler math, drafter, chat, packaging) plus a real-GPU smoke job
-on the hosted Mac runners that runs the six weight-free gates (test:kernels, test:hybrid, test:vision, test:lost, test:cache and test:webgpu:browser). The headless driver also runs the baseline model once with
+on the hosted Mac runners that runs the seven weight-free gates (test:kernels, test:hybrid, test:vision, test:lost, test:cache, test:webgpu:browser and test:worker). The headless driver also runs the baseline model once with
 `?nosg=1` (the no-subgroup workgroup-reduction fallback used on Firefox and older adapters), so
 that path is release-gated too - it is bit-identical to the subgroup path on the committed
 known-good ids.
@@ -242,8 +252,8 @@ git tag v0.1.1 && git push origin main v0.1.1
 
 The release workflow then runs four jobs, each holding only the permission it needs:
 
-1. `gpu-smoke` - the six weight-free real-GPU gates (`test:kernels`, `test:hybrid`, `test:vision`, `test:lost`,
-   `test:cache`, `test:webgpu:browser`) on a hosted Mac runner, on the tagged commit.
+1. `gpu-smoke` - the seven weight-free real-GPU gates (`test:kernels`, `test:hybrid`, `test:vision`, `test:lost`,
+   `test:cache`, `test:webgpu:browser`, `test:worker`) on a hosted Mac runner, on the tagged commit.
 2. `model-gate` - the full model gate on every model (the `Model gate` workflow above), on the
    tagged commit. If one job flakes, "Re-run failed jobs" repeats only that one.
 3. `publish` - re-runs the CPU checks and the bundle check, verifies the tag matches the package

@@ -54,6 +54,14 @@
     "./models": {
       "types": "./dist/models.d.ts",
       "default": "./dist/models.js"
+    },
+    "./worker": {
+      "types": "./dist/worker.d.ts",
+      "default": "./dist/worker.js"
+    },
+    "./worker/host": {
+      "types": "./dist/worker-host.d.ts",
+      "default": "./dist/worker-host.js"
     }
   },
   "scripts": {
@@ -92,7 +100,8 @@
     "test:models": "tsx scripts/verify-models.ts",
     "test:models:browser": "npm run build && node scripts/verify-models-browser.mjs",
     "test:webgpu": "tsx scripts/verify-webgpu.ts",
-    "test:webgpu:browser": "npm run build && node scripts/verify-webgpu-browser.mjs"
+    "test:webgpu:browser": "npm run build && node scripts/verify-webgpu-browser.mjs",
+    "test:worker": "python3 tools/gen-synth-qwen35.py && npm run build && node scripts/verify-worker.mjs"
   },
   "devDependencies": {
     "@arethetypeswrong/cli": "0.18.5",

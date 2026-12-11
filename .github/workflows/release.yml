@@ -38,7 +38,7 @@ jobs:
     # Same weight-free gates as CI's gpu-smoke job (see ci.yml), repeated here so a tag
     # cannot publish unless they pass on the exact commit being released.
     runs-on: macos-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     permissions:
       contents: read
     steps:
@@ -60,6 +60,7 @@ jobs:
       - run: npm run test:lost
       - run: npm run test:cache
       - run: npm run test:webgpu:browser
+      - run: npm run test:worker
 
   model-gate:
     # The full gate on every model, on the exact commit being released.

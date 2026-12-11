@@ -44,7 +44,7 @@ jobs:
   gpu-smoke:
     # Real-WebGPU smoke on the hosted Apple silicon runners: the macOS VMs expose Metal,
     # and the preinstalled Chrome runs headless WebGPU with --use-angle=metal. Runs the
-    # six gates that need no staged weights: per-kernel bit-exactness against the numpy
+    # seven gates that need no staged weights: per-kernel bit-exactness against the numpy
     # oracle (test:kernels), the synthetic-model end-to-end engine gate (test:hybrid),
     # which also exercises snapshot save/restore on a real device, and the image-input gate
     # (test:vision: a synthetic vision file against numpy and Pillow, and the check that the
@@ -53,11 +53,13 @@ jobs:
     # (test:cache: OPFS and Cache Storage in a page and a worker, isolated or not, which
     # needs no GPU, then engine loads through the cache on the synthetic model), and
     # test:webgpu:browser (checkWebGPU / checkModelFit against the real adapter and the engine's
-    # own verdict on every committed manifest; no weights are read). If this job ever fails
+    # own verdict on every committed manifest; no weights are read), and test:worker
+    # (bitgpu/worker against the main-thread chat on the synthetic model, pictures, reloads,
+    # device losses and a dying worker, isolated or not). If this job ever fails
     # at the adapter probe rather than a numeric check, suspect the runner image lost
     # WebGPU support, not a kernel regression.
     runs-on: macos-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -77,3 +79,4 @@ jobs:
       - run: npm run test:lost
       - run: npm run test:cache
       - run: npm run test:webgpu:browser
+      - run: npm run test:worker
