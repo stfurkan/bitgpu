@@ -11,7 +11,7 @@
 // trained shape `{"name": "<a declared tool>", "arguments": <that tool's parameters schema>}`.
 // A bitgpu tool call therefore cannot be malformed: the name is always one of the declared tools
 // and the arguments always conform to that tool's schema.
-import { JsonMachine, validateJsonSchema, type JsonSchema, type TokenByteTable } from './json'
+import { isNullable, JsonMachine, resolveJsonSchema, validateJsonSchema, type JsonSchema, type TokenByteTable } from './json'
 
 /** A tool declaration, in the shape Qwen-family models were trained on (and the shape the
  *  OpenAI/HF ecosystems use); the template serializes it verbatim into the system block. */
@@ -39,11 +39,25 @@ export interface ToolCall {
 
 /** Which tool the model must (or may) call. 'auto' (the default when tools are present) lets the
  *  model decide; { name } FORCES a call to that tool as the entire reply - the forced path is
- *  fully enforced end to end and is the reliable way to use small models. 'none' ignores the
- *  tools for this turn. */
-export type ToolChoice = 'auto' | 'none' | { name: string }
+ *  fully enforced end to end and is the reliable way to use small models. 'required': the reply
+ *  opens with a call to one of the tools (the model picks which), after which the 'auto' rules
+ *  apply (more calls, text, or the end). 'none' ignores the tools for this turn. */
+export type ToolChoice = 'auto' | 'none' | 'required' | { name: string }
 
 const BAD_NAME = /["\\\u0000-\u001f]/
+
+// A tool as the enforcer sees it: its parameters resolved (resolveJsonSchema). The same object
+// when the parameters use nothing that resolving changes.
+const resolvedTools = new WeakMap<ChatTool, ChatTool>()
+function resolveTool(t: ChatTool, path = `tool '${t?.function?.name}' parameters`): ChatTool {
+  const hit = resolvedTools.get(t)
+  if (hit) return hit
+  const p = t.function?.parameters
+  const r = p === undefined ? p : resolveJsonSchema(p, path)
+  const out = r === p ? t : { ...t, function: { ...t.function, parameters: r } }
+  resolvedTools.set(t, out)
+  return out
+}
 
 /** Validate a tools list + choice; throws on anything the enforcer cannot guarantee. */
 export function validateTools(tools: readonly ChatTool[], choice: ToolChoice): void {
@@ -57,7 +71,7 @@ export function validateTools(tools: readonly ChatTool[], choice: ToolChoice): v
     if (BAD_NAME.test(name)) throw new Error(`bitgpu/chat: tool name ${JSON.stringify(name)} contains characters that require JSON escaping (unsupported)`)
     if (seen.has(name)) throw new Error(`bitgpu/chat: duplicate tool name '${name}'`)
     seen.add(name)
-    const p = t.function.parameters
+    const p = resolveTool(t, `tools[${i}].function.parameters`).function.parameters
     if (p !== undefined) {
       if (p.type !== undefined && p.type !== 'object')
         throw new Error(`bitgpu/chat: tools[${i}].function.parameters must describe an object (got type '${p.type}')`)
@@ -66,11 +80,13 @@ export function validateTools(tools: readonly ChatTool[], choice: ToolChoice): v
   }
   if (typeof choice === 'object' && !seen.has(choice.name))
     throw new Error(`bitgpu/chat: toolChoice names unknown tool '${choice.name}'`)
+  if (typeof choice === 'string' && !['auto', 'none', 'required'].includes(choice))
+    throw new Error(`bitgpu/chat: unknown toolChoice '${choice}' ('auto', 'none', 'required' or { name })`)
 }
 
 /** The arguments schema the enforcer uses for a tool (parameters, defaulted to "any object"). */
 export function argsSchemaOf(t: ChatTool): JsonSchema {
-  const p = t.function.parameters
+  const p = resolveTool(t).function.parameters
   if (p === undefined) return { type: 'object' }
   return p.type === undefined ? { ...p, type: 'object' } : p
 }
@@ -203,6 +219,7 @@ const X_PARAM = utf8.encode('<parameter=')
 const X_FCLOSE = utf8.encode('</function>')
 const X_PCLOSE = utf8.encode('</parameter>')
 const X_NLPCLOSE = utf8.encode('\n</parameter>') // a raw value's canonical ending: the scaffold newline, then the closer
+const NULL_TEXT = utf8.encode('null')
 /** Length of the longest suffix of `buf` that is a prefix of `lit`. */
 const suffixPrefix = (buf: readonly number[], lit: Uint8Array): number => {
   for (let k = Math.min(buf.length, lit.length); k > 0; k--) {
@@ -267,6 +284,11 @@ export class ToolBodyMachineXml implements ToolBody {
   private valClosing = 0
   private valMin = 0
   private valMax = Infinity
+  // raw mode, nullable parameter: the value text `null` is read as null (whatever the length
+  // bounds), so while the value is a prefix of `null` the bounds wait
+  private valNull = false
+  private nullHead = true // the value's first (up to) four bytes are those of `null`
+  private valBytes = 0
   private closeLit = 0 //          VCLOSE: position inside </parameter>
   complete = false
   name = ''
@@ -281,6 +303,7 @@ export class ToolBodyMachineXml implements ToolBody {
     m.valStarted = this.valStarted; m.complete = this.complete; m.name = this.name
     m.valMode = this.valMode; m.valBuf = this.valBuf; m.valEnum = [...this.valEnum]; m.valJson = this.valJson ? this.valJson.clone() : null; m.closeLit = this.closeLit
     m.valChars = this.valChars; m.valClosing = this.valClosing; m.valMin = this.valMin; m.valMax = this.valMax
+    m.valNull = this.valNull; m.nullHead = this.nullHead; m.valBytes = this.valBytes
     return m
   }
 
@@ -303,7 +326,8 @@ export class ToolBodyMachineXml implements ToolBody {
         // deterministic scaffold (the closer follows), so pin it like the others
         if (this.valMode === 'enum' && this.valEnum.includes(this.valBuf) && !this.valEnum.some((c) => c !== this.valBuf && c.startsWith(this.valBuf))) return 0x0a
         // a raw string at its maxLength: only the scaffold newline before the closer can follow
-        if (this.valMode === 'raw' && this.valClosing === 0 && this.valChars >= this.valMax) return 0x0a
+        // (unless a nullable value is still on its way to `null`)
+        if (this.valMode === 'raw' && this.valClosing === 0 && this.valChars >= this.valMax && !(this.valNull && this.nullHead && this.valChars < 4)) return 0x0a
         return -1
       default:
         return -1
@@ -371,12 +395,15 @@ export class ToolBodyMachineXml implements ToolBody {
           // the parameter's schema picks the value grammar, mirroring parseToolCallXml's coercion:
           // non-string type -> the value text is JSON (JsonMachine over the param schema);
           // string enum -> the raw literal set; anything else -> free raw text
+          // (a nullable parameter: json mode reads the literal null itself; enum and raw mode
+          // take the text `null` as null, see parseToolCallXml)
           const sch = this.props.get(this.name)?.schemas?.get(this.keyBuf)
           const t = sch?.type
           if (sch && (sch.oneOf !== undefined || (t !== undefined && t !== 'string'))) {
             this.valMode = 'json'; this.valJson = new JsonMachine(sch)
           } else if (sch?.enum?.length) {
-            this.valMode = 'enum'; this.valBuf = ''; this.valEnum = sch.enum.map(ToolBodyMachine.bytesOf)
+            this.valMode = 'enum'; this.valBuf = ''; this.valEnum = (sch.enum as string[]).map(ToolBodyMachine.bytesOf)
+            if (isNullable(sch)) this.valEnum.push('null')
           } else {
             // free raw text, held to the schema's minLength / maxLength (code points of the
             // value as parseToolCallXml returns it: without the scaffold newlines)
@@ -384,6 +411,7 @@ export class ToolBodyMachineXml implements ToolBody {
             this.valChars = 0; this.valClosing = 0
             this.valMin = sch?.minLength ?? 0
             this.valMax = sch?.maxLength ?? Infinity
+            this.valNull = isNullable(sch); this.nullHead = true; this.valBytes = 0
           }
           return true
         }
@@ -436,14 +464,20 @@ export class ToolBodyMachineXml implements ToolBody {
         this.valTail.push(b)
         if (this.valTail.length > X_NLPCLOSE.length) this.valTail.shift()
         if ((b & 0xc0) !== 0x80) this.valChars++ // a code point starts at every byte that is not a UTF-8 continuation
+        if (this.valNull) {
+          if (this.valBytes < 4 && b !== NULL_TEXT[this.valBytes]) this.nullHead = false
+          this.valBytes++
+        }
         // The trailing bytes that may turn out to be the closer do not count as value yet; what
         // is certainly value may not pass maxLength (the value only grows from here).
         const viaNl = suffixPrefix(this.valTail, X_NLPCLOSE)
         const direct = suffixPrefix(this.valTail, X_PCLOSE)
         this.valClosing = Math.max(viaNl, direct)
-        if (this.valChars - this.valClosing > this.valMax) return false
+        const len = this.valChars - this.valClosing
+        const asNull = this.valNull && this.nullHead && len <= 4 // the value so far is a prefix of `null`
+        if (len > this.valMax && !asNull) return false
         if (viaNl === X_NLPCLOSE.length || direct === X_PCLOSE.length) {
-          if (this.valChars - this.valClosing < this.valMin) return false // too short to close
+          if (len < this.valMin && !(asNull && len === 4)) return false // too short to close (`null` excepted)
           this.phase = X.ELEM; this.elem = []; this.wsRun = 0
         }
         return true
@@ -475,36 +509,45 @@ export interface PreparedTools {
   forced: string | null
   /** the tool-call wire format the model's template uses: 'json' (Qwen3) or 'xml' (Qwen3.5) */
   format: 'json' | 'xml'
+  /** toolChoice 'required': the reply opens with a call to any of the tools, then 'auto' */
+  required?: boolean
+  /** no further <tool_call> may open after this many calls (unset: no limit) */
+  maxCalls?: number
 }
 
 /** Per-step candidate filter for tool turns. Auto mode: free text (everything permitted) until
  *  the model opens <tool_call>, then the body grammar takes over until </tool_call>, then free
  *  text again (another call, prose, or eos). Forced mode: the FIRST token must be <tool_call>,
  *  the body is constrained to the named tool, and after </tool_call> only eos is permitted.
+ *  Required mode: the first token must be <tool_call> (any tool), then auto. With `maxCalls`,
+ *  <tool_call> is removed from the candidates once that many calls have opened.
  *  Call advance() with each emitted token to move the real machine. */
 export function makeToolFilter(table: TokenByteTable, prep: PreparedTools, startInThink = false): {
   filter: (ids: Uint32Array | number[]) => number[]
   advance: (id: number) => void
 } {
   const { ids, forced } = prep
-  const active = forced ? prep.tools.filter((t) => t.function.name === forced) : prep.tools
+  const tools = prep.tools.map((t) => resolveTool(t))
+  const active = forced ? tools.filter((t) => t.function.name === forced) : tools
   const names = active.map((t) => t.function.name)
   const cands = names.map(ToolBodyMachine.bytesOf)
-  const schemas = new Map(prep.tools.map((t) => [ToolBodyMachine.bytesOf(t.function.name), argsSchemaOf(t)]))
+  const schemas = new Map(tools.map((t) => [ToolBodyMachine.bytesOf(t.function.name), argsSchemaOf(t)]))
   // XML format: each tool's byte-space property keys (for the KEY constraint) + required subset
   const props = new Map(
-    prep.tools.map((t) => {
+    tools.map((t) => {
       const p = t.function.parameters
       const schemas = new Map(Object.entries(p?.properties ?? {}).map(([k, v]) => [ToolBodyMachine.bytesOf(k), v as JsonSchema] as const))
       return [ToolBodyMachine.bytesOf(t.function.name), { keys: [...schemas.keys()], required: (p?.required ?? []).map(ToolBodyMachine.bytesOf), schemas }] as const
     }),
   )
   if (prep.format === 'xml')
-    for (const t of prep.tools)
+    for (const t of tools)
       for (const [k, s] of Object.entries(t.function.parameters?.properties ?? {})) {
         const sch = s as JsonSchema
         if (sch.enum?.some((v) => v === ''))
           throw new Error(`bitgpu/chat: enum on parameter '${t.function.name}.${k}' contains an empty string, which the XML tool protocol cannot represent (the value scaffold newline would be ambiguous)`)
+        if (isNullable(sch) && sch.enum?.includes('null'))
+          throw new Error(`bitgpu/chat: the nullable enum on parameter '${t.function.name}.${k}' lists the string 'null', which the XML tool protocol cannot tell from null`)
       }
   const newBody = (): ToolBody => (prep.format === 'xml' ? new ToolBodyMachineXml(cands, props) : new ToolBodyMachine(cands, schemas))
   // The token-level grammar gates the close-marker TOKEN, but ToolCallSplitter closes blocks on
@@ -519,12 +562,20 @@ export function makeToolFilter(table: TokenByteTable, prep: PreparedTools, start
     BODY,
     EOS, // forced mode after the call: only eos
   }
-  let state: S = forced ? S.OPEN : S.TEXT
+  let state: S = forced || prep.required ? S.OPEN : S.TEXT
   let body: ToolBody | null = null
   let inThink = startInThink // a pre-opened <think> (Qwen3.5 thinking mode): musing, not a call, until </think>
+  let opened = 0 // calls opened so far (for maxCalls)
+  const limit = prep.maxCalls ?? Infinity
   return {
     filter: (candidates: Uint32Array | number[]): number[] => {
-      if (state === S.TEXT || inThink) return Array.from(candidates, Number)
+      if (inThink) return Array.from(candidates, Number)
+      if (state === S.TEXT) {
+        if (opened < limit) return Array.from(candidates, Number)
+        const out: number[] = []
+        for (const id of candidates) if (Number(id) !== ids.open) out.push(Number(id))
+        return out
+      }
       const out: number[] = []
       for (const id of candidates) {
         const n = Number(id)
@@ -574,6 +625,7 @@ export function makeToolFilter(table: TokenByteTable, prep: PreparedTools, start
             state = S.BODY
             body = newBody()
             bodyTail = ''
+            opened++
           }
           return
         case S.BODY:
@@ -681,14 +733,16 @@ export function parseToolCall(raw: string): ToolCall {
 
 /** Parse one XML block's content into a ToolCall (the Qwen3.5 `<function=…><parameter=…>` protocol).
  *  Values are coerced by the tool's schema - string params keep their raw text, everything else is
- *  JSON.parse'd. Returns name '' if the block names an unknown tool/property, a required property is
+ *  JSON.parse'd; for a nullable parameter the text `null` is null, also when the parameter is a
+ *  string (such a parameter cannot carry the string "null"). Returns name '' if the block names an unknown tool/property, a required property is
  *  missing, or a non-string value is not valid JSON (so a surfaced call always conforms). */
 export function parseToolCallXml(raw: string, tools: readonly ChatTool[]): ToolCall {
   const fn = /<function=([^>]*)>/.exec(raw)
   if (!fn) return { name: '', arguments: {}, raw }
   const name = fn[1]
-  const tool = tools.find((t) => t.function.name === name)
-  if (!tool) return { name: '', arguments: {}, raw }
+  const found = tools.find((t) => t.function.name === name)
+  if (!found) return { name: '', arguments: {}, raw }
+  const tool = resolveTool(found)
   const schema = tool.function.parameters
   const props = schema?.properties ?? {}
   const args: Record<string, unknown> = {}
@@ -697,6 +751,10 @@ export function parseToolCallXml(raw: string, tools: readonly ChatTool[]): ToolC
     const key = m[1]
     const valText = m[2].replace(/^\n/, '').replace(/\n$/, '') // strip the template's scaffolding newlines
     const pschema = props[key] as JsonSchema | undefined
+    if (isNullable(pschema) && valText === 'null') {
+      args[key] = null // a nullable parameter: the text `null` is null (also for strings)
+      continue
+    }
     if (pschema?.oneOf !== undefined || (pschema?.type !== undefined && pschema.type !== 'string')) {
       try {
         args[key] = JSON.parse(valText)

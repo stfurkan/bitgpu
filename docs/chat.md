@@ -73,21 +73,68 @@ await chat.send(messages, { format: { json: { schema: {
 ```
 
 Enforceable subset: `type` (incl. `integer`), `properties` / `required` /
-`additionalProperties: false`, `items`, `minItems` / `maxItems`, string `enum`,
+`additionalProperties: false`, `items`, `minItems` / `maxItems`, string `enum` and `const`,
 `minLength` / `maxLength` (code points), integer `minimum` / `maximum` (with prefix
-feasibility, so the model can never be trapped mid-number), and `oneOf` as a **discriminated
-union** - object branches sharing one required property whose single-value `enum` differs per
-branch, e.g. a slide that is either `{type: 'bullets', ...}` or `{type: 'quote', ...}`; the
-machine tracks the live branches until the discriminator commits. All nested to any depth.
+feasibility, so the model can never be trapped mid-number), and `oneOf` / `anyOf` as a
+**discriminated union** - object branches sharing one required property whose single-value
+`enum` (or `const`) differs per branch, e.g. a slide that is either `{type: 'bullets', ...}` or
+`{type: 'quote', ...}`; the machine tracks the live branches until the discriminator commits. All
+nested to any depth. Also read, as generated schemas write them (Pydantic, zod-to-json-schema,
+OpenAI strict mode):
+
+- **`$ref`** to `#/$defs/<name>` or `#/definitions/<name>` of the root schema: the definition is
+  inlined where it is referenced (one shared copy, however often it is used), and `$defs` /
+  `definitions` are dropped. A definition that is never referenced is not checked. A `$ref` may
+  carry annotations beside it but no constraining keyword.
+- **nullable values**: `type: [T, 'null']`, an `anyOf` / `oneOf` of a schema and
+  `{ type: 'null' }` (the `Optional[...]` shape), or an `enum` that lists `null` (when the type
+  allows null): the value is either what the schema describes or the literal `null`. An
+  `anyOf` of two or more object branches and `{ type: 'null' }` is a nullable discriminated
+  union. The root of a `format` schema cannot be nullable.
+- **`const`**: a string is a one-value `enum`; `const: null` allows only `null`.
+
+```ts
+const schema = {
+  type: 'object', additionalProperties: false, required: ['name', 'home', 'note'],
+  properties: {
+    name: { type: 'string' },
+    home: { anyOf: [{ $ref: '#/$defs/City' }, { type: 'null' }] },   // a City or null
+    note: { type: ['string', 'null'], maxLength: 80 },              // a string or null
+  },
+  $defs: { City: { type: 'object', additionalProperties: false, required: ['city', 'kind'],
+                   properties: { city: { type: 'string' }, kind: { const: 'city' } } } },
+}
+```
+
 Annotation-only keywords - `description`, `title`, `default`, `examples`, `$schema`, `$id`,
 `deprecated`, `readOnly`, `writeOnly`, `$comment` - are **accepted and ignored** (they carry no
 constraint), so a real MCP / OpenAI tool schema passes through unmodified and a property's
-`description` still reaches the model via the chat template. Genuinely-constraining keywords the
-enforcer does not implement (`pattern`, `format`, float ranges, general `oneOf`, `$ref`, ...)
-**throw up front** - never silently ignored, because those would *look* enforced. The guarantee
-is structural, not semantic: a schema makes the output parse into the right shape, not be true.
-Built on the engine's generic `candidateFilter` hook (see `GenerateOptions`), which is open for
-custom grammars.
+`description` still reaches the model via the chat template. Constraining keywords the enforcer
+does not implement **throw up front** - never silently ignored, because those would *look*
+enforced. Still unsupported (each throws, naming the place):
+
+- `pattern`, `format`, `multipleOf`, `exclusiveMinimum` / `exclusiveMaximum`, and
+  `minimum` / `maximum` on `type: 'number'` (float ranges are not incrementally enforceable);
+- `allOf`, `not`, `if` / `then` / `else`, `dependentRequired` / `dependentSchemas`;
+- `uniqueItems`, `contains`, `prefixItems` and tuple `items`, `minProperties` /
+  `maxProperties`, `patternProperties`, `propertyNames`;
+- a `oneOf` / `anyOf` that is neither discriminated nor "a schema or null", and a type list of two
+  non-null types (`type: ['string', 'number']`);
+- `enum` / `const` values other than strings and `null`, and string literals that need JSON
+  escaping;
+- `$ref` that is recursive (a definition that contains itself, directly or through others),
+  external (another document or URL), points anywhere but `#/$defs/<name>` /
+  `#/definitions/<name>`, names a missing definition, or stands beside a constraining keyword;
+- the OpenAPI `nullable: true` and `discriminator` keywords (use `type: [T, 'null']` and a
+  discriminator property with `const` / one-value `enum` in each branch).
+
+One gap from earlier releases remains: `additionalProperties` given as a schema (or as `true`)
+is accepted and read as "extra keys allowed": the extra keys and their values are not checked.
+Use `additionalProperties: false` with every key in `properties` when the keys matter.
+
+The guarantee is structural, not semantic: a schema makes the output parse into the right shape,
+not be true. Built on the engine's generic `candidateFilter` hook (see `GenerateOptions`), which
+is open for custom grammars.
 
 ## Confidence (`logprobs`)
 
@@ -143,13 +190,46 @@ if (r.finishReason === 'tool_calls') {
 ```
 
 `toolChoice: { name: 'get_weather' }` **forces** a call to that tool as the entire reply - fully
-enforced end to end, and the reliable way to use tools with small models. `'auto'` (the default)
-lets the model decide, which is where model judgment comes in: a 1-bit model can call when it
-should answer, or answer when it should call. Enforcement guarantees the call's *shape*, never
+enforced end to end, and the reliable way to use tools with small models. `toolChoice:
+'required'` makes the reply open with a call to one of the tools, the model choosing which;
+after that call it may make more calls, write text or end, as in `'auto'`. Both imply
+`think: false`. `'auto'` (the default) lets the model decide, which is where model judgment
+comes in: a 1-bit model can call when it should answer, or answer when it should call. Enforcement guarantees the call's *shape*, never
 its *judgment* - keep tool sets small (2-3 tools), prefer forced calls when the UI knows one is
 needed, and validate argument *values* in your executor. The engine never executes anything,
 never loops, never retries: it returns a validated call and the app stays in charge (there is
 deliberately no agent framework in here).
+
+### Several calls in one reply
+
+A reply may hold several calls, with text between them; `r.toolCalls` lists them in order and
+`onToolCall` fires for each as it closes. Give back one `tool` message per call, in the order of
+the calls, after the assistant message that carries them (`tool_calls: r.toolCalls`); the turn
+then extends the KV cache as with one call. A different number of `tool` messages after an
+assistant turn with calls throws (`messages[1] (assistant) made 3 tool call(s) but 2 tool
+message(s) follow it`). An assistant turn with calls followed directly by a user turn (the calls
+were not run) is accepted as before. A call cut short by `maxTokens` has name `''` and its text
+in `raw`; the calls before it are complete, and the turn is not kept in the cache.
+
+`maxToolCalls: n` caps the calls of one reply: once `n` calls have opened, `<tool_call>` is
+removed from the candidates, so the model continues with text or ends. `0` keeps the tools in
+the prompt but allows no call; with a forced tool or `'required'` it must be at least 1.
+
+### Nullable and `$ref` parameters
+
+Tool `parameters` take the same schema forms as `format` (`$ref` with `$defs`, nullable values,
+`const`, discriminated `anyOf`); the declaration reaches the model through the template exactly
+as given (`$defs` included), while the enforcer works on the resolved schema. In the JSON call
+format (the dense models) a nullable argument is the JSON `null`. In the XML format (Qwen3.5:
+Bonsai-27B, Ternary-Bonsai-2) every value is written as text, so for a **nullable** parameter
+the text `null` is read as `null` - for nullable strings too: such a parameter cannot carry the
+string "null". A non-nullable string parameter still reads `null` as the four-letter string. A
+nullable string parameter takes `null` even when its `minLength` / `maxLength` would not allow
+four characters, and a nullable `enum` cannot also list the string `'null'` (that throws). When
+such a call is given back in the history, its `null` arguments are rendered as the text `null`
+(the Qwen3.5 templates write every argument with Jinja's `string` filter, which
+`@huggingface/jinja` refuses for null), which is also what the model wrote, so the conversation
+still extends the KV cache token for token.
 
 ## Conversation snapshots (`save` / `restore`)
 

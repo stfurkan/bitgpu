@@ -14,8 +14,11 @@
 // model can produce: value types, object required keys + additionalProperties: false (key names
 // become a prefix-constrained choice set), array minItems/maxItems (closing early or adding past
 // the cap is filtered out), string enums (byte-prefix matching against the literals), integer
-// (no fraction/exponent), nested to any depth. validateJsonSchema THROWS on any CONSTRAINING
-// keyword outside the subset - silent partial enforcement would be false confidence. Purely
+// (no fraction/exponent), nested to any depth. Local `$ref`s (to `#/$defs/x` / `#/definitions/x`)
+// are inlined, `type: [T, 'null']` and an `anyOf` / `oneOf` with a `{ type: 'null' }` branch make
+// a value nullable, `const` is a one-value enum, and `anyOf` is accepted where it is a
+// discriminated union (resolveJsonSchema, run before validation). validateJsonSchema THROWS on any
+// CONSTRAINING keyword outside the subset - silent partial enforcement would be false confidence. Purely
 // ANNOTATION keywords (description, title, default, examples, $schema, ...) carry no constraint,
 // so they are accepted and ignored: real MCP / OpenAI tool schemas pass through unmodified, and a
 // property's `description` reaches the model through the chat template even though the byte machine
@@ -23,18 +26,32 @@
 
 /** The enforceable JSON Schema subset (see validateJsonSchema). */
 export interface JsonSchema {
-  type?: 'object' | 'array' | 'string' | 'number' | 'integer' | 'boolean' | 'null'
+  /** One type, or a type and `'null'` (`['string', 'null']`: a string or null). A list of two
+   *  non-null types throws. */
+  type?: 'object' | 'array' | 'string' | 'number' | 'integer' | 'boolean' | 'null' | ['object' | 'array' | 'string' | 'number' | 'integer' | 'boolean' | 'null', 'object' | 'array' | 'string' | 'number' | 'integer' | 'boolean' | 'null']
   properties?: Record<string, JsonSchema>
   required?: string[]
   additionalProperties?: boolean
   items?: JsonSchema
   minItems?: number
   maxItems?: number
-  enum?: string[]
+  /** String literals; a `null` in the list makes the value nullable when the type allows null. */
+  enum?: (string | null)[]
+  /** A single string literal (a one-value enum), or null. */
+  const?: string | null
   /** DISCRIMINATED union only: every branch an object with additionalProperties: false, sharing
    *  one required property whose single-value enum differs per branch (the discriminator), with
-   *  any other shared property schema identical across branches. General oneOf throws. */
+   *  any other shared property schema identical across branches. General oneOf throws. A branch
+   *  `{ type: 'null' }` makes the value nullable instead (two branches: "the other one, or null"). */
   oneOf?: JsonSchema[]
+  /** Accepted where `oneOf` is: a discriminated union, or one schema and `{ type: 'null' }`. */
+  anyOf?: JsonSchema[]
+  /** A local reference, `#/$defs/<name>` or `#/definitions/<name>` (resolved against the root
+   *  schema and inlined; recursive references throw). Only annotations may stand beside it. */
+  $ref?: string
+  /** Definitions for `$ref` (read at the root). */
+  $defs?: Record<string, JsonSchema>
+  definitions?: Record<string, JsonSchema>
   /** Integer range (type 'integer' only - float ranges are not incrementally enforceable).
    *  Enforced with prefix feasibility: a digit is only permitted while SOME completion can still
    *  land in range, so the machine can never get stuck mid-number. */
@@ -71,6 +88,154 @@ const SUPPORTED = new Set(['type', 'properties', 'required', 'additionalProperti
 const ANNOTATIONS = new Set(['description', 'title', 'default', 'examples', 'deprecated', 'readOnly', 'writeOnly', '$comment', '$schema', '$id'])
 const TYPES = new Set(['object', 'array', 'string', 'number', 'integer', 'boolean', 'null'])
 
+// ── the resolve pass ─────────────────────────────────────────────────────────
+// resolveJsonSchema turns the accepted forms into the subset the machine enforces: `$ref`s
+// inlined (one shared object per definition), `$defs` / `definitions` dropped, a nullable value
+// marked with NULLABLE (a symbol: never seen by Object.keys or JSON.stringify), `const` and an
+// enum's `null` folded into `enum` + NULLABLE, `anyOf` renamed to `oneOf`. A schema that uses none
+// of these comes back as the same object, so everything that validated before is enforced from
+// the same objects as before. Every node it returns is remembered (READY) and not resolved again.
+const NULLABLE: unique symbol = Symbol('bitgpu nullable')
+type Node = JsonSchema & { [NULLABLE]?: true }
+const READY = new WeakSet<object>()
+const ANYOF = new WeakSet<object>() // oneOf nodes written as anyOf (for error messages)
+/** The value may also be the literal null (after resolveJsonSchema). */
+export const isNullable = (s: JsonSchema | null | undefined): boolean => !!s && (s as Node)[NULLABLE] === true
+const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v)
+const typeOf = (s: JsonSchema | null | undefined): string | undefined => s?.type as string | undefined
+
+/** Resolve a schema for enforcement (see above). Throws, naming the place, on a `$ref` that is
+ *  not local (`#/$defs/<name>` or `#/definitions/<name>`), names no definition, refers to itself
+ *  through any chain, or stands beside a constraining keyword; on a type list that is not
+ *  [T, 'null']; on a `const` that is not a string or null. Never loops: a recursive chain is
+ *  detected when it closes. */
+export function resolveJsonSchema(schema: JsonSchema, path = 'schema'): JsonSchema {
+  if (!isObj(schema) || READY.has(schema)) return schema
+  const root = schema
+  const memo = new Map<string, JsonSchema>()
+  const open: string[] = []
+  const constraining = (node: Record<string, unknown>, except: string[]): string[] =>
+    Object.keys(node).filter((k) => !except.includes(k) && !ANNOTATIONS.has(k) && k !== '$defs' && k !== 'definitions')
+  const ref = (r: unknown, at: string): JsonSchema => {
+    const m = typeof r === 'string' ? /^#\/(\$defs|definitions)\/([^/]+)$/.exec(r) : null
+    if (!m) throw new Error(`bitgpu/chat: $ref ${JSON.stringify(r)} at ${at} is not supported (only local references to #/$defs/<name> or #/definitions/<name>)`)
+    const hit = memo.get(r as string)
+    if (hit) return hit
+    if (open.includes(r as string)) throw new Error(`bitgpu/chat: $ref ${JSON.stringify(r)} at ${at} is recursive (${[...open.slice(open.indexOf(r as string)), r].join(' -> ')}); recursive schemas are not supported`)
+    let name = m[2].replace(/~1/g, '/').replace(/~0/g, '~')
+    try {
+      name = decodeURIComponent(name)
+    } catch {
+      // not percent-encoded: keep the name as written
+    }
+    const defs = (root as Record<string, unknown>)[m[1]]
+    const target = isObj(defs) && Object.hasOwn(defs, name) ? defs[name] : undefined
+    if (!isObj(target)) throw new Error(`bitgpu/chat: $ref ${JSON.stringify(r)} at ${at} names no definition (the root schema's ${m[1]} has no '${name}')`)
+    open.push(r as string)
+    const out = norm(target as JsonSchema, `#/${m[1]}/${name}`)
+    open.pop()
+    memo.set(r as string, out)
+    return out
+  }
+  const norm = (node: JsonSchema, at: string): JsonSchema => {
+    if (!isObj(node) || READY.has(node)) return node
+    const n = node as Record<string, unknown>
+    if (n.$ref !== undefined) {
+      const extra = constraining(n, ['$ref'])
+      if (extra.length) throw new Error(`bitgpu/chat: $ref at ${at} cannot be combined with ${extra.join(', ')} (only annotations may stand beside it)`)
+      return ref(n.$ref, at)
+    }
+    let out: Record<string, unknown> | null = null
+    const edit = (): Record<string, unknown> => (out ??= { ...n })
+    if (n.$defs !== undefined) delete edit().$defs
+    if (n.definitions !== undefined) delete edit().definitions
+    let nullable = (node as Node)[NULLABLE] === true
+    let typeAllowsNull = n.type === undefined || n.type === 'null'
+    if (Array.isArray(n.type)) {
+      const ts = n.type as unknown[]
+      if (ts.length === 1) edit().type = ts[0]
+      else if (ts.length === 2 && ts[0] !== ts[1] && ts.includes('null')) {
+        edit().type = ts[0] === 'null' ? ts[1] : ts[0]
+        nullable = typeAllowsNull = true
+      } else throw new Error(`bitgpu/chat: type ${JSON.stringify(ts)} at ${at} is not supported (a type list must be one type and 'null'; a union of two non-null types is not enforceable)`)
+    }
+    if (n.const !== undefined) {
+      if (n.enum !== undefined) throw new Error(`bitgpu/chat: const and enum at ${at} cannot be combined`)
+      if (typeof n.const === 'string') edit().enum = [n.const]
+      else if (n.const === null) {
+        if (!typeAllowsNull) throw new Error(`bitgpu/chat: const null at ${at} contradicts its type`)
+        edit().type = 'null'
+        nullable = false
+      } else throw new Error(`bitgpu/chat: const at ${at} must be a string or null (got ${JSON.stringify(n.const)})`)
+      delete edit().const
+    }
+    const en = (out ?? n).enum
+    if (Array.isArray(en) && en.includes(null)) {
+      const strs = en.filter((v) => v !== null)
+      if (strs.length === 0) {
+        if (!typeAllowsNull) throw new Error(`bitgpu/chat: enum [null] at ${at} contradicts its type`)
+        delete edit().enum
+        edit().type = 'null'
+        nullable = false
+      } else {
+        edit().enum = strs
+        nullable = typeAllowsNull
+      }
+    } else if (Array.isArray(en) && Array.isArray(n.type)) nullable = false // null is not among the literals
+    if (n.anyOf !== undefined && n.oneOf !== undefined) throw new Error(`bitgpu/chat: anyOf and oneOf at ${at} cannot be combined`)
+    const kw = n.anyOf !== undefined ? 'anyOf' : n.oneOf !== undefined ? 'oneOf' : null
+    if (kw && Array.isArray(n[kw])) {
+      const branches = (n[kw] as JsonSchema[]).map((b, i) => norm(b, `${at}.${kw}[${i}]`))
+      const isNull = (b: JsonSchema): boolean => isObj(b) && b.type === 'null' && !isNullable(b) && constraining(b as Record<string, unknown>, ['type']).length === 0
+      const rest = branches.filter((b) => !isNull(b))
+      if (branches.length - rest.length > 1) throw new Error(`bitgpu/chat: ${kw} at ${at} has more than one null branch`)
+      if (rest.length < branches.length) {
+        const extra = constraining(out ?? n, [kw])
+        if (extra.length) throw new Error(`bitgpu/chat: ${kw} at ${at} cannot combine with other keywords (got ${extra.join(', ')})`)
+        if (rest.length === 0) throw new Error(`bitgpu/chat: ${kw} at ${at} has no branch besides null`)
+        const merged: Record<string, unknown> = rest.length === 1 ? { ...(rest[0] as Record<string, unknown>) } : { oneOf: rest }
+        if (rest.length > 1 && kw === 'anyOf') ANYOF.add(merged)
+        ;(merged as Node)[NULLABLE] = true
+        READY.add(merged)
+        return merged as JsonSchema
+      }
+      if (kw === 'anyOf' || branches.some((b, i) => b !== (n[kw] as JsonSchema[])[i])) {
+        const o = edit()
+        delete o[kw]
+        o.oneOf = branches
+        if (kw === 'anyOf') ANYOF.add(o)
+      }
+    }
+    if (isObj(n.properties)) {
+      const props = n.properties as Record<string, JsonSchema>
+      let changed = false
+      const np: Record<string, JsonSchema> = {}
+      for (const [k, v] of Object.entries(props)) {
+        np[k] = norm(v, `${at}.properties.${k}`)
+        if (np[k] !== v) changed = true
+      }
+      if (changed) edit().properties = np
+    }
+    if (isObj(n.items)) {
+      const it = norm(n.items as JsonSchema, `${at}.items`)
+      if (it !== n.items) edit().items = it
+    }
+    if (nullable !== ((node as Node)[NULLABLE] === true)) {
+      const o = edit() as Node
+      if (nullable) o[NULLABLE] = true
+      else delete o[NULLABLE]
+    }
+    const res = (out ?? node) as JsonSchema
+    READY.add(res)
+    return res
+  }
+  return norm(root, path)
+}
+
+/** A schema's identity for the shared-property comparison of union branches (JSON text, with
+ *  nullability, which JSON.stringify cannot see). Equal to JSON.stringify for schemas without it. */
+const schemaKey = (v: JsonSchema): string => JSON.stringify(v, (_k, x) => (isObj(x) && (x as Node)[NULLABLE] ? { ...x, '\u0000nullable': true } : x))
+
 /** The discriminator of a branch list: a property required by every branch, with a single-value
  *  string enum in every branch, all values distinct. null when the union is not discriminated. */
 export function findDiscriminator(branches: JsonSchema[]): string | null {
@@ -83,35 +248,46 @@ export function findDiscriminator(branches: JsonSchema[]): string | null {
   return null
 }
 
-/** Validate a schema against the enforceable subset; throws listing anything unsupported. */
+/** Validate a schema against the enforceable subset; throws listing anything unsupported. The
+ *  schema is resolved first (resolveJsonSchema: `$ref`, nullable forms, `const`, `anyOf`). */
 export function validateJsonSchema(schema: JsonSchema, path = 'schema', isRoot = true): void {
+  validateNode(resolveJsonSchema(schema, path), path, isRoot, new Set())
+}
+
+// `seen`: the nodes already validated in this call. A definition referenced from many places is
+// one shared object after resolving; it is checked once, not once per path to it.
+function validateNode(schema: JsonSchema, path: string, isRoot: boolean, seen: Set<JsonSchema>): void {
+  if (!isRoot && seen.has(schema)) return
+  seen.add(schema)
   const unknown = Object.keys(schema).filter((k) => !SUPPORTED.has(k) && !ANNOTATIONS.has(k))
-  if (unknown.length) throw new Error(`bitgpu/chat: unsupported JSON Schema keyword(s) at ${path}: ${unknown.join(', ')} (enforceable subset: ${[...SUPPORTED].join(', ')}; annotations accepted-and-ignored: ${[...ANNOTATIONS].join(', ')})`)
+  if (unknown.length) throw new Error(`bitgpu/chat: unsupported JSON Schema keyword(s) at ${path}: ${unknown.join(', ')} (enforceable subset: ${[...SUPPORTED].join(', ')}, and local $ref, const, anyOf, nullable types; annotations accepted-and-ignored: ${[...ANNOTATIONS].join(', ')})`)
+  if (isRoot && isNullable(schema)) throw new Error(`bitgpu/chat: the schema root at ${path} cannot be nullable; JSON mode requires a container root`)
   if (schema.oneOf !== undefined) {
+    const kw = ANYOF.has(schema) ? 'anyOf' : 'oneOf'
     const extra = Object.keys(schema).filter((k) => k !== 'oneOf' && !ANNOTATIONS.has(k))
-    if (extra.length) throw new Error(`bitgpu/chat: oneOf at ${path} cannot combine with other keywords (got ${extra.join(', ')})`)
-    if (!Array.isArray(schema.oneOf) || schema.oneOf.length < 2) throw new Error(`bitgpu/chat: oneOf at ${path} needs at least 2 branches`)
+    if (extra.length) throw new Error(`bitgpu/chat: ${kw} at ${path} cannot combine with other keywords (got ${extra.join(', ')})`)
+    if (!Array.isArray(schema.oneOf) || schema.oneOf.length < 2) throw new Error(`bitgpu/chat: ${kw} at ${path} needs at least 2 branches`)
     schema.oneOf.forEach((b, i) => {
-      validateJsonSchema(b, `${path}.oneOf[${i}]`, false)
-      if (b.type !== 'object' || b.additionalProperties !== false || b.properties === undefined)
-        throw new Error(`bitgpu/chat: every oneOf branch must be { type: 'object', additionalProperties: false, properties: ... } (${path}.oneOf[${i}])`)
+      validateNode(resolveJsonSchema(b, `${path}.${kw}[${i}]`), `${path}.${kw}[${i}]`, false, seen)
+      if (b.type !== 'object' || b.additionalProperties !== false || b.properties === undefined || isNullable(b))
+        throw new Error(`bitgpu/chat: every ${kw} branch must be { type: 'object', additionalProperties: false, properties: ... } (${path}.${kw}[${i}])`)
     })
     const disc = findDiscriminator(schema.oneOf)
     if (disc === null)
-      throw new Error(`bitgpu/chat: oneOf at ${path} must be a DISCRIMINATED union - a property required by every branch whose single-value enum differs per branch`)
+      throw new Error(`bitgpu/chat: ${kw} at ${path} must be a DISCRIMINATED union - a property required by every branch whose single-value enum differs per branch`)
     const shared = new Map<string, string>()
     for (const b of schema.oneOf)
       for (const [k, v] of Object.entries(b.properties ?? {})) {
         if (k === disc) continue
-        const s = JSON.stringify(v)
+        const s = schemaKey(v)
         const prev = shared.get(k)
         if (prev !== undefined && prev !== s)
-          throw new Error(`bitgpu/chat: property '${k}' differs between oneOf branches at ${path} (non-discriminator properties shared by branches must be identical)`)
+          throw new Error(`bitgpu/chat: property '${k}' differs between ${kw} branches at ${path} (non-discriminator properties shared by branches must be identical)`)
         shared.set(k, s)
       }
     return // a oneOf node carries nothing else
   }
-  if (schema.type !== undefined && !TYPES.has(schema.type)) throw new Error(`bitgpu/chat: unsupported type '${schema.type}' at ${path}`)
+  if (schema.type !== undefined && !TYPES.has(typeOf(schema) as string)) throw new Error(`bitgpu/chat: unsupported type '${schema.type}' at ${path}`)
   if (schema.minimum !== undefined || schema.maximum !== undefined) {
     if (schema.type !== 'integer') throw new Error(`bitgpu/chat: minimum/maximum at ${path} require type 'integer' (float ranges are not incrementally enforceable)`)
     if (schema.minimum !== undefined && !Number.isSafeInteger(schema.minimum)) throw new Error(`bitgpu/chat: minimum at ${path} must be a safe integer`)
@@ -130,7 +306,7 @@ export function validateJsonSchema(schema: JsonSchema, path = 'schema', isRoot =
   if (schema.enum !== undefined) {
     if (!Array.isArray(schema.enum) || schema.enum.length === 0 || !schema.enum.every((v) => typeof v === 'string'))
       throw new Error(`bitgpu/chat: enum at ${path} must be a non-empty array of strings`)
-    for (const v of schema.enum)
+    for (const v of schema.enum as string[])
       if (/["\\\u0000-\u001f]/.test(v)) throw new Error(`bitgpu/chat: enum value ${JSON.stringify(v)} at ${path} contains characters that require JSON escaping (unsupported)`)
     if (schema.type !== undefined && schema.type !== 'string') throw new Error(`bitgpu/chat: enum at ${path} requires type 'string'`)
   }
@@ -141,9 +317,9 @@ export function validateJsonSchema(schema: JsonSchema, path = 'schema', isRoot =
   if (schema.properties !== undefined)
     for (const [k, v] of Object.entries(schema.properties)) {
       if (/["\\\u0000-\u001f]/.test(k)) throw new Error(`bitgpu/chat: property name ${JSON.stringify(k)} at ${path} contains characters that require JSON escaping (unsupported)`)
-      validateJsonSchema(v, `${path}.properties.${k}`, false)
+      validateNode(resolveJsonSchema(v, `${path}.properties.${k}`), `${path}.properties.${k}`, false, seen)
     }
-  if (schema.items !== undefined) validateJsonSchema(schema.items, `${path}.items`, false)
+  if (schema.items !== undefined) validateNode(resolveJsonSchema(schema.items, `${path}.items`), `${path}.items`, false, seen)
   if (schema.minItems !== undefined && schema.maxItems !== undefined && schema.minItems > schema.maxItems)
     throw new Error(`bitgpu/chat: minItems > maxItems at ${path}`)
 }
@@ -220,8 +396,11 @@ export class JsonMachine {
   private pending: JsonSchema | null = null // schema of the value about to open
   private wsRun = 0 // consecutive STRUCTURAL whitespace bytes (between JSON tokens)
 
-  constructor(private readonly root: JsonSchema | null = null) {
-    this.pending = root
+  private readonly root: JsonSchema | null
+  constructor(root: JsonSchema | null = null) {
+    // resolved once per schema (a resolved node is remembered, so clones skip this)
+    this.root = root && resolveJsonSchema(root)
+    this.pending = this.root
   }
 
   clone(): JsonMachine {
@@ -271,7 +450,15 @@ export class JsonMachine {
 
   private openValue(b: number): boolean {
     const sc = this.pending
-    const t = sc?.type
+    const t = typeOf(sc)
+    if (b === 0x6e && isNullable(sc)) {
+      // a nullable value: the literal null, whatever else the schema allows
+      this.litWord = 'null'
+      this.litPos = 1
+      this.phase = P.LITERAL
+      this.pending = null
+      return true
+    }
     if (sc?.enum !== undefined && b !== 0x22) return false // an enum value can only be a string
     if (sc?.oneOf !== undefined) {
       // discriminated union: always an object; keys draw from the union of the live branches
@@ -294,7 +481,7 @@ export class JsonMachine {
     } else if (b === 0x22) {
       if (t !== undefined && t !== 'string') return false
       this.strKind = sc?.enum ? 'enum' : 'value'
-      this.enumCands = sc?.enum ? sc.enum.map(JsonMachine.bytesOf) : null
+      this.enumCands = sc?.enum ? (sc.enum as string[]).map(JsonMachine.bytesOf) : null
       this.strBuf = ''
       this.strTracking = this.strKind === 'enum'
       this.strLenOn = sc?.minLength !== undefined || sc?.maxLength !== undefined
@@ -436,8 +623,9 @@ export class JsonMachine {
         // A root SCHEMA that names a scalar type (number/boolean/...) legalizes that scalar -
         // openValue enforces it - which the XML tool-value grammar relies on (a '<parameter=>'
         // value with a number schema is a bare JSON number).
-        const rt = this.root?.type
+        const rt = typeOf(this.root)
         if (rt !== undefined && rt !== 'object' && rt !== 'array') return this.openValue(b)
+        if (b === 0x6e && isNullable(this.root)) return this.openValue(b) // a nullable XML tool value
         return false
       }
       case P.VALUE:

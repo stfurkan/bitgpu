@@ -11,6 +11,10 @@
 //  (C) Parity vs @huggingface/transformers (AutoTokenizer.apply_chat_template + encode) using a
 //      REAL staged model's tokenizer files (examples/model-<tag>) - auto-skips when not staged, runs
 //      as part of the local release ritual alongside the GPU gate.
+// Later sections: (D)-(F) JSON mode, schemas and tools, (G) thinkBudget, (K) audit regressions,
+// (L) the Ternary-Bonsai-2 templates, (M) pictures, (N) $ref / nullable / const / anyOf schemas,
+// (O) several tool calls per turn, toolChoice 'required', maxToolCalls, results per call,
+// nullable and $ref tool parameters.
 import { readFileSync, existsSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -613,7 +617,8 @@ console.log('(D) JSON constrained decoding')
   let cParsed: unknown = null
   try { cParsed = JSON.parse(cr.text) } catch { /* fail below */ }
   check('schema e2e: forced [ root, forced 2nd item, forced ] at max - parses to 2 items', Array.isArray(cParsed) && (cParsed as unknown[]).length === 2 && cr.finishReason === 'stop', JSON.stringify(cr.text))
-  check('schema e2e: unsupported schema throws at send', /unsupported JSON Schema keyword/.test((await cChat.send([{ role: 'user', content: 'x' }], { format: { json: { schema: { type: 'object', $ref: '#/x' } as never } } }).catch((e) => e.message))))
+  check('schema e2e: unsupported schema throws at send', /unsupported JSON Schema keyword.*pattern/.test((await cChat.send([{ role: 'user', content: 'x' }], { format: { json: { schema: { type: 'object', properties: { s: { type: 'string', pattern: 'x' } } } as never } } }).catch((e) => e.message))))
+  check('schema e2e: a $ref beside a constraining keyword throws at send', /\$ref at schema cannot be combined with type/.test((await cChat.send([{ role: 'user', content: 'x' }], { format: { json: { schema: { type: 'object', $ref: '#/x' } as never } } }).catch((e) => e.message))))
 
   // ── (F) tool calling ──
   console.log('(F) tool calling')
@@ -991,6 +996,33 @@ if (!staged) {
   const oursT = tk.applyChatTemplate(twMsgs, { addGenerationPrompt: true, enableThinking: false, tools: twTools })
   const theirsT = ref.apply_chat_template(twMsgs as never, { add_generation_prompt: true, tokenize: false, enable_thinking: false, tools: twTools } as never) as unknown as string
   check('tool rendering parity (declarations + call + response)', oursT === theirsT, oursT === theirsT ? '' : JSON.stringify({ ours: oursT.slice(0, 120), theirs: (theirsT ?? '').slice(0, 120) }))
+  // several calls in one turn and their results, rendered by the real template; then through the
+  // chat on a mock engine: the results extend the cache and the cached tokens equal a cold render
+  {
+    const mcTools = [...twTools, { type: 'function', function: { name: 'add', parameters: { type: 'object', required: ['a', 'b'], properties: { a: { type: 'integer' }, b: { type: ['integer', 'null'] } } } } }] as ChatTool[]
+    const u: ChatMessage = { role: 'user', content: 'Weather in Paris and Rome, and 2+3?' }
+    const calls = [{ name: 'get_weather', arguments: { city: 'Paris' } }, { name: 'get_weather', arguments: { city: 'Rome' } }, { name: 'add', arguments: { a: 2, b: null } }]
+    const conv: ChatMessage[] = [u, { role: 'assistant', content: '', tool_calls: calls }, { role: 'tool', content: 'sunny' }, { role: 'tool', content: '18 C' }, { role: 'tool', content: '5' }]
+    const ours = tk.applyChatTemplate(conv, { addGenerationPrompt: true, enableThinking: false, tools: mcTools })
+    const theirs = ref.apply_chat_template(conv as never, { add_generation_prompt: true, tokenize: false, enable_thinking: false, tools: mcTools } as never) as unknown as string
+    check('three calls + three results: template parity', ours === theirs, ours === theirs ? '' : JSON.stringify({ ours: ours.slice(-200), theirs: (theirs ?? '').slice(-200) }))
+    const engine = mockEngine(tk)
+    const chat = await createChat(engine, { tokenizer: { json, config } })
+    const before = tk.applyChatTemplate([u], { addGenerationPrompt: true, enableThinking: false, tools: mcTools })
+    const withAsst = tk.applyChatTemplate(conv.slice(0, 2), { addGenerationPrompt: false, enableThinking: false, tools: mcTools })
+    const reply = withAsst.slice(before.length).replace(/<\|im_end\|>\n$/, '')
+    engine.script([reply, 'Done.'])
+    const r1 = await chat.send([u], { tools: mcTools })
+    check('three calls in one reply on the real template (one with a null argument)', r1.toolCalls.map((c) => c.name).join() === 'get_weather,get_weather,add' && r1.toolCalls[2].arguments.b === null, JSON.stringify(r1.toolCalls.map((c) => c.arguments)))
+    const conv2: ChatMessage[] = [u, { role: 'assistant', content: r1.text, tool_calls: r1.toolCalls }, ...conv.slice(2)]
+    const r2 = await chat.send(conv2, { tools: mcTools })
+    // (this template renders a past assistant turn without the empty think block the cache
+    // holds, so the check is on the delta: exactly the three results and the generation prompt
+    // of a cold render, as token ids)
+    const cold = tk.applyChatTemplate(conv2, { addGenerationPrompt: true, enableThinking: false, tools: mcTools })
+    const tail = tk.eosToken + cold.slice(cold.indexOf('\n<|im_start|>user\n<tool_response>'))
+    check('three results extend the cache with exactly their rendered turn', r2.reusedCache && JSON.stringify(r2.inputTokenIds) === JSON.stringify(tk.encode(tail, false)) && (tail.match(/<tool_response>/g) ?? []).length === 3, JSON.stringify(tk.decode(r2.inputTokenIds, false).slice(0, 80)))
+  }
 
   // decoder stream integrity on real BPE with multi-byte content
   const sample = 'Emoji 👍🏽 flag 🇹🇷 combining é́ CJK 世界 done.'
@@ -1050,6 +1082,13 @@ console.log('\n(C2) Ternary-Bonsai-2 tokenizer (real files; auto-skips when not 
         { role: 'user', content: 'Weather in Paris?' },
         { role: 'assistant', content: '', tool_calls: [{ name: 'get_weather', arguments: { city: 'Paris' } }] },
         { role: 'tool', content: '{"temp": 21}' },
+      ], tools],
+      ['three calls, text before them, three results', [
+        { role: 'user', content: 'Weather in Paris, Rome and Oslo?' },
+        { role: 'assistant', content: 'Checking all three.', tool_calls: ['Paris', 'Rome', 'Oslo'].map((city) => ({ name: 'get_weather', arguments: { city } })) },
+        { role: 'tool', content: '{"temp": 21}' },
+        { role: 'tool', content: '{"temp": 18}' },
+        { role: 'tool', content: '{"temp": 4}' },
       ], tools],
     ]
     for (const [name, msgs, tl] of convs) {
@@ -1528,6 +1567,366 @@ await (async () => {
   const plain = miniTokenizer()
   const plainChat = await createChat(mockEngine(new ChatTokenizer(plain.json, plain.config)), { tokenizer: plain, vision: vision as never })
   check('a text-only template refuses pictures', /no image placeholder/.test(await throws(() => plainChat.send([withImg(imgA, 'Hi')]))))
+})()
+
+// ── (N) JSON Schema: $ref, nullable values, const, anyOf ─────────────────────────────────────
+console.log('\n(N) JSON Schema: $ref, nullable, const, anyOf')
+await (async () => {
+  const { resolveJsonSchema } = await import('../src/chat/json')
+  const enc = new TextEncoder()
+  const err = (fn: () => unknown): string => { try { fn(); return '' } catch (e) { return (e as Error).message } }
+  const feed = (schema: JsonSchema, text: string): { ok: boolean; complete: boolean } => {
+    const m = new JsonMachine(schema)
+    const ok = m.feed(enc.encode(text))
+    return { ok, complete: ok && m.complete }
+  }
+  const valid = (schema: JsonSchema): string => err(() => validateJsonSchema(schema))
+  const obj = (properties: Record<string, JsonSchema>, required: string[] = Object.keys(properties)): JsonSchema => ({ type: 'object', additionalProperties: false, required, properties })
+
+  // $ref
+  const CITY: JsonSchema = obj({ name: { type: 'string' }, population: { type: 'integer', minimum: 0 } })
+  const REF: JsonSchema = { ...obj({ home: { $ref: '#/$defs/City' }, visited: { type: 'array', maxItems: 2, items: { $ref: '#/$defs/City' } } }), $defs: { City: CITY } }
+  check('$ref: a schema with $defs validates', valid(REF) === '', valid(REF))
+  check('$ref: the definition is enforced where it is referenced', feed(REF, '{"home":{"name":"A","population":1},"visited":[{"name":"B","population":2}]}').complete && !feed(REF, '{"home":{"x').ok && !feed(REF, '{"home":{"name":"A","population":"').ok && !feed(REF, '{"home":{"name":"A","population":-1').ok)
+  check('$ref: a referenced item schema is enforced in arrays', !feed(REF, '{"home":{"name":"A","population":1},"visited":[{"q').ok && !feed(REF, '{"home":{"name":"A","population":1},"visited":[{"name":"B","population":2},{"name":"C","population":3},').ok)
+  const resolved = resolveJsonSchema(REF)
+  check('$ref: resolving inlines the definition once (one shared object) and drops $defs', !('$defs' in resolved) && resolved.properties?.home === resolved.properties?.visited.items && resolved.properties?.home.properties?.name.type === 'string')
+  check('$ref: resolving is idempotent and leaves the input untouched', resolveJsonSchema(resolved) === resolved && (REF.properties?.home as JsonSchema).$ref === '#/$defs/City' && '$defs' in REF)
+  const DEFS: JsonSchema = { type: 'object', required: ['a'], properties: { a: { $ref: '#/definitions/A' } }, definitions: { A: { type: 'boolean' } } }
+  check('$ref: #/definitions/<name> works too', feed(DEFS, '{"a":true}').complete && !feed(DEFS, '{"a":1').ok)
+  const ESC: JsonSchema = { type: 'object', required: ['a'], properties: { a: { $ref: '#/$defs/x~1y~0z' }, b: { $ref: '#/$defs/sp%20ace' } }, $defs: { 'x/y~z': { type: 'integer' }, 'sp ace': { type: 'null' } } }
+  check('$ref: JSON-pointer escapes (~1, ~0) and percent-encoding in a name', feed(ESC, '{"a":3,"b":null}').complete && !feed(ESC, '{"a":"').ok)
+  const ROOTREF: JsonSchema = { $ref: '#/$defs/Args', $defs: { Args: obj({ q: { type: 'string' } }) } }
+  check('$ref: a root that is itself a reference', valid(ROOTREF) === '' && feed(ROOTREF, '{"q":"x"}').complete && !feed(ROOTREF, '[').ok)
+  check('$ref: annotations beside a $ref are fine', valid({ type: 'object', properties: { a: { $ref: '#/$defs/A', description: 'the a', title: 'A' } }, $defs: { A: { type: 'string' } } } as JsonSchema) === '')
+  check('$ref: a constraining keyword beside a $ref throws, naming it', /\$ref at schema\.properties\.a cannot be combined with type/.test(valid({ type: 'object', properties: { a: { $ref: '#/$defs/A', type: 'string' } }, $defs: { A: { type: 'string' } } } as JsonSchema)))
+  check('$ref: an unknown definition throws', /\$ref "#\/\$defs\/Nope" at schema\.properties\.a names no definition/.test(valid({ type: 'object', properties: { a: { $ref: '#/$defs/Nope' } }, $defs: {} })))
+  check('$ref: no $defs at all throws the same way', /names no definition/.test(valid({ type: 'object', properties: { a: { $ref: '#/$defs/A' } } })))
+  for (const r of ['https://example.com/s.json', 'other.json#/$defs/A', '#/properties/a', '#', '#/$defs/A/properties/x'])
+    check(`$ref: ${JSON.stringify(r)} is not supported (a clear error)`, /is not supported \(only local references/.test(valid({ type: 'object', properties: { a: { $ref: r } }, $defs: { A: { type: 'string' } } })))
+  const t0 = performance.now()
+  const selfRef = valid({ type: 'object', properties: { child: { $ref: '#/$defs/Node' } }, $defs: { Node: { type: 'object', properties: { child: { $ref: '#/$defs/Node' } } } } })
+  const cycle = valid({ type: 'object', properties: { a: { $ref: '#/$defs/A' } }, $defs: { A: { type: 'array', items: { $ref: '#/$defs/B' } }, B: { type: 'object', properties: { back: { $ref: '#/$defs/A' } } } } })
+  const rootCycle = valid({ $ref: '#/$defs/R', $defs: { R: { $ref: '#/$defs/R' } } } as JsonSchema)
+  check('$ref: a self-referencing definition throws (recursive schemas are not supported)', /is recursive \(#\/\$defs\/Node -> #\/\$defs\/Node\)/.test(selfRef), selfRef)
+  check('$ref: an indirect cycle throws with the chain', /is recursive \(#\/\$defs\/A -> #\/\$defs\/B -> #\/\$defs\/A\)/.test(cycle), cycle)
+  check('$ref: a definition that is only a reference to itself throws', /is recursive/.test(rootCycle), rootCycle)
+  check('$ref: the recursive cases fail at once (no hang)', performance.now() - t0 < 200, `${(performance.now() - t0).toFixed(1)} ms`)
+  // a chain of definitions each referencing the next twice: 2^24 paths, resolved once each
+  const chain: Record<string, JsonSchema> = { D24: { type: 'integer' } }
+  for (let i = 23; i >= 0; i--) chain[`D${i}`] = { type: 'object', properties: { l: { $ref: `#/$defs/D${i + 1}` }, r: { $ref: `#/$defs/D${i + 1}` } } }
+  const t1 = performance.now()
+  const deep: JsonSchema = { type: 'object', properties: { top: { $ref: '#/$defs/D0' } }, $defs: chain }
+  const deepErr = valid(deep)
+  check('$ref: a definition referenced 2^24 times resolves once per definition (no blow-up)', deepErr === '' && performance.now() - t1 < 500 && feed(deep, '{"top":{"l":{"r":{"l":{').ok, `${(performance.now() - t1).toFixed(1)} ms ${deepErr}`)
+  check('$ref: an unreferenced definition is not checked (it constrains nothing)', valid({ type: 'object', properties: { a: { type: 'string' } }, $defs: { Unused: { type: 'string', pattern: 'x' } as JsonSchema } }) === '')
+  check('$ref: an unsupported keyword inside a referenced definition still throws', /unsupported JSON Schema keyword.*pattern/.test(valid({ type: 'object', properties: { a: { $ref: '#/$defs/S' } }, $defs: { S: { type: 'string', pattern: 'x' } as JsonSchema } })))
+  check('$ref: JsonMachine resolves on its own (direct use)', feed({ type: 'object', required: ['a'], properties: { a: { $ref: '#/$defs/A' } }, $defs: { A: { enum: ['x', 'y'] } } }, '{"a":"y"}').complete)
+
+  // nullable
+  const NS: JsonSchema = { type: 'object', required: ['s'], additionalProperties: false, properties: { s: { type: ['string', 'null'], maxLength: 3 } } }
+  check('nullable: type [string, null] takes a string or null', feed(NS, '{"s":"abc"}').complete && feed(NS, '{"s":null}').complete && !feed(NS, '{"s":1').ok && !feed(NS, '{"s":"abcd').ok && !feed(NS, '{"s":nul}').ok)
+  const NI: JsonSchema = { type: 'object', required: ['n'], properties: { n: { type: ['null', 'integer'], minimum: 1, maximum: 9 } } }
+  check("nullable: ['null', integer] keeps the integer bounds", feed(NI, '{"n":null}').complete && feed(NI, '{"n":7}').complete && !feed(NI, '{"n":12').ok && !feed(NI, '{"n":true').ok)
+  for (const kw of ['anyOf', 'oneOf'] as const) {
+    const A: JsonSchema = { type: 'object', required: ['v'], properties: { v: { [kw]: [{ type: 'string', enum: ['a', 'b'] }, { type: 'null', description: 'none' }], description: 'v' } } }
+    check(`nullable: ${kw} [schema, {type: 'null'}] is "the schema, or null"`, valid(A) === '' && feed(A, '{"v":"a"}').complete && feed(A, '{"v":null}').complete && !feed(A, '{"v":"c').ok && !feed(A, '{"v":1').ok, valid(A))
+  }
+  const NREF: JsonSchema = { type: 'object', required: ['c'], properties: { c: { anyOf: [{ $ref: '#/$defs/City' }, { type: 'null' }] } }, $defs: { City: CITY } }
+  check('nullable: anyOf [$ref, null] (the Pydantic Optional[Model] shape)', feed(NREF, '{"c":null}').complete && feed(NREF, '{"c":{"name":"A","population":3}}').complete && !feed(NREF, '{"c":{"x').ok)
+  const NARR: JsonSchema = { type: 'object', required: ['a'], properties: { a: { type: ['array', 'null'], items: { type: 'integer' }, maxItems: 2 } } }
+  check('nullable: an array or null', feed(NARR, '{"a":null}').complete && feed(NARR, '{"a":[1,2]}').complete && !feed(NARR, '{"a":[1,2,').ok)
+  check('nullable: a required nullable key is satisfied by null', feed(NS, '{"s":null}').complete && !feed(NS, '{}').ok)
+  check('nullable: a nested value of a non-nullable schema still refuses null', !feed(CITY, '{"name":null').ok)
+  check('nullable: a list of two non-null types throws', /type \["string","number"\] at schema\.properties\.x is not supported.*two non-null types/.test(valid({ type: 'object', properties: { x: { type: ['string', 'number'] as never } } })))
+  check('nullable: a list of three types throws', /is not supported/.test(valid({ type: 'object', properties: { x: { type: ['string', 'number', 'null'] as never } } })))
+  check('nullable: a one-type list is that type', feed({ type: 'object', required: ['x'], properties: { x: { type: ['boolean'] as never } } }, '{"x":false}').complete)
+  check('nullable: anyOf of two non-null schemas throws (not a discriminated union)', /every anyOf branch must be/.test(valid({ type: 'object', properties: { x: { anyOf: [{ type: 'string' }, { type: 'number' }] } } })))
+  check('nullable: two null branches throw', /more than one null branch/.test(valid({ type: 'object', properties: { x: { anyOf: [{ type: 'string' }, { type: 'null' }, { type: 'null' }] } } })))
+  check('nullable: only a null branch throws', /no branch besides null/.test(valid({ type: 'object', properties: { x: { anyOf: [{ type: 'null' }] } } })))
+  check('nullable: a constraining keyword beside the anyOf throws', /anyOf at schema\.properties\.x cannot combine with other keywords \(got maxLength\)/.test(valid({ type: 'object', properties: { x: { anyOf: [{ type: 'string' }, { type: 'null' }], maxLength: 3 } } } as JsonSchema)))
+  check('nullable: the root cannot be nullable', /root at schema cannot be nullable/.test(valid({ type: ['object', 'null'] } as JsonSchema)) && /cannot be nullable/.test(valid({ anyOf: [obj({ a: { type: 'string' } }), { type: 'null' }] })))
+  // enum with null
+  const EN = (s: JsonSchema): JsonSchema => ({ type: 'object', required: ['u'], properties: { u: s } })
+  check("nullable: enum ['a', null] (no type) takes 'a' or null", feed(EN({ enum: ['a', null] }), '{"u":null}').complete && feed(EN({ enum: ['a', null] }), '{"u":"a"}').complete)
+  check("nullable: type [string, null] + enum ['a', null] takes null", feed(EN({ type: ['string', 'null'], enum: ['a', null] }), '{"u":null}').complete)
+  check("nullable: type [string, null] + enum ['a'] refuses null (null is not a literal)", !feed(EN({ type: ['string', 'null'], enum: ['a'] }), '{"u":n').ok && feed(EN({ type: ['string', 'null'], enum: ['a'] }), '{"u":"a"}').complete)
+  check("nullable: type string + enum ['a', null] refuses null (the type does not allow it)", !feed(EN({ type: 'string', enum: ['a', null] }), '{"u":n').ok)
+  // const
+  check("const: a string const is a one-value enum", feed(EN({ const: 'x' }), '{"u":"x"}').complete && !feed(EN({ const: 'x' }), '{"u":"y').ok && feed(EN({ type: 'string', const: 'x' }), '{"u":"x"}').complete)
+  check('const: null', feed(EN({ const: null }), '{"u":null}').complete && !feed(EN({ const: null }), '{"u":"').ok)
+  check('const: a number throws', /const at schema\.properties\.u must be a string or null/.test(valid(EN({ const: 5 } as never))))
+  check('const: const + enum throws', /const and enum .* cannot be combined/.test(valid(EN({ const: 'a', enum: ['a'] }))))
+  check('const: a string const with a non-string type throws', /enum at schema\.properties\.u requires type 'string'/.test(valid(EN({ type: 'integer', const: 'a' } as JsonSchema))))
+  // discriminated unions: const tags, anyOf, nullability in shared properties
+  const BUL = obj({ type: { const: 'bullets' }, title: { type: 'string' }, items: { type: 'array', items: { type: 'string' } } }, ['type', 'title'])
+  const QUO = obj({ type: { const: 'quote' }, quote: { type: 'string' }, title: { type: 'string' } }, ['type', 'quote'])
+  for (const kw of ['oneOf', 'anyOf'] as const) {
+    const U: JsonSchema = { [kw]: [BUL, QUO] }
+    check(`${kw}: const tags make a discriminated union`, valid(U) === '' && feed(U, '{"type":"quote","quote":"Q"}').complete && feed(U, '{"type":"bullets","title":"T","items":[]}').complete && !feed(U, '{"type":"quote","items').ok, valid(U))
+  }
+  check('anyOf: a union that is not discriminated throws, naming anyOf', /anyOf at schema must be a DISCRIMINATED union/.test(valid({ anyOf: [obj({ a: { type: 'string' } }), obj({ b: { type: 'string' } })] })))
+  const NU: JsonSchema = { type: 'object', required: ['s'], properties: { s: { anyOf: [{ $ref: '#/$defs/B' }, { $ref: '#/$defs/Q' }, { type: 'null' }] } }, $defs: { B: BUL, Q: QUO } }
+  check('anyOf: a nullable discriminated union (two branches and null)', valid(NU) === '' && feed(NU, '{"s":null}').complete && feed(NU, '{"s":{"type":"quote","quote":"Q"}}').complete && !feed(NU, '{"s":{"type":"x').ok, valid(NU))
+  const differ = valid({ oneOf: [obj({ k: { const: 'a' }, v: { type: 'string' } }, ['k']), obj({ k: { const: 'b' }, v: { type: ['string', 'null'] } }, ['k'])] })
+  check('union: shared properties that differ only in nullability throw', /property 'v' differs between oneOf branches/.test(differ), differ)
+
+  // format end to end through createChat (the filter on a candidate-driven engine)
+  const { json: tj, config: tc } = miniTokenizer()
+  const tk = new ChatTokenizer(tj, tc)
+  const id = (ch: string): number => tk.encode(ch, false)[0]
+  const cand = (steps: number[][]): Engine => ({
+    async generate(_ids: number[], o: GenerateOptions = {}): Promise<GenerateResult> {
+      const tokens: number[] = []
+      for (const step of steps) {
+        const perm = o.candidateFilter ? o.candidateFilter(Uint32Array.from(step), new Float32Array(step.length)) : step
+        const chosen = step.find((b) => perm.includes(b))
+        if (chosen === undefined) throw new Error('no permitted token')
+        if (o.stopTokens?.includes(chosen)) break
+        tokens.push(chosen)
+        o.onToken?.(chosen)
+      }
+      return { tokens, prefillMs: 1, decodeMs: 1, tokensPerSecond: 1, timing: { recordMs: 0, gpuMs: 0, readbackMs: 0 } }
+    },
+    async prefill() { return { prefillMs: 1 } },
+    resetCache() {},
+  }) as never
+  // the "model" wants a quote where the schema says null-or-integer, and a string where a $ref'd
+  // enum is required: the filter forces null and the literal
+  const SCH: JsonSchema = { type: 'object', required: ['n', 'm'], additionalProperties: false, properties: { n: { type: ['integer', 'null'] }, m: { $ref: '#/$defs/M' } }, $defs: { M: { const: 'ok' } } }
+  const chars = (s: string): number[][] => [...s].map((c) => [id('"'), id(c)])
+  const steps = [...chars('{"n":'), [id('"'), id('n')], ...chars('ull,"m":'), [id('"')], [id('x'), id('o')], [id('k')], [id('"')], [id('}')], [tk.eosTokenId]]
+  const r = await (await createChat(cand(steps), { tokenizer: { json: tj, config: tc } })).send([{ role: 'user', content: 'x' }], { format: { json: { schema: SCH } } })
+  check('format e2e: null forced into a nullable integer, a $ref const forced', r.text === '{"n":null,"m":"ok"}' && r.finishReason === 'stop', JSON.stringify(r.text))
+})()
+
+// ── (O) tools: several calls per turn, 'required', maxToolCalls, results per call ──────────────
+console.log('\n(O) tools: several calls, required, maxToolCalls, nullable parameters, $ref parameters')
+await (async () => {
+  const enc = new TextEncoder()
+  const bo = ToolBodyMachine.bytesOf
+  const U = (content: string): ChatMessage => ({ role: 'user', content })
+  const T: ChatTool[] = [
+    { type: 'function', function: { name: 'get', parameters: { type: 'object', required: ['q'], additionalProperties: false, properties: { q: { type: 'string' } } } } },
+    { type: 'function', function: { name: 'add', parameters: { type: 'object', required: ['a', 'b'], additionalProperties: false, properties: { a: { type: 'integer' }, b: { type: 'integer' } } } } },
+    { type: 'function', function: { name: 'ping' } },
+  ]
+  const jcall = (name: string, args: Record<string, unknown>): string => `<tool_call>\n{"name": "${name}", "arguments": ${JSON.stringify(args)}}\n</tool_call>`
+  const xcall = (name: string, args: Record<string, unknown>): string => `<tool_call>\n<function=${name}>\n${Object.entries(args).map(([k, v]) => `<parameter=${k}>\n${typeof v === 'string' ? v : JSON.stringify(v)}\n</parameter>\n`).join('')}</function>\n</tool_call>`
+  const setups = [
+    { fmt: 'json', template: CHATML_TEMPLATE, call: jcall },
+    { fmt: 'xml', template: QWEN35_XML_TEMPLATE, call: xcall },
+  ] as const
+  for (const { fmt, template, call } of setups) {
+    const { json, config } = miniTokenizer(template)
+    const tk = new ChatTokenizer(json, config)
+    // two and three calls in one turn, text between them
+    {
+      const engine = mockEngine(tk)
+      const chat = await createChat(engine, { tokenizer: { json, config } })
+      const fired: string[] = []
+      engine.script([`Checking.${call('get', { q: 'x' })}\nThen:\n${call('add', { a: 2, b: 3 })}`, 'Done.'])
+      const r = await chat.send([U('do two things')], { tools: T, onToolCall: (c) => fired.push(c.name) })
+      check(`${fmt}: two calls in one turn, text between them stays text`, r.toolCalls.length === 2 && r.toolCalls[0].name === 'get' && r.toolCalls[0].arguments.q === 'x' && r.toolCalls[1].name === 'add' && r.toolCalls[1].arguments.b === 3 && r.text === 'Checking.\nThen:\n' && r.finishReason === 'tool_calls' && fired.join() === 'get,add', JSON.stringify([r.text, r.toolCalls.map((c) => [c.name, c.arguments])]))
+      const asst: ChatMessage = { role: 'assistant', content: r.text, tool_calls: r.toolCalls }
+      const r2 = await chat.send([U('do two things'), asst, { role: 'tool', content: 'R1' }, { role: 'tool', content: 'R2' }], { tools: T })
+      const delta = tk.decode(r2.inputTokenIds, false)
+      check(`${fmt}: two tool messages after the two calls extend the cache`, r2.reusedCache && r2.text === 'Done.' && delta.includes('R1') && delta.includes('R2') && delta.indexOf('R1') < delta.indexOf('R2') && !delta.includes('do two things'), JSON.stringify(delta))
+    }
+    {
+      const engine = mockEngine(tk)
+      const chat = await createChat(engine, { tokenizer: { json, config } })
+      engine.script([`${call('ping', {})}${call('get', { q: 'y' })}${call('add', { a: 1, b: 1 })}`, 'All three.'])
+      const r = await chat.send([U('three')], { tools: T })
+      check(`${fmt}: three calls in one turn`, r.toolCalls.map((c) => c.name).join() === 'ping,get,add' && r.text === '' && r.finishReason === 'tool_calls', JSON.stringify(r.toolCalls))
+      const conv = [U('three'), { role: 'assistant', content: r.text, tool_calls: r.toolCalls } as ChatMessage]
+      const r2 = await chat.send([...conv, { role: 'tool', content: 'A' }, { role: 'tool', content: 'B' }, { role: 'tool', content: 'C' }], { tools: T })
+      check(`${fmt}: three tool messages extend the cache`, r2.reusedCache && r2.text === 'All three.')
+      let msg = ''
+      try { await chat.send([...conv, { role: 'tool', content: 'A' }, { role: 'tool', content: 'B' }], { tools: T }) } catch (e) { msg = (e as Error).message }
+      check(`${fmt}: two results for three calls is a clear error`, /messages\[1\] \(assistant\) made 3 tool call\(s\) but 2 tool message\(s\) follow it/.test(msg), msg)
+      msg = ''
+      try { await chat.send([...conv, { role: 'tool', content: 'A' }, { role: 'tool', content: 'B' }, { role: 'tool', content: 'C' }, { role: 'tool', content: 'D' }, U('more')], { tools: T }) } catch (e) { msg = (e as Error).message }
+      check(`${fmt}: four results for three calls is a clear error`, /made 3 tool call\(s\) but 4 tool message\(s\)/.test(msg), msg)
+      engine.script(['fine'])
+      const r3 = await chat.send([...conv, U('never mind')], { tools: T })
+      check(`${fmt}: calls followed directly by a user turn (not run) are accepted as before`, r3.text === 'fine')
+    }
+    // a cut second call
+    {
+      const engine = mockEngine(tk)
+      const chat = await createChat(engine, { tokenizer: { json, config } })
+      const first = call('get', { q: 'x' })
+      const text = `${first}${call('add', { a: 4, b: 5 })}`
+      const cut = tk.encode(first, false).length + 9
+      engine.script([text, 'next'])
+      let fired = 0
+      const r = await chat.send([U('cut')], { tools: T, maxTokens: cut, onToolCall: () => fired++ })
+      check(`${fmt}: a second call cut by maxTokens: the first parsed, the second partial, 'length'`, r.finishReason === 'length' && r.toolCalls.length === 2 && r.toolCalls[0].name === 'get' && r.toolCalls[1].name === '' && r.toolCalls[1].raw.length > 0 && fired === 1 && r.text === '', JSON.stringify(r.toolCalls))
+      const r2 = await chat.send([U('cut'), { role: 'assistant', content: '', tool_calls: r.toolCalls }, U('again')], { tools: T })
+      check(`${fmt}: ... and the cache is dropped (the next turn full-prefills)`, !r2.reusedCache)
+    }
+  }
+
+  // toolChoice 'required' and maxToolCalls, through the filter (the "model" prefers the wrong token)
+  for (const { fmt, template, call } of setups) {
+    const { json, config } = miniTokenizer(template)
+    const tk = new ChatTokenizer(json, config)
+    const id = (ch: string): number => tk.encode(ch, false)[0]
+    const OPEN = tk.tokenToId('<tool_call>') as number, CLOSE = tk.tokenToId('</tool_call>') as number
+    // the call's tokens, each step offering a wrong token first ('z' is refused inside these
+    // bodies: names and keys are declared, the values are integers or enum-free strings fed
+    // after the decoy only where 'z' is not valid)
+    const bodySteps = (c: string): number[][] => {
+      const inner = c.slice('<tool_call>'.length, -'</tool_call>'.length)
+      return [[id('z'), OPEN], ...[...inner].map((ch) => [id('z'), id(ch)]), [id('z'), CLOSE]]
+    }
+    const plainSteps = (c: string): number[][] => {
+      const inner = c.slice('<tool_call>'.length, -'</tool_call>'.length)
+      return [[OPEN], ...[...inner].map((ch) => [id(ch)]), [CLOSE]]
+    }
+    const seen: GenerateOptions[] = []
+    const cand = (steps: number[][]): Engine => ({
+      async generate(_ids: number[], o: GenerateOptions = {}): Promise<GenerateResult> {
+        seen.push(o)
+        const tokens: number[] = []
+        for (const step of steps) {
+          if (tokens.length >= (o.maxTokens ?? 512)) break
+          const perm = o.candidateFilter ? o.candidateFilter(Uint32Array.from(step), new Float32Array(step.length)) : step
+          const chosen = step.find((b) => perm.includes(b))
+          if (chosen === undefined) throw new Error('no permitted token')
+          if (o.stopTokens?.includes(chosen)) break
+          tokens.push(chosen)
+          o.onToken?.(chosen)
+        }
+        return { tokens, prefillMs: 1, decodeMs: 1, tokensPerSecond: 1, timing: { recordMs: 0, gpuMs: 0, readbackMs: 0 } }
+      },
+      async prefill() { return { prefillMs: 1 } },
+      resetCache() {},
+    }) as never
+    // required: the model wants prose ('h', 'i') first; the reply is forced to open with a call
+    // (to a tool of its choosing), after which text and the end are free again
+    {
+      const steps = [[id('h'), id('i'), OPEN], ...bodySteps(call('add', { a: 1, b: 2 })).slice(1), [id('o'), tk.eosTokenId], [id('k')], [tk.eosTokenId]]
+      const chat = await createChat(cand(steps), { tokenizer: { json, config } })
+      const r = await chat.send([U('add')], { tools: T, toolChoice: 'required', think: true })
+      check(`${fmt} required: prose refused before the call, the model's tool chosen, text allowed after`, r.toolCalls.length === 1 && r.toolCalls[0].name === 'add' && r.toolCalls[0].arguments.b === 2 && r.text === 'ok' && r.finishReason === 'tool_calls', JSON.stringify([r.text, r.toolCalls]))
+      check(`${fmt} required: implies think: false`, !tk.decode(r.inputTokenIds, false).endsWith('<think>\n') && JSON.stringify(seen.at(-1)?.promptLookup) === 'false')
+      const none = await createChat(cand([[id('h')], [tk.eosTokenId]]), { tokenizer: { json, config } })
+      let msg = ''
+      try { await none.send([U('add')], { tools: T, toolChoice: 'required' }) } catch (e) { msg = (e as Error).message }
+      check(`${fmt} required: with no call possible the filter permits nothing (never prose)`, /no permitted token/.test(msg), msg)
+    }
+    // maxToolCalls: the model wants a third call; with maxToolCalls 2 the open marker is refused
+    {
+      const c1 = call('get', { q: 'a' }), c2 = call('get', { q: 'b' })
+      const steps = [...plainSteps(c1), ...plainSteps(c2), [OPEN, tk.eosTokenId]]
+      const r = await (await createChat(cand(steps), { tokenizer: { json, config } })).send([U('x')], { tools: T, maxToolCalls: 2 })
+      check(`${fmt} maxToolCalls 2: the third <tool_call> is refused, the reply ends`, r.toolCalls.length === 2 && r.finishReason === 'tool_calls', JSON.stringify(r.toolCalls.map((c) => c.arguments)))
+      const r0 = await (await createChat(cand([[OPEN, id('n')], [id('o')], [tk.eosTokenId]]), { tokenizer: { json, config } })).send([U('x')], { tools: T, maxToolCalls: 0 })
+      check(`${fmt} maxToolCalls 0: no call can open, tools still rendered`, r0.toolCalls.length === 0 && r0.text === 'no' && tk.decode(r0.inputTokenIds, false).includes('"get"'))
+      const r3 = await (await createChat(cand([...plainSteps(c1), [OPEN, tk.eosTokenId]]), { tokenizer: { json, config } })).send([U('x')], { tools: T, maxToolCalls: 1, toolChoice: 'required' })
+      check(`${fmt} required + maxToolCalls 1: exactly one call`, r3.toolCalls.length === 1)
+      const rf = await (await createChat(cand([...plainSteps(c1), [OPEN, tk.eosTokenId]]), { tokenizer: { json, config } })).send([U('x')], { tools: T, maxToolCalls: 1, toolChoice: { name: 'get' } })
+      check(`${fmt} forced + maxToolCalls 1`, rf.toolCalls.length === 1 && rf.toolCalls[0].name === 'get')
+      const bad = async (o: object): Promise<string> => { try { await (await createChat(cand([]), { tokenizer: { json, config } })).send([U('x')], { tools: T, ...o }); return '' } catch (e) { return (e as Error).message } }
+      check(`${fmt} maxToolCalls: -1, 1.5 and NaN throw`, /non-negative integer/.test(await bad({ maxToolCalls: -1 })) && /non-negative integer/.test(await bad({ maxToolCalls: 1.5 })) && /non-negative integer/.test(await bad({ maxToolCalls: NaN })))
+      check(`${fmt} maxToolCalls 0 with required or a forced tool throws`, /contradicts toolChoice "required"/.test(await bad({ maxToolCalls: 0, toolChoice: 'required' })) && /contradicts toolChoice/.test(await bad({ maxToolCalls: 0, toolChoice: { name: 'get' } })))
+      check(`${fmt} an unknown toolChoice string throws`, /unknown toolChoice 'sometimes'/.test(await bad({ toolChoice: 'sometimes' })))
+    }
+  }
+  // maxToolCalls ignores markers inside a think block (not calls)
+  {
+    const { makeToolFilter } = await import('../src/chat/tools')
+    const tbl = { bytes: () => enc.encode('x') } as unknown as TokenByteTable
+    const f = makeToolFilter(tbl, { tools: T, ids: { open: 1, close: 2, eos: 3, thinkOpen: 4, thinkClose: 5 }, forced: null, format: 'json', maxCalls: 1 })
+    f.advance(4); f.advance(1); f.advance(5)
+    check('maxToolCalls: a <tool_call> inside <think> is not counted', f.filter([1, 9]).includes(1))
+    f.advance(1); f.advance(2)
+    check('maxToolCalls: after the one call, <tool_call> is refused, everything else permitted', JSON.stringify(f.filter([1, 9, 3])) === '[9,3]')
+  }
+
+  // nullable and $ref parameters
+  {
+    const NT: ChatTool[] = [{ type: 'function', function: { name: 'f', parameters: { type: 'object', required: ['s', 'n'], additionalProperties: false, properties: {
+      s: { type: ['string', 'null'] }, n: { anyOf: [{ type: 'integer', maximum: 9 }, { type: 'null' }] }, u: { $ref: '#/$defs/Unit' }, t: { type: 'string' }, k: { type: ['string', 'null'], maxLength: 2 }, m: { type: ['string', 'null'], minLength: 6 },
+    } , $defs: { Unit: { type: ['string', 'null'], enum: ['c', 'f', null] } } } as JsonSchema } }]
+    const parsed = parseToolCallXml('<function=f>\n<parameter=s>\nnull\n</parameter>\n<parameter=n>\nnull\n</parameter>\n<parameter=u>\nnull\n</parameter>\n<parameter=t>\nnull\n</parameter>\n</function>', NT)
+    check('xml parse: the text null is null for a nullable string, integer and enum; a plain string keeps "null"', parsed.name === 'f' && parsed.arguments.s === null && parsed.arguments.n === null && parsed.arguments.u === null && parsed.arguments.t === 'null', JSON.stringify(parsed.arguments))
+    const p2 = parseToolCallXml('<function=f>\n<parameter=s>\nnullx\n</parameter>\n<parameter=n>\n7\n</parameter>\n<parameter=u>\nf\n</parameter>\n</function>', NT)
+    check('xml parse: other text stays a string; numbers and a $ref enum coerce as before', p2.arguments.s === 'nullx' && p2.arguments.n === 7 && p2.arguments.u === 'f', JSON.stringify(p2.arguments))
+    check('xml parse: a non-nullable string parameter still reads "null" as text (unchanged)', parseToolCallXml('<function=get>\n<parameter=q>\nnull\n</parameter>\n</function>', T).arguments.q === 'null')
+    const { makeToolFilter } = await import('../src/chat/tools')
+    void makeToolFilter
+    // the byte machine, with the props makeToolFilter builds (resolved)
+    const { resolveJsonSchema } = await import('../src/chat/json')
+    const params = resolveJsonSchema(NT[0].function.parameters as JsonSchema)
+    const props = new Map([[bo('f'), { keys: Object.keys(params.properties ?? {}).map(bo), required: ['s', 'n'].map(bo), schemas: new Map(Object.entries(params.properties ?? {}).map(([k, v]) => [bo(k), v])) }]])
+    const xm = (s: string): ToolBodyMachineXml & { ok: boolean } => { const m = new ToolBodyMachineXml([bo('f')], props); return Object.assign(m, { ok: m.feed(enc.encode('<function=f>\n' + s)) }) }
+    check('xml body: a nullable integer takes null and digits, not text', xm('<parameter=n>\nnull\n</parameter>\n').ok && xm('<parameter=n>\n7\n</parameter>\n').ok && !xm('<parameter=n>\nnone').ok && !xm('<parameter=n>\n12').ok)
+    check('xml body: a nullable $ref enum takes its literals and null', xm('<parameter=u>\nnull\n</parameter>\n').ok && xm('<parameter=u>\nc\n</parameter>\n').ok && !xm('<parameter=u>\nx').ok)
+    check('xml body: a nullable string with maxLength 2 still takes null (4 characters)', xm('<parameter=k>\nnull\n</parameter>\n').ok && xm('<parameter=k>\nab\n</parameter>\n').ok && !xm('<parameter=k>\nnulx').ok && !xm('<parameter=k>\nabc').ok && !xm('<parameter=k>\nnull!').ok)
+    check('xml body: ... with minLength 6, only null closes below it', xm('<parameter=m>\nnull\n</parameter>\n').ok && !xm('<parameter=m>\nnul\n</parameter>').ok && !xm('<parameter=m>\nabcde\n</parameter>').ok && xm('<parameter=m>\nabcdef\n</parameter>\n').ok)
+    check('xml body: while the value is on its way to null, the newline is not forced at maxLength', xm('<parameter=k>\nnu').forcedNext() === -1 && xm('<parameter=k>\nnull').forcedNext() === 0x0a)
+    let threw = ''
+    try { makeToolFilter({ bytes: () => null } as unknown as TokenByteTable, { tools: [{ type: 'function', function: { name: 'g', parameters: { type: 'object', properties: { e: { type: ['string', 'null'], enum: ['null', 'x', null] } } } } }], ids: { open: 1, close: 2, eos: 3 }, forced: null, format: 'xml' }) } catch (e) { threw = (e as Error).message }
+    check("xml setup: a nullable enum that lists the string 'null' throws (ambiguous)", /cannot tell from null/.test(threw), threw)
+    // JSON format: null is JSON
+    const jm = new ToolBodyMachine([bo('f')], new Map([[bo('f'), params]]))
+    check('json body: nullable arguments take null', jm.feed(enc.encode('{"name": "f", "arguments": {"s": null, "n": null, "u": "c"}}')) && jm.complete)
+    check('json parse: null arguments are null', parseToolCall('{"name": "f", "arguments": {"s": null}}').arguments.s === null)
+    // the tools list reaches the template as given ($defs and all), enforcement uses the resolved one
+    const { json, config } = miniTokenizer()
+    const tk = new ChatTokenizer(json, config)
+    const engine = mockEngine(tk)
+    const chat = await createChat(engine, { tokenizer: { json, config } })
+    engine.script([jcall('f', { s: null, n: 3, u: 'f' })])
+    const r = await chat.send([U('x')], { tools: NT })
+    check('json e2e: the prompt renders the declared tool unchanged ($defs and $ref included)', tk.decode(r.inputTokenIds, false).includes('"$defs"') && tk.decode(r.inputTokenIds, false).includes('"$ref": "#/$defs/Unit"'))
+    check('json e2e: a call with a null argument', r.toolCalls[0]?.name === 'f' && r.toolCalls[0].arguments.s === null && r.toolCalls[0].arguments.n === 3)
+    check('validateTools: a $ref in parameters to a missing definition throws at send', /tools\[0\]\.function\.parameters\.properties\.a/.test((() => { try { validateTools([{ type: 'function', function: { name: 'g', parameters: { type: 'object', properties: { a: { $ref: '#/$defs/Nope' } } } } }], 'auto'); return '' } catch (e) { return (e as Error).message } })()))
+    check('validateTools: a nullable parameters root throws', /cannot be nullable|must describe an object/.test((() => { try { validateTools([{ type: 'function', function: { name: 'g', parameters: { type: ['object', 'null'] } as JsonSchema } }], 'auto'); return '' } catch (e) { return (e as Error).message } })()))
+  }
+
+  // the real Ternary-Bonsai-2 template (XML): several calls and their results extend the cache
+  // token for token (cached == a cold render of the conversation), with a null argument
+  {
+    const tmpl = readFileSync(join(root, 'test-fixtures', 'templates', 'ternary-bonsai-2.jinja'), 'utf8')
+    const { json, config } = miniTokenizer(tmpl)
+    const tk = new ChatTokenizer(json, config)
+    const engine = mockEngine(tk)
+    const chat = await createChat(engine, { tokenizer: { json, config } })
+    const XT: ChatTool[] = [
+      { type: 'function', function: { name: 'get_weather', description: 'Weather for a city', parameters: { type: 'object', required: ['city'], properties: { city: { type: 'string' }, unit: { type: ['string', 'null'], enum: ['c', 'f', null] } } } } },
+      { type: 'function', function: { name: 'add', parameters: { type: 'object', required: ['a', 'b'], properties: { a: { type: 'integer' }, b: { type: ['integer', 'null'] } } } } },
+    ]
+    const u = U('Weather in Paris and Rome, and 2+3?')
+    const calls = [{ name: 'get_weather', arguments: { city: 'Paris', unit: null } }, { name: 'get_weather', arguments: { city: 'Rome', unit: 'c' } }, { name: 'add', arguments: { a: 2, b: 3 } }]
+    // what the template renders for that assistant turn is what the "model" writes (nulls as the text null)
+    const asText = calls.map((c) => ({ ...c, arguments: Object.fromEntries(Object.entries(c.arguments).map(([k, v]) => [k, v === null ? 'null' : v])) }))
+    const before = tk.applyChatTemplate([u], { addGenerationPrompt: true, enableThinking: false, tools: XT })
+    const withAsst = tk.applyChatTemplate([u, { role: 'assistant', content: '', tool_calls: asText }], { addGenerationPrompt: false, enableThinking: false, tools: XT })
+    const reply = withAsst.slice(before.length).replace(/<\|im_end\|>\n$/, '')
+    engine.script([reply, 'Paris is sunny, Rome is 18 C, and 2+3 = 5.'])
+    const r1 = await chat.send([u], { tools: XT })
+    check('real XML template: three calls parsed, a null argument read as null', r1.toolCalls.length === 3 && r1.toolCalls[0].arguments.unit === null && r1.toolCalls[1].arguments.unit === 'c' && r1.toolCalls[2].arguments.b === 3, JSON.stringify(r1.toolCalls.map((c) => c.arguments)))
+    const conv: ChatMessage[] = [u, { role: 'assistant', content: r1.text, tool_calls: r1.toolCalls }, { role: 'tool', content: 'sunny' }, { role: 'tool', content: '18 C' }, { role: 'tool', content: '5' }]
+    const r2 = await chat.send(conv, { tools: XT })
+    const cached = [...engine.calls[0].ids, ...r1.tokens, ...engine.calls[1].ids]
+    let cold: number[] = []
+    let coldErr = ''
+    try { cold = tk.encode(tk.applyChatTemplate(conv.map((m) => (m.tool_calls ? { ...m, tool_calls: asText } : m)), { addGenerationPrompt: true, enableThinking: false, tools: XT }), false) } catch (e) { coldErr = (e as Error).message }
+    check('real XML template: the three results extend the cache', r2.reusedCache === true)
+    check('real XML template: cached tokens == a cold render of the conversation (null rendered as the text null)', coldErr === '' && JSON.stringify(cached) === JSON.stringify(cold), coldErr || `${cached.length} vs ${cold.length}`)
+    check('real XML template: countTokens renders a history with a null argument', chat.countTokens(conv, { tools: XT }) === cold.length)
+    let jinjaErr = ''
+    try { tk.applyChatTemplate(conv, { addGenerationPrompt: true, enableThinking: false, tools: XT }) } catch (e) { jinjaErr = (e as Error).message }
+    check('real XML template: (the template itself cannot render a null argument, which is why the chat renders it as text)', /NullValue/.test(jinjaErr), jinjaErr)
+    // two results for three calls
+    let msg = ''
+    try { await chat.send(conv.slice(0, 4), { tools: XT }) } catch (e) { msg = (e as Error).message }
+    check('real XML template: a missing result is a clear error', /made 3 tool call\(s\) but 2 tool message\(s\)/.test(msg), msg)
+  }
 })()
 
 console.log(failures === 0 ? '\nALL CHAT CHECKS PASSED' : `\n${failures} CHAT CHECK(S) FAILED`)

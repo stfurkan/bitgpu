@@ -13,7 +13,7 @@ import { fetchJson } from '../fetch'
 import type { Engine, GenerateOptions, GenerateResult, KvSnapshot, PromptEmbeds, TokenLogprobs } from '../types'
 import { ChatTokenizer, type ChatImage, type ChatMessage, type DecoderStream, type ReasoningEffort } from './tokenizer'
 import { ThinkSplitter, StopScanner, ThinkBudget } from './think'
-import { makeJsonFilter, TokenByteTable, validateJsonSchema, type JsonSchema } from './json'
+import { makeJsonFilter, resolveJsonSchema, TokenByteTable, validateJsonSchema, type JsonSchema } from './json'
 import { makeToolFilter, parseToolCall, parseToolCallXml, ToolCallSplitter, validateTools, type ChatTool, type PreparedTools, type ToolCall, type ToolChoice } from './tools'
 
 export { ChatTokenizer } from './tokenizer'
@@ -156,8 +156,14 @@ export interface ChatSendOptions {
   tools?: ChatTool[]
   /** 'auto' (default): the model decides. { name }: FORCE a call to that tool as the whole reply
    *  (fully enforced end to end - the reliable mode for small models; implies think: false).
+   *  'required': the reply opens with a call to one of the tools, the model picking which (also
+   *  implies think: false); after it, more calls or text may follow as in 'auto'.
    *  'none': ignore `tools` this turn. */
   toolChoice?: ToolChoice
+  /** At most this many tool calls in the reply: after that many `<tool_call>` blocks have
+   *  opened, no further one may open (the model continues with text or ends). A non-negative
+   *  integer; at least 1 with toolChoice { name } or 'required'. Unset: no limit. */
+  maxToolCalls?: number
   /** Fired as each completed tool call is parsed during streaming. */
   onToolCall?: (call: ToolCall) => void
   /** Constrained decoding. `'json'` guarantees the reply is one complete, valid JSON value with
@@ -333,6 +339,21 @@ function isToolAppend(committed: readonly ChatMessage[] | null, next: readonly C
   return true
 }
 
+/** Throws when the tool results given back do not match the calls they answer: an assistant
+ *  message with `tool_calls` that is followed by `tool` messages must be followed by exactly one
+ *  per call (in call order). An assistant turn with calls followed directly by another role is
+ *  left alone (its calls were not run), as before. */
+function checkToolResults(messages: readonly ChatMessage[]): void {
+  for (let i = 0; i < messages.length; i++) {
+    const n = messages[i].role === 'assistant' ? (messages[i].tool_calls?.length ?? 0) : 0
+    if (n === 0) continue
+    let k = 0
+    while (messages[i + 1 + k]?.role === 'tool') k++
+    if (k > 0 && k !== n)
+      throw new Error(`bitgpu/chat: messages[${i}] (assistant) made ${n} tool call(s) but ${k} tool message(s) follow it; give back one tool message per call, in the order of the calls`)
+  }
+}
+
 /** Load the tokenizer files and return a {@link Chat} bound to the engine. */
 export async function createChat(engine: Engine, options: ChatOptions): Promise<Chat> {
   let tk: ChatTokenizer
@@ -463,24 +484,46 @@ export async function createChat(engine: Engine, options: ChatOptions): Promise<
   // Tool support is a property of the model (template + vocabulary); probe once, loudly.
   let templateToolsOk: boolean | null = null
   let toolFormat: 'json' | 'xml' = 'json'
-  function prepareTools(tools: ChatTool[], choice: ToolChoice): PreparedTools {
-    validateTools(tools, choice)
-    if (templateToolsOk === null) {
-      try {
-        const probe = tk.applyChatTemplate([{ role: 'user', content: 'x' }], {
-          addGenerationPrompt: false,
-          tools: [{ type: 'function', function: { name: 'bitgpu_probe_tool' } }],
-        })
-        // The template must both render the declarations and instruct the <tool_call> format
-        // this module extracts and enforces.
-        templateToolsOk = probe.includes('bitgpu_probe_tool') && probe.includes('<tool_call>')
-        // Which call format the template trains: the Qwen3.5 family instructs the XML
-        // `<function=…><parameter=…>` shape; everyone else the canonical JSON `{"name":…}`.
-        toolFormat = probe.includes('<function=') ? 'xml' : 'json'
-      } catch {
-        templateToolsOk = false
-      }
+  function probeToolTemplate(): void {
+    if (templateToolsOk !== null) return
+    try {
+      const probe = tk.applyChatTemplate([{ role: 'user', content: 'x' }], {
+        addGenerationPrompt: false,
+        tools: [{ type: 'function', function: { name: 'bitgpu_probe_tool' } }],
+      })
+      // The template must both render the declarations and instruct the <tool_call> format
+      // this module extracts and enforces.
+      templateToolsOk = probe.includes('bitgpu_probe_tool') && probe.includes('<tool_call>')
+      // Which call format the template trains: the Qwen3.5 family instructs the XML
+      // `<function=…><parameter=…>` shape; everyone else the canonical JSON `{"name":…}`.
+      toolFormat = probe.includes('<function=') ? 'xml' : 'json'
+    } catch {
+      templateToolsOk = false
     }
+  }
+  // A null argument of a past call (a nullable parameter) on an XML-format template: the Qwen3.5
+  // templates write each argument as `value | string`, which @huggingface/jinja refuses for null.
+  // Rendered as the text `null` instead - what the model wrote for it - so the history renders
+  // and matches the cached tokens. Messages without such an argument pass through unchanged.
+  const render = (msgs: readonly ChatMessage[], o: Parameters<ChatTokenizer['applyChatTemplate']>[1]): string => {
+    const hasNull = msgs.some((m) => m.role === 'assistant' && m.tool_calls?.some((c) => Object.values(c.arguments ?? {}).includes(null)))
+    if (hasNull) probeToolTemplate()
+    if (!hasNull || toolFormat !== 'xml') return tk.applyChatTemplate(msgs as ChatMessage[], o)
+    const fixed = msgs.map((m) =>
+      m.role === 'assistant' && m.tool_calls?.length
+        ? { ...m, tool_calls: m.tool_calls.map((c) => ({ ...c, arguments: Object.fromEntries(Object.entries(c.arguments ?? {}).map(([k, v]) => [k, v === null ? 'null' : v])) })) }
+        : m,
+    )
+    return tk.applyChatTemplate(fixed, o)
+  }
+  function prepareTools(tools: ChatTool[], choice: ToolChoice, maxCalls?: number): PreparedTools {
+    validateTools(tools, choice)
+    if (maxCalls !== undefined) {
+      if (!Number.isSafeInteger(maxCalls) || maxCalls < 0) throw new Error(`bitgpu/chat: maxToolCalls must be a non-negative integer (got ${maxCalls})`)
+      if (maxCalls === 0 && (typeof choice === 'object' || choice === 'required'))
+        throw new Error(`bitgpu/chat: maxToolCalls 0 contradicts toolChoice ${JSON.stringify(choice)} (the reply must call a tool)`)
+    }
+    probeToolTemplate()
     if (!templateToolsOk) throw new Error("bitgpu/chat: this model's chat template does not support tools")
     const open = tk.tokenToId('<tool_call>')
     const close = tk.tokenToId('</tool_call>')
@@ -489,6 +532,8 @@ export async function createChat(engine: Engine, options: ChatOptions): Promise<
     return {
       tools,
       forced: typeof choice === 'object' ? choice.name : null,
+      ...(choice === 'required' ? { required: true } : {}),
+      ...(maxCalls !== undefined ? { maxCalls } : {}),
       format: toolFormat,
       ids: { open, close, eos: tk.eosTokenId, thinkOpen: tk.tokenToId('<think>'), thinkClose: tk.tokenToId('</think>') },
     }
@@ -530,17 +575,19 @@ export async function createChat(engine: Engine, options: ChatOptions): Promise<
 
   async function sendImpl(input: ChatMessage[], o: ChatSendOptions = {}): Promise<ChatResult> {
     if (input.length === 0) throw new Error('bitgpu/chat: no messages')
+    checkToolResults(input)
     const messages = await lower(input, o.signal)
     const json = o.format !== undefined
-    const schema = typeof o.format === 'object' ? (o.format.json.schema ?? null) : null
+    const given = typeof o.format === 'object' ? (o.format.json.schema ?? null) : null
+    const schema = given && resolveJsonSchema(given) // $ref inlined, nullable / const / anyOf forms read
     if (schema) validateJsonSchema(schema) // throws on anything outside the enforceable subset
     const toolsGiven = o.tools !== undefined && o.tools.length > 0 && o.toolChoice !== 'none'
     if (toolsGiven && json) throw new Error('bitgpu/chat: tools cannot be combined with format (a constrained-JSON reply has no room for tool calls)')
-    const prep = toolsGiven ? prepareTools(o.tools as ChatTool[], o.toolChoice ?? 'auto') : null
+    const prep = toolsGiven ? prepareTools(o.tools as ChatTool[], o.toolChoice ?? 'auto', o.maxToolCalls) : null
     const toolsKey = prep ? JSON.stringify(prep.tools) : null
-    // format wins over think (a think block cannot be valid JSON); a FORCED tool call also
-    // implies think: false (the whole reply is the enforced call).
-    const think = !json && prep?.forced == null && (o.think ?? false)
+    // format wins over think (a think block cannot be valid JSON); a FORCED or required tool
+    // call also implies think: false (the reply opens with the enforced call).
+    const think = !json && prep?.forced == null && !prep?.required && (o.think ?? false)
     const tmplExtra = { reasoningEffort: o.reasoningEffort, preserveThinking: o.preserveThinking }
     const wantReuse = (o.reuseCache ?? true) && !think && wrap !== null && toolsKey === committedToolsKey
     const userAppend = wantReuse && isCleanAppend(committed, messages)
@@ -567,7 +614,7 @@ export async function createChat(engine: Engine, options: ChatOptions): Promise<
       try {
         // Fast path: the tool turns rendered standalone (the template wraps them in a user turn),
         // byte-identical to a cold append for position-independent ChatML templates (e.g. Qwen3).
-        deltaStr = `${cacheEndsAtEos ? '' : tk.eosToken}\n` + tk.applyChatTemplate(toolMsgs, { addGenerationPrompt: true, enableThinking: false })
+        deltaStr = `${cacheEndsAtEos ? '' : tk.eosToken}\n` + render(toolMsgs, { addGenerationPrompt: true, enableThinking: false })
       } catch {
         // Some templates render tool turns only in the context of the whole conversation (e.g.
         // Qwen3.5 scans all messages for the user query and raises without one), so a standalone
@@ -576,8 +623,8 @@ export async function createChat(engine: Engine, options: ChatOptions): Promise<
         // byte-prefix of the new one (true here - appending tool results after the last user query
         // leaves every earlier turn's rendering unchanged).
         const tools = prep?.tools
-        const fullNew = tk.applyChatTemplate(messages, { addGenerationPrompt: true, enableThinking: false, tools, preserveThinking: o.preserveThinking })
-        const committedRender = tk.applyChatTemplate(committed as ChatMessage[], { addGenerationPrompt: false, enableThinking: false, tools, preserveThinking: o.preserveThinking }).replace(/\n$/, '')
+        const fullNew = render(messages, { addGenerationPrompt: true, enableThinking: false, tools, preserveThinking: o.preserveThinking })
+        const committedRender = render(committed as ChatMessage[], { addGenerationPrompt: false, enableThinking: false, tools, preserveThinking: o.preserveThinking }).replace(/\n$/, '')
         if (fullNew.startsWith(committedRender)) deltaStr = `${cacheEndsAtEos ? '' : tk.eosToken}` + fullNew.slice(committedRender.length)
       }
       if (deltaStr !== null) {
@@ -587,11 +634,11 @@ export async function createChat(engine: Engine, options: ChatOptions): Promise<
         dropCache()
         canReuse = false
         promptMsgs = messages
-        inputTokenIds = tk.encode(tk.applyChatTemplate(messages, { addGenerationPrompt: true, enableThinking: think, tools: prep?.tools, ...tmplExtra }), false)
+        inputTokenIds = tk.encode(render(messages, { addGenerationPrompt: true, enableThinking: think, tools: prep?.tools, ...tmplExtra }), false)
       }
     } else {
       dropCache()
-      inputTokenIds = tk.encode(tk.applyChatTemplate(messages, { addGenerationPrompt: true, enableThinking: think, tools: prep?.tools, ...tmplExtra }), false)
+      inputTokenIds = tk.encode(render(messages, { addGenerationPrompt: true, enableThinking: think, tools: prep?.tools, ...tmplExtra }), false)
     }
 
     const expanded = expand(inputTokenIds, promptMsgs)
@@ -771,7 +818,7 @@ export async function createChat(engine: Engine, options: ChatOptions): Promise<
     // Render WITHOUT the generation prompt and drop the trailing newline so the cache ends exactly
     // at the eos token; the standard reuse delta (which begins with "\n") then reconstructs the
     // next prompt token-for-token.
-    const str = tk.applyChatTemplate(messages, { addGenerationPrompt: false, enableThinking: false, tools: prep?.tools }).replace(/\n$/, '')
+    const str = render(messages, { addGenerationPrompt: false, enableThinking: false, tools: prep?.tools }).replace(/\n$/, '')
     const { ids: toks, embeds } = expand(tk.encode(str, false), messages)
     const epoch0 = resetEpoch
     await engine.prefill(toks, embeds ? { embeds } : undefined)
@@ -842,7 +889,7 @@ export async function createChat(engine: Engine, options: ChatOptions): Promise<
               if (!img) throw new Error('bitgpu/chat: countTokens needs pictures that are already encoded (send them once, or pass vision.encode results)')
               extra += img.grid[0] * img.grid[1] - 1
             }
-      return extra + tk.encode(tk.applyChatTemplate(messages, { addGenerationPrompt: opts?.addGenerationPrompt ?? true, enableThinking: opts?.think ?? false, tools: opts?.tools, reasoningEffort: opts?.reasoningEffort, preserveThinking: opts?.preserveThinking }), false).length
+      return extra + tk.encode(render(messages, { addGenerationPrompt: opts?.addGenerationPrompt ?? true, enableThinking: opts?.think ?? false, tools: opts?.tools, reasoningEffort: opts?.reasoningEffort, preserveThinking: opts?.preserveThinking }), false).length
     },
     reset: (): void => {
       // Synchronous like engine.resetCache(); a turn in flight sees the epoch bump and will not

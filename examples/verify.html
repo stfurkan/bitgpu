@@ -530,6 +530,39 @@
         const aOk = a1.toolCalls.every((c) => c.name === 'get_weather' && typeof c.arguments === 'object') && !a1.text.includes('<tool_call>');
         ok = ok && aOk;
         log(`  ${aOk ? '[PASS]' : '[FAIL]'} chat auto tools: ${a1.toolCalls.length ? `called with ${JSON.stringify(a1.toolCalls[0].arguments).slice(0, 60)}` : 'answered in prose (model judgment; structure clean)'}`);
+        // toolChoice 'required' + maxToolCalls on real hardware: the reply opens with a call
+        // (first token <tool_call>), to a tool of the model's choosing, at most two calls, each
+        // schema-valid. A second tool takes a $ref'd enum and a nullable integer.
+        const TOOLS2 = [...WEATHER, { type: 'function', function: { name: 'get_time', description: 'Get the local time in a city.', parameters: { type: 'object', required: ['city', 'format'], additionalProperties: false,
+          properties: { city: { type: 'string' }, format: { $ref: '#/$defs/Fmt' }, offset_hours: { type: ['integer', 'null'], minimum: -12, maximum: 14 } }, $defs: { Fmt: { type: 'string', enum: ['12h', '24h'] } } } } }];
+        const tvalid = (c) => (c.name === 'get_weather' && typeof c.arguments.city === 'string' && Object.keys(c.arguments).every((k) => k === 'city' || k === 'unit'))
+          || (c.name === 'get_time' && typeof c.arguments.city === 'string' && ['12h', '24h'].includes(c.arguments.format) && (c.arguments.offset_hours === undefined || c.arguments.offset_hours === null || Number.isInteger(c.arguments.offset_hours)));
+        chat.reset();
+        const rq = await chat.send([{ role: 'user', content: 'What is the weather in Paris and the time in Tokyo?' }], { tools: TOOLS2, toolChoice: 'required', maxToolCalls: 2, maxTokens: 160 });
+        const rqOk = rq.tokens[0] === chat.tokenizer.tokenToId('<tool_call>') && rq.toolCalls.length >= 1 && rq.toolCalls.length <= 2 && rq.toolCalls.every(tvalid);
+        ok = ok && rqOk;
+        log(`  ${rqOk ? '[PASS]' : '[FAIL]'} chat toolChoice 'required' + maxToolCalls 2: opens with a call, ${rq.toolCalls.length} valid call(s) (${rq.tokens.length} tokens)`);
+        log(`    calls: ${JSON.stringify(rq.toolCalls.map((c) => ({ name: c.name, arguments: c.arguments }))).slice(0, 160)}`);
+        // ... and one result per call given back extends the cache
+        if (rq.toolCalls.length && rq.toolCalls.every((c) => c.name)) {
+          const rb = await chat.send([{ role: 'user', content: 'What is the weather in Paris and the time in Tokyo?' }, { role: 'assistant', content: rq.text, tool_calls: rq.toolCalls },
+            ...rq.toolCalls.map((c) => ({ role: 'tool', content: c.name === 'get_time' ? '{"time": "21:05"}' : '{"temp_c": 21, "sky": "clear"}' }))], { tools: TOOLS2, maxTokens: 48 });
+          const rbOk = rb.reusedCache && (rb.text.length > 0 || rb.toolCalls.length > 0);
+          ok = ok && rbOk;
+          log(`  ${rbOk ? '[PASS]' : '[FAIL]'} chat: ${rq.toolCalls.length} tool result(s) given back extend the cache (reused=${rb.reusedCache})`);
+        }
+        chat.reset();
+        // a schema with $ref / $defs and nullable values (0.30 forms): 2 items, exact keys, each
+        // value its type or null
+        const REF_SCHEMA = { type: 'array', minItems: 2, maxItems: 2, items: { $ref: '#/$defs/City' }, $defs: { City: { type: 'object', additionalProperties: false, required: ['name', 'country', 'population'],
+          properties: { name: { type: 'string', maxLength: 40 }, country: { type: ['string', 'null'], maxLength: 40 }, population: { anyOf: [{ type: 'integer', minimum: 0 }, { type: 'null' }] } } } } };
+        const jr = await chat.send([{ role: 'user', content: 'Two large cities in Japan with their country and population.' }], { format: { json: { schema: REF_SCHEMA } }, maxTokens: 160 });
+        chat.reset();
+        let jrParsed = null; try { jrParsed = JSON.parse(jr.text); } catch { /* stays null */ }
+        const jrOk = Array.isArray(jrParsed) && jrParsed.length === 2 && jrParsed.every((x) => x && typeof x.name === 'string' && (x.country === null || typeof x.country === 'string') && (x.population === null || (Number.isInteger(x.population) && x.population >= 0)) && Object.keys(x).length === 3) && jr.finishReason === 'stop';
+        ok = ok && jrOk;
+        log(`  ${jrOk ? '[PASS]' : '[FAIL]'} chat json schema with $ref + nullable values enforced (${jr.tokens.length} tokens)`);
+        log(`    $ref'd: ${jr.text.replace(/\s+/g, ' ').slice(0, 110)}`);
         // 7b) chat save/restore: snapshot after turn 1, run the follow-up live, pollute with an
         // unrelated conversation, restore, rerun the follow-up - the text must match exactly and
         // the restored turn must still be a cache REUSE (a cheap append, not a re-prefill).

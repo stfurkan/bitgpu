@@ -14,7 +14,11 @@
 //   5. q8 KV cache: engaged, and the greedy tokens still follow the reference
 //   6. snapshot: restore into a fresh engine and continue == a cold full prefill
 //   7. fromGguf() on the staged .gguf deep-equals the committed manifest and aux, and an engine
-//      built from it produces the same tokens
+//      built from it produces the same tokens; on that engine the chat layer end to end (when the
+//      tokenizer is staged): the prompt == llama.cpp's ids, greedy reply, cache reuse, thinking,
+//      sampling, and tool calls in the XML protocol (a forced call with $ref'd, nullable and
+//      length-bounded parameters, toolChoice 'required' with maxToolCalls, the results of the
+//      calls given back extending the cache)
 //   8. other packings of the same weights, when the files are staged next to it (they are not on
 //      CI): Q2_0 through fromGguf == the llama.cpp tokens; PTQ1_0 (expanded to 2-bit at load)
 //      == the PQ2_0 logits bit for bit
@@ -219,9 +223,30 @@ const pageRun = async ({ base, tag, ids, nGen, extra, question, vision, KG }) =>
       // temperature 1 must sample: an open-ended prompt under a few seeds cannot give one reply
       const open = []
       for (const seed of [1, 2, 3]) open.push((await chat.send([{ role: 'user', content: 'Write one sentence about any animal you like.' }], { maxTokens: 24, seed, temperature: 1, topK: 20, topP: 0.95 })).text)
+      // tools in the XML protocol (0.30 forms): a forced call whose parameters are a $ref'd
+      // enum, a nullable integer and a nullable string; toolChoice 'required' with maxToolCalls;
+      // the results of several calls given back extend the cache
+      const TOOLS = [
+        { type: 'function', function: { name: 'get_weather', description: 'Get the current weather for a city.', parameters: { type: 'object', required: ['city', 'unit', 'days'], additionalProperties: false,
+          properties: { city: { type: 'string' }, unit: { $ref: '#/$defs/Unit' }, days: { type: ['integer', 'null'], minimum: 1, maximum: 7 }, note: { anyOf: [{ type: 'string', maxLength: 40 }, { type: 'null' }] } },
+          $defs: { Unit: { type: 'string', enum: ['celsius', 'fahrenheit'] } } } } },
+        { type: 'function', function: { name: 'get_time', description: 'Get the current local time in a city.', parameters: { type: 'object', required: ['city'], additionalProperties: false, properties: { city: { type: 'string' } } } } },
+      ]
+      const wq = [{ role: 'user', content: 'What is the weather in Paris and what time is it in Tokyo?' }]
+      const f = await chat.send(wq, { tools: TOOLS, toolChoice: { name: 'get_weather' }, maxTokens: 96 })
+      const rq = await chat.send(wq, { tools: TOOLS, toolChoice: 'required', maxToolCalls: 2, maxTokens: 160 })
+      let back = null
+      if (rq.toolCalls.length && rq.toolCalls.every((c) => c.name)) {
+        const conv = [...wq, { role: 'assistant', content: rq.text, tool_calls: rq.toolCalls }, ...rq.toolCalls.map((c, i) => ({ role: 'tool', content: c.name === 'get_time' ? '{"time": "21:05"}' : `{"temp_c": ${18 + i}, "sky": "clear"}` }))]
+        const b = await chat.send(conv, { tools: TOOLS, maxTokens: 40 })
+        back = { reused: b.reusedCache, text: b.text, calls: b.toolCalls.length }
+      }
       out.chat = { input: c1.inputTokenIds, tokens: c1.tokens, text: c1.text, reuse2: c2.reusedCache, text2: c2.text,
         think: t1.thinkText, thinkVisible: t1.text, sameSeed: JSON.stringify(t1.tokens) === JSON.stringify(t1b.tokens), open,
-        sampling: eG.capabilities.sampling ?? null }
+        sampling: eG.capabilities.sampling ?? null,
+        forced: { calls: f.toolCalls.map((c) => ({ name: c.name, arguments: c.arguments })), text: f.text, finish: f.finishReason },
+        required: { calls: rq.toolCalls.map((c) => ({ name: c.name, arguments: c.arguments })), text: rq.text, finish: rq.finishReason, firstTokenIsCall: rq.tokens[0] === chat.tokenizer.tokenToId('<tool_call>') },
+        back }
     }
     stage = 'vision'
     if (vision) {
@@ -345,6 +370,15 @@ try {
       check('chat: a seeded sampled turn repeats exactly', c.sameSeed)
       check('chat: temperature 1 samples (three seeds, not one reply)', new Set(c.open).size > 1, JSON.stringify(c.open.map((x) => x.slice(0, 40))))
       check('manifest carries the publisher sampling', c.sampling?.temperature === 1 && c.sampling?.topK === 20 && c.sampling?.topP === 0.95, JSON.stringify(c.sampling))
+      // the call's structure is guaranteed; which tool and values the model picks is its judgment
+      const weatherOk = (a) => typeof a.city === 'string' && a.city.length > 0 && ['celsius', 'fahrenheit'].includes(a.unit) && (a.days === null || (Number.isInteger(a.days) && a.days >= 1 && a.days <= 7))
+        && (a.note === undefined || a.note === null || (typeof a.note === 'string' && [...a.note].length <= 40)) && Object.keys(a).every((k) => ['city', 'unit', 'days', 'note'].includes(k))
+      const callOk = (x) => (x.name === 'get_weather' && weatherOk(x.arguments)) || (x.name === 'get_time' && typeof x.arguments.city === 'string' && Object.keys(x.arguments).length === 1)
+      const fc = c.forced
+      check('chat tools (XML): forced call with a $ref enum, a nullable integer and a nullable string parameter is schema-valid', fc.calls.length === 1 && fc.calls[0].name === 'get_weather' && weatherOk(fc.calls[0].arguments) && fc.text === '' && fc.finish === 'tool_calls', JSON.stringify(fc.calls))
+      const rc = c.required
+      check("chat tools (XML): toolChoice 'required' opens with a call, maxToolCalls 2 holds, every call valid", rc.firstTokenIsCall && rc.calls.length >= 1 && rc.calls.length <= 2 && rc.calls.every(callOk), `${JSON.stringify(rc.calls)} text ${JSON.stringify(rc.text.slice(0, 60))}`)
+      check('chat tools (XML): one result per call given back extends the cache and the model answers', c.back !== null && c.back.reused === true && (c.back.text.trim().length > 0 || c.back.calls > 0), JSON.stringify(c.back))
     } else console.log('  [skip] chat checks: no tokenizer.json staged beside the model')
     for (const x of t.extra) {
       // a packing with its own committed manifest (models/<name>-<packing>-gguf, used by the demo page)
