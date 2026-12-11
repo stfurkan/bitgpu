@@ -208,7 +208,8 @@ The npm Trusted Publisher entry is tied to this repo, the file name `release.yml
 `npm-release` environment - renaming any of them breaks publishing.
 
 The WGSL kernels live in `shaders/` and are inlined into the bundle at build time (no runtime
-`fetch`). `scripts/gen-shaders.ts` does the inlining. It also generates the two families that
+`fetch`). `scripts/gen-shaders.ts` does the inlining, with comments, trailing spaces and blank
+lines removed from the bundled strings (the comments stay in `shaders/`). It also generates the two families that
 differ from a base kernel only in a storage type - the f16 K/V cache (`_kv16`) and f16 decode
 activations (`_af16`) - by re-pointing the base's `alias kv_t = f32;` / `alias act_t = f32;`
 line; the generated WGSL is written to `shaders/.generated/` for reading, and

@@ -210,7 +210,9 @@ on first load the engine times a few thread layouts of it on the model's own mat
 keeps the fastest for this GPU and browser in IndexedDB (`tune: false` skips that). Every
 layout computes the same values bit for bit, so tuning never changes a token. That first load
 on a device takes about a second longer (2.7 s instead of 1.7 s for the 2B from disk: the
-timing, the self-check below, and compiling the candidate layouts); later loads do not.
+timing, the self-check below, and compiling the candidate layouts); later loads do not. Records
+written before 0.29 are not read (the 1-bit hybrid's fused projections are other matrices, so
+the key changed), so the first load after an upgrade times once more.
 
 The integer sums are exact. What differs from float decode is the int8 rounding of the
 activations, and it is measured, per model, against the float kernels on the same weights
