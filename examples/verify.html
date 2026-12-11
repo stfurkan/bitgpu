@@ -1071,20 +1071,29 @@
         log(`  ${preOk ? '[PASS]' : '[FAIL]'} pre-eviction f32+sinks vs known-good ids: ${nS}/32 (bit-exact)`);
         // The window's keys are rotated at read with the arithmetic of the RoPE at the cache
         // write, and its attention runs the default cache's forms: before an eviction its logits
-        // are the default f32 cache's, bit for bit - every row of a 150-token prompt prefilled as
-        // one segment, then decode steps past 128 positions (where the value sum splits into
-        // chunks). Same scores form as the default (a thread-per-row fallback there cost 0.28
+        // are the default f32 cache's, bit for bit - every row of a prefilled segment, then decode
+        // steps past 128 positions (where the value sum splits into chunks) on the cache a
+        // 150-token prompt leaves; the Safari gate prefills 150 rows of the 1.7B as one segment. Same scores form as the default (a thread-per-row fallback there cost 0.28
         // a quarter of its decode speed).
         {
           const P = []; while (P.length < 150) P.push(...ids);
           const p150 = P.slice(0, 150), sameBits = (x, y) => { const a = new Uint32Array(x.buffer, x.byteOffset, x.length), b = new Uint32Array(y.buffer, y.byteOffset, y.length); let d = 0; for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) d++; return a.length === b.length ? d : -1; };
-          const dP = sameBits(await eR.debugPrefill(p150), await engine.debugPrefill(p150));
-          let dS = 0;
-          for (let i = 0; i < 6; i++) dS += sameBits((await eR.debugStep(ids[i], 150 + i)).logits, (await engine.debugStep(ids[i], 150 + i)).logits);
+          // Every row of a 32-row segment (one submission; 150 rows of the 8B with their 150 x vocab
+          // logits in one submission ran into the hosted runner's GPU timeout), then the 150-token
+          // prompt through the real prefill of both engines and decode steps on the caches it left.
+          const p32 = p150.slice(0, 32);
+          const dP = sameBits(await eR.debugPrefill(p32), await engine.debugPrefill(p32));
+          eR.resetCache(); engine.resetCache();
+          const gR = (await eR.generate(p150, { maxTokens: 4 })).tokens, gD = (await engine.generate(p150, { maxTokens: 4 })).tokens;
+          const sameG = gR.length === gD.length && gR.every((t, i) => t === gD[i]);
+          // generate() leaves its last token out of the cache: the steps start by feeding it
+          const at = 150 + gR.length - 1, feed = [gR[gR.length - 1], ...ids];
+          let dS = sameG ? 0 : -1;
+          for (let i = 0; sameG && i < 6; i++) dS += sameBits((await eR.debugStep(feed[i], at + i)).logits, (await engine.debugStep(feed[i], at + i)).logits);
           engine.resetCache(); eR.resetCache();
           const bitsOk = dP === 0 && dS === 0;
           ok = ok && bitsOk;
-          log(`  ${bitsOk ? '[PASS]' : '[FAIL]'} pre-eviction f32+sinks logits == f32 logits bit for bit (150 prefilled rows: ${dP} differ; 6 decode steps: ${dS} differ)`);
+          log(`  ${bitsOk ? '[PASS]' : '[FAIL]'} pre-eviction f32+sinks logits == f32 logits bit for bit (32 prefilled rows: ${dP} differ; 6 decode steps after a 150-token prompt: ${dS} differ)`);
           const formOk = eR.attScores === engine.attScores;
           ok = ok && formOk;
           log(`  ${formOk ? '[PASS]' : '[FAIL]'} sinks decode attention form == default (${eR.attScores} vs ${engine.attScores})`);
