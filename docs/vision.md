@@ -125,9 +125,11 @@ memory for 64 rows at a time (the Q8_0 codes as f16 where the device has `shader
 engine asks for, the F16 values as f32; the bits are the same either way), and the attention
 runs in one pass per block of 64 rows, with no matrix of scores in memory.
 
-On an NVIDIA L4 (Chrome 159 on Linux, Vulkan; 0.28's kernels) the same tower takes 0.47 s for
-300 tokens, 1.1 s for 576, 1.7 s for 768 and 10.4 s for 2040 (11.4 s for the phone photo), the
-longest submission 0.68 s. The 9B / 27B tower takes 0.6 to 0.7 s and 1.6 s for 300 and 576 tokens there.
+On an NVIDIA L4 (Chrome 159 on Linux, Vulkan, no `shader-f16`, so `vit_lintq`) the same tower
+takes 0.27 s for 300 tokens, 0.44 s for 576, 0.66 s for 768 and 2.5 s for 2040 (3.1 s for the
+phone photo), the longest submission 0.63 s; with 0.28's kernels in the same session it took
+0.52, 1.15, 1.72 and 9.7 s (11.1 s). The 9B / 27B tower takes 0.35 s and 0.6 s for 300 and 576
+tokens there (0.28: 0.7 and 1.5 s).
 
 While it encodes, working memory is about seven times the patch rows (patches x width x 4
 bytes each) plus 16 MB of scratch for blocks of rows: about 90 MB for 576 tokens, about 290 MB
@@ -178,15 +180,17 @@ It is checked against two references that share no code with the kernels:
 
 All of the above holds in Chrome 159 on the Mac. Safari 27.2 on the same Mac encodes Chrome's
 bits (the 2B's tower at 300, 576 and 2,040 tokens, the 9B's at 300), so the numpy numbers hold
-there too. An NVIDIA L4 under Chrome's Vulkan backend gave the same numbers with 0.28's encoder
-kernels (on the L4 the 576-token picture's text follows llama.cpp for 336 of 342 characters); it
-has not been run with the present ones yet.
+there too. On an NVIDIA L4 under Chrome's Vulkan backend the checks pass as well: the rows match numpy
+at 2.5 and 1.3 parts in 100,000 (300 and 576 tokens), `vit_linear` and `vit_lintq` give the same
+bits, and the greedy text follows llama.cpp for 376 of 376 characters on the 300-token picture
+and 336 of 342 on the 576-token one, as with 0.28's kernels.
 
 The larger models were run with pictures on the L4, each through its committed manifest
 (`createVision(engine)` with no URL): Ternary-Bonsai-2 9B, Ternary-Bonsai-2 27B and Bonsai 27B.
-Their towers (with the `F16` layer) match numpy at 0.3 to 1.2 parts in 100,000; the greedy reply
-to a picture and a question is identical to llama.cpp's (a CPU build of commit f7c9e79, thinking
-off, 48 tokens) on all three (on Bonsai 27B with integer decode too, since 0.28); and the follow-up turn, the restored snapshot, the two-call
+Their towers (with the `F16` layer) match numpy at 0.2 to 0.9 parts in 100,000 with 0.29's
+kernels; the greedy reply to a picture and a question is identical to llama.cpp's (a CPU build,
+commit f7c9e79 for 0.27 and 758aae5 since, thinking off, 48 tokens) on all three (on Bonsai 27B
+with integer decode too, since 0.28); and the follow-up turn, the restored snapshot, the two-call
 prefill, a two-picture turn and a text-only prompt after a picture behave as on the 2B. State is checked on
 a synthetic model in CI (`npm run test:vision`) and on the 2B: a picture
 prompt prefilled in two calls (`reuseCache`) gives the tokens of the same prompt prefilled in

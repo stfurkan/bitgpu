@@ -428,7 +428,10 @@ state. A `reuseCache` turn is not guaranteed to equal a cold prefill on it. Sinc
 projections of one input are one weight, as on the other models: gate|up with the SwiGLU in one
 integer dispatch, q|k|v and in_qkv|z one dispatch each. That gives the same bits as running them
 one at a time (0.28) and 1014 dispatches per decode token instead of 1222 (M1, Chrome 159; the
-speed there, about 11 tok/s, is set by swapping the weights, not by the dispatches). Its quality
+speed there, about 11 tok/s, is set by swapping the weights, not by the dispatches). On an
+NVIDIA L4, three runs of each build in one session: integer decode 20.4 to 24.1 tok/s (median
+21.0) with 0.28 and 22.8 to 25.1 (median 23.2) with 0.29, a 512-token prefill 3.70 to 3.79 s
+and 3.58 to 3.62 s, the same tokens; float decode 12.9 and 13.0 tok/s. Its quality
 run is from an NVIDIA L4 (Chrome 159, Linux / Vulkan), same script and gates:
 
 | integer vs float decode, NVIDIA L4 | gate | Bonsai 27B |
@@ -721,6 +724,17 @@ same session; 0.28 -> 0.29):
 | `'f32'` + sinks | 75 -> 76 | 29.5 -> **28.6** | 32.5 -> **23.8 s** |
 | `'q8'`, no sinks | 71-73 | 44.5 | 22.7 s |
 | `'q8'` + sinks | 72 -> 73-74 | 35.5 -> **42-43** | 31.4 -> **24.8 s** |
+
+| NVIDIA L4, Chrome 159, tok/s (two runs) | decode, short prompt | decode after 4000 tokens | prefill, 4000 tokens |
+| --- | --- | --- | --- |
+| `'f32'`, no sinks | 283-307 | 129-130 | 3.6 s |
+| `'f32'` + sinks | 171-180 -> **273-296** | 98-104 -> **128-135** | 4.1 -> 4.1 s |
+| `'q8'`, no sinks | 283-308 | 181-190 | 4.0 s |
+| `'q8'` + sinks | 170-181 -> **284-306** | 108-112 -> **159-167** | 4.8 -> **4.3 s** |
+
+On NVIDIA a `'q8'` window has no fused scores-and-softmax form (the default cache's
+`attn1_flash`); it runs the four stages, which is the 12 % it keeps below plain `'q8'` at 4000
+tokens.
 
 Up to 0.28 sink mode decoded one batch at a time (about 3 ms a token in Chrome at a short
 context) and scored the keys with one thread per key row where the default cache uses
