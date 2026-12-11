@@ -642,8 +642,8 @@ It is slower. Same machine, default settings, each run after a five-minute cool-
 | Bonsai 1.7B, first token of a 12-token prompt | 0.55 s | 0.06 s |
 | Ternary-Bonsai-2 2B, greedy decode | 35 tok/s | 77 tok/s |
 | Ternary-Bonsai-2 2B, prefill of 512 tokens | 8.9 s (57 tok/s) | 2.1 s (246 tok/s) |
-| Ternary-Bonsai-2 2B, load from disk | 11-18 s | 2.3 s |
-| a 300-token picture, 2B tower | 2.8 s | 1.2 s |
+| Ternary-Bonsai-2 2B, load from disk | 10.5-18 s | 2.3 s |
+| a 300-token picture, 2B tower | 2.8 s ([untiled kernel](vision.md#cost)) | 1.2 s |
 
 Two measurements say where the time goes. A page learns that a small GPU job has finished
 100 ms after submitting it (99-101 ms, every time, with nothing else running; Chrome: 0.2 ms),
