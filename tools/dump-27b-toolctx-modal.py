@@ -2,7 +2,7 @@
 rambles: [tools system + user + gen prompt + '<tool_call>...<parameter=expression>\n8 + '].
 If transformers predicts '5' (or a digit) but our on-device generation produced '8 + 8 + 8...',
 the defect is in our generation flow (sampling/filter), not the forward. Returns ids + logits[-1].
-    modal run tools/dump-27b-toolctx-modal.py
+    modal run tools/dump-27b-toolctx-modal.py [--out ref27tool.npz]
 """
 import modal
 
@@ -47,9 +47,8 @@ def dump() -> bytes:
 
 
 @app.local_entrypoint()
-def main():
+def main(out: str = "ref27tool.npz"):
     data = dump.remote()
-    out = "/private/tmp/claude-501/-Users-sft-Desktop-bitgpu/a1d5f622-bd73-4f22-b0e0-21df010cd6e6/scratchpad/ref27tool.npz"
     with open(out, "wb") as f:
         f.write(data)
     print(f"wrote {len(data)} bytes -> {out}")

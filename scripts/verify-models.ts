@@ -12,6 +12,7 @@
 //  5. The numbers and sampling sets against the committed manifests (memoryPlan, the engine's
 //     own sizing arithmetic) and bitgpu/chat's sampling exports.
 //  6. `gen-presets.ts --check`: the committed file is exactly what the inputs give.
+//  7. No tracked file names a machine-local path (a scratch folder, a home directory).
 //
 // Run: npx tsx scripts/verify-models.ts
 import { spawnSync } from 'node:child_process'
@@ -140,6 +141,15 @@ console.log('gen-presets --check...')
 {
   const r = spawnSync(process.execPath, ['--import', 'tsx', join(root, 'scripts', 'gen-presets.ts'), '--check'], { encoding: 'utf8', cwd: root })
   check('src/models/presets.generated.ts is what the inputs give', r.status === 0, (r.stdout + r.stderr).trim().split('\n').pop() ?? '')
+}
+
+// ── 7. no machine-local path in a tracked file (a scratch folder, a home directory) ──
+console.log('tracked files...')
+{
+  const pat = ['/private/' + 'tmp', 'claude-' + '501', '/' + 'Users/']
+  const r = spawnSync('git', ['grep', '-n', '-I', '-F', ...pat.flatMap((x) => ['-e', x])], { encoding: 'utf8', cwd: root })
+  const hits = r.status === 0 ? r.stdout.trim().split('\n') : []
+  check('no tracked file names a machine-local path (git grep)', r.status === 1 && hits.length === 0, hits.slice(0, 3).join(' | ') || (r.status !== 1 ? `git grep status ${r.status}` : ''))
 }
 
 console.log(failures ? `\nMODELS: ${failures} FAILED` : '\nMODELS: PASS')
