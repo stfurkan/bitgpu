@@ -19,11 +19,15 @@ npm run test:models   # bitgpu/models: the preset table, preset() and the helper
                       # the engine's sizing code, and that the generated file is what its inputs give
 npm run test:webgpu   # checkWebGPU / checkModelFit: the limit rule against the engine's device request, the memory rule,
                       # every preset as `need`, checkWebGPU with a stubbed navigator (no WebGPU, no adapter, low limits)
+npm run test:errors   # errors are told apart by name across entries: the worker host and client, bitgpu/vision and
+                      # bitgpu/cache fed same-named errors of a class of their own (bitgpu/chat's in test:chat)
 npm run gen:presets   # regenerate bitgpu/models' table (below); -- --offline / --check / --verify-remote
 npm run check:publish # publint + are-the-types-wrong
 npm run check:bundle  # what each built entry may contain and import (no engine code in bitgpu/cache, no
                       # cache or preset code in bitgpu, ...): scripts/check-bundle.mjs, a table per dist file
-npm run test:demo     # drives examples/chat.html?dev in Chrome (needs two models' weights on disk)
+npm run test:demo     # drives examples/chat.html and examples/worker.html in Chrome against the local build, under the
+                      # Content-Security-Policy they are meant to run under (no 'unsafe-eval'), and checks the chat
+                      # page's calculator against the old eval-based one (needs two models' weights on disk)
 npm run test:firefox  # the installed Firefox (below); exits 77 (skipped) when there is none
 npm run test:webgpu:browser  # checkWebGPU / checkModelFit on the real adapter, in a page and a worker, and the engine's
                       # verdict on every committed manifest against checkModelFit's (no weights read); BROWSER=firefox|safari
@@ -240,8 +244,8 @@ A refresh moves the pins to the repos' current commits: run `--verify-remote` af
 
 Publishing runs through GitHub Actions with npm trusted publishing (OIDC + provenance, no token).
 After `npm run test:safari` passes locally (and `npm run test:27b` when the hybrid path changed): bump `version` in package.json
-and the version pinned in the URLs of `README.md`, `models/README.md`, `examples/chat.html` and
-`examples/worker.js`, run `npm run gen:presets -- --offline` (the presets name the manifests at
+and the version pinned in the URLs of `README.md`, `models/README.md`, `examples/chat.html`,
+`examples/worker.html` and `examples/worker.js`, run `npm run gen:presets -- --offline` (the presets name the manifests at
 the new tag; the release workflow refuses to publish if any of these files, or
 `src/models/presets.generated.ts`, names another version, or if `gen:presets -- --check` fails),
 commit, then

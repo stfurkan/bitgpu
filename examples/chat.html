@@ -159,18 +159,9 @@
 
   <div class="wrap">
     <div class="controls">
-      <select id="model">
-        <option value="bonsai-1.7b-gguf">Bonsai 1.7B · ~240 MB</option>
-        <option value="bonsai-4b-gguf">Bonsai 4B · ~570 MB</option>
-        <option value="bonsai-8b-gguf">Bonsai 8B · ~1.2 GB</option>
-        <option value="bonsai-27b-gguf">Bonsai 27B · hybrid · ~3.8 GB · 16 GB+</option>
-        <option value="ternary-bonsai-2-2b-ptq1_0-gguf">Ternary Bonsai 2 2B · ~430 MB</option>
-        <option value="ternary-bonsai-2-4b-ptq1_0-gguf">Ternary Bonsai 2 4B · ~950 MB</option>
-        <option value="ternary-bonsai-2-9b-ptq1_0-gguf">Ternary Bonsai 2 9B · ~2.0 GB · 16 GB+</option>
-        <option value="ternary-bonsai-2-27b-ptq1_0-gguf">Ternary Bonsai 2 27B · ~5.9 GB · 24 GB+</option>
-        <option value="ternary-bonsai-2.5-27b-ptq1_0-gguf">Ternary Bonsai 2.5 27B · ~6.0 GB · 24 GB+</option>
-      </select>
-      <button id="load" class="primary">Load model</button>
+      <!-- filled from bitgpu/models' presets when the page has loaded it -->
+      <select id="model"></select>
+      <button id="load" class="primary" disabled>Load model</button>
       <label class="chk"><input type="checkbox" id="jsonMode" /> JSON mode</label>
       <label class="chk" title="Let the model reason before it answers (Ternary Bonsai 2 models). Slower: the reasoning is generated first, capped at 1,500 tokens here."><input type="checkbox" id="thinkMode" disabled /> Thinking</label>
       <label class="chk" title="The model can call two tools that run inside this page: a calculator and a clock (nothing else - no web search). The call format is grammar-enforced, so it can never be malformed."><input type="checkbox" id="toolMode" /> Tools</label>
@@ -186,7 +177,7 @@
              "properties": { "name": { "type": "string" }, "population": { "type": "number" } } }
 }</textarea>
     </div>
-    <div id="status">idle - pick a model and press Load. The model runs on <b>your</b> GPU; nothing leaves this page.</div>
+    <div id="status">loading bitgpu...</div>
     <progress id="prog" value="0" max="1" hidden></progress>
     <div class="storage">
       <span id="usage"></span>
@@ -233,58 +224,71 @@
 
   <script type="module">
     // Pinned published package from a CDN: this single file runs on GitHub Pages, any static
-    // host, or saved locally.
-    // The manifests come from the same release tag as the package, so the two always match.
+    // host, or saved locally. The manifests (in bitgpu/models' presets) come from the same
+    // release tag as the package, so the two always match.
     const BITGPU = 'https://esm.sh/bitgpu@0.29.0';
     // ?dev runs the page against a checkout instead: the local build (npm run build) and the
     // manifests in ../models. Weights and tokenizers still come from the Hub.
     const DEV = new URLSearchParams(location.search).has('dev');
-    const ENTRY = DEV ? ['../dist/index.js', '../dist/chat.js'] : [BITGPU, `${BITGPU}/chat`];
-    // imported only when a picture is first sent: a text-only visit never loads it
-    const VISION_ENTRY = DEV ? '../dist/vision.js' : `${BITGPU}/vision`;
-    const REPO = DEV ? '../models' : `https://cdn.jsdelivr.net/gh/stfurkan/bitgpu@v${BITGPU.split('@').pop()}/models`;
-    const HF = (r) => `https://huggingface.co/onnx-community/${r}/resolve/main`;
-    const PRISM = (r) => `https://huggingface.co/prism-ml/${r}/resolve/main`;
-    // Weights are the PrismML GGUF files. The GGUF repos don't host tokenizer.json: the dense
-    // models' tokenizer files come from the matching onnx-community repos, the others' from
-    // PrismML's MLX and -unpacked repos (`tok` below).
-    const BONSAI2_TOK = PRISM('Ternary-Bonsai-2-4B-mlx-2bit');
-    const MODELS = {
-      'bonsai-1.7b-gguf': { data: `${PRISM('Bonsai-1.7B-gguf')}/Bonsai-1.7B-Q1_0.gguf`, tok: HF('Bonsai-1.7B-ONNX'), aux: 'Bonsai-1.7B-Q1_0.aux.bin' },
-      'bonsai-4b-gguf': { data: `${PRISM('Bonsai-4B-gguf')}/Bonsai-4B-Q1_0.gguf`, tok: HF('Bonsai-4B-ONNX'), aux: 'Bonsai-4B-Q1_0.aux.bin' },
-      'bonsai-8b-gguf': { data: `${PRISM('Bonsai-8B-gguf')}/Bonsai-8B-Q1_0.gguf`, tok: HF('Bonsai-8B-ONNX'), aux: 'Bonsai-8B-Q1_0.aux.bin' },
-      // Qwen3.5 hybrid 27B: committed manifest + aux like the others; weights stream from HF, tokenizer
-      // from the -unpacked repo (the GGUF repo ships none). ~3.8 GB - wants 16 GB+. `gen` is the model
-      // card's sampling for direct answers (temp 0.5 / top_p 0.85 / top_k 20, BONSAI_27B_SAMPLING's
-      // nonThinking in bitgpu/chat); the manifest's `sampling` is the GGUF header's thinking-mode set
-      // (temp 1 / top_p 0.95), and this page has no Thinking switch for the model.
-      'bonsai-27b-gguf': { data: `${PRISM('Bonsai-27B-gguf')}/Bonsai-27B-Q1_0.gguf`, tok: PRISM('Bonsai-27B-unpacked'), aux: 'Bonsai-27B-Q1_0.aux.bin', gen: { temperature: 0.5, topP: 0.85, topK: 20 }, vision: true },
-      // Ternary-Bonsai-2 (Qwen3.5 hybrid, ternary weights in a Hadamard-rotated basis). One
-      // tokenizer for all three, from the MLX repo of the 4B (the GGUF repos ship none).
-      // The PTQ1_0 packing: 17% fewer bytes to download than PQ2_0 for the same weights, at about
-      // 1 s (2B) to 2 s (4B) more load time each visit (the engine expands it while it streams).
-      // `bonsai2`: sampling comes from the model cards (BONSAI2_SAMPLING, one set per thinking
-      // mode) and the Thinking switch is available.
-      // `vision`: the model's repo has a vision file (its manifest names it), so pictures can be
-      // attached. Checked against llama.cpp on the 2B, and for a picture and a question each on
-      // the 9B, Ternary Bonsai 2 27B and Bonsai 27B (NVIDIA L4); the 4B shares the 2B's tower and
-      // is checked against a numpy reference only, the 2.5 27B has not been run with pictures.
-      'ternary-bonsai-2-2b-ptq1_0-gguf': { data: `${PRISM('Ternary-Bonsai-2-2B-gguf')}/Ternary-Bonsai-2-2B-PTQ1_0.gguf`, tok: BONSAI2_TOK, aux: 'Ternary-Bonsai-2-2B-PTQ1_0.aux.bin', bonsai2: true, vision: true },
-      'ternary-bonsai-2-4b-ptq1_0-gguf': { data: `${PRISM('Ternary-Bonsai-2-4B-gguf')}/Ternary-Bonsai-2-4B-PTQ1_0.gguf`, tok: BONSAI2_TOK, aux: 'Ternary-Bonsai-2-4B-PTQ1_0.aux.bin', bonsai2: true, vision: true },
-      'ternary-bonsai-2-9b-ptq1_0-gguf': { data: `${PRISM('Ternary-Bonsai-2-9B-gguf')}/Ternary-Bonsai-2-9B-PTQ1_0.gguf`, tok: BONSAI2_TOK, aux: 'Ternary-Bonsai-2-9B-PTQ1_0.aux.bin', bonsai2: true, vision: true },
-      // The 27B members (Qwen3.8-27B base, Hadamard block 1024). Run on an NVIDIA T4 and an L4
-      // (greedy decode == llama.cpp, integer and float), not yet on Apple silicon. About 6.7 GB
-      // of GPU memory for the weights.
-      // Their own tokenizer files (seven more added tokens than the smaller models) and their
-      // own card sampling (`sampling`, per thinking mode; the two cards differ in min_p).
-      'ternary-bonsai-2-27b-ptq1_0-gguf': { data: `${PRISM('Ternary-Bonsai-2-27B-gguf')}/Ternary-Bonsai-2-27B-PTQ1_0.gguf`, tok: PRISM('Ternary-Bonsai-2-27B-mlx-2bit'), aux: 'Ternary-Bonsai-2-27B-PTQ1_0.aux.bin', bonsai2: true, vision: true,
-        sampling: { thinking: { temperature: 1, topP: 0.95, topK: 20, minP: 0.05 }, nonThinking: { temperature: 0.7, topP: 0.8, topK: 20, presencePenalty: 1.5, penaltyLastN: 64 } } },
-      'ternary-bonsai-2.5-27b-ptq1_0-gguf': { data: `${PRISM('Ternary-Bonsai-2.5-27B-GGUF')}/Ternary-Bonsai-2.5-27B-PTQ1_0.gguf`, tok: PRISM('Ternary-Bonsai-2.5-27B-mlx-2bit'), aux: 'Ternary-Bonsai-2.5-27B-PTQ1_0.aux.bin', bonsai2: true, vision: true,
-        sampling: { thinking: { temperature: 1, topP: 0.95, topK: 20 }, nonThinking: { temperature: 0.7, topP: 0.8, topK: 20, presencePenalty: 1.5, penaltyLastN: 64 } } },
-    };
+    const entry = (name) => (DEV ? `../dist/${name ?? 'index'}.js` : name ? `${BITGPU}/${name}` : BITGPU);
     const $ = (id) => document.getElementById(id);
-    const status = (html) => { $('status').innerHTML = html; };
-    const escHtml = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    // The status line is built from text nodes: a part is a string, ['b', text] (bold) or
+    // [class, text] (a span), so nothing from the adapter, a model or an error is read as HTML.
+    const status = (...parts) => $('status').replaceChildren(...parts.map((p) => {
+      if (typeof p === 'string') return p;
+      const el = document.createElement(p[0] === 'b' ? 'b' : 'span');
+      if (p[0] !== 'b') el.className = p[0];
+      el.textContent = String(p[1]);
+      return el;
+    }));
+
+    // ── the package: bitgpu (checkWebGPU, createEngine), bitgpu/models (the presets: URLs, sizes,
+    // memory guides, sampling) and bitgpu/cache now; bitgpu/chat when a model is loaded;
+    // bitgpu/vision when a picture is first sent ──
+    let core, models, cache, gpu;
+    try {
+      let cacheEntry;
+      [core, models, cacheEntry] = await Promise.all([import(entry()), import(entry('models')), import(entry('cache'))]);
+      // Model files are kept in the origin's storage (OPFS, else Cache Storage), in a namespace
+      // of their own; the first visit streams them from the network and stores them as they go.
+      cache = await cacheEntry.openModelCache({ namespace: 'demo' });
+      gpu = await core.checkWebGPU();
+    } catch (e) {
+      status(['err', `could not load bitgpu: ${e?.message ?? e}`]);
+      throw e;
+    }
+    // Pages before this one kept the files in the Cache Storage cache 'bitgpu-models-v1', under
+    // URLs this page no longer asks for (the presets pin each Hub file to a commit): remove it.
+    globalThis.caches?.delete('bitgpu-models-v1').catch(() => {});
+    // ?dev: the manifests and aux files of this checkout instead of the release tag's
+    const local = (u) => (DEV ? new URL(u.replace(/^https:\/\/cdn\.jsdelivr\.net\/gh\/stfurkan\/bitgpu@v[^/]+\/models\//, '../models/'), location.href).href : u);
+    const engineUrls = (p) => {
+      const o = models.engineOptions(p);
+      return { manifestUrl: local(o.manifestUrl), auxUrl: local(o.auxUrl), dataUrl: o.dataUrl };
+    };
+
+    // ── the model list: every preset in its default packing (PTQ1_0 for the ternary 2B, 4B and
+    // 9B: 17% fewer bytes to download than PQ2_0 for the same weights, at about 1 s (2B) to 2 s
+    // (4B) more load time each visit). Its size and memory guide come from the preset, and the
+    // adapter's buffer limits are checked against it before anything is downloaded.
+    // Pictures: the Ternary Bonsai 2 models and Bonsai 27B have a vision file. Checked against
+    // llama.cpp on the 2B, and for a picture and a question each on the 9B, Ternary Bonsai 2 27B
+    // and Bonsai 27B (NVIDIA L4); the 4B shares the 2B's tower and is checked against a numpy
+    // reference only, the 2.5 27B has not been run with pictures. The 27B ternary models ran on
+    // an NVIDIA T4 and an L4 (greedy decode == llama.cpp), not yet on Apple silicon. ──
+    const MODELS = models.MODELS;
+    const size = (b) => (b >= 1e9 ? `~${(b / 1e9).toFixed(1)} GB` : `~${Math.round(b / 1e7) * 10} MB`);
+    const fitOf = (p) => core.checkModelFit(gpu, p);
+    for (const p of Object.values(MODELS)) {
+      const fit = fitOf(p).fits;
+      const label = [p.name, p.family === 'hybrid' && p.weights === '1-bit' ? 'hybrid' : null, size(p.downloadBytes), p.memoryGuide, fit === 'no' ? 'too large for this GPU' : null];
+      $('model').add(new Option(label.filter(Boolean).join(' · '), p.id));
+    }
+    if (!gpu.available) {
+      status(['err', gpu.reason === 'insecure-context'
+        ? 'WebGPU needs a secure context: open this page over https (or on localhost).'
+        : 'WebGPU is not available here. Try Chrome or Edge on desktop, or Safari 26+.']);
+    } else status('idle - pick a model and press Load. The model runs on ', ['b', 'your'], ' GPU; nothing leaves this page.');
 
     // ── theme: LIGHT by default (deliberate, not OS-inferred); the toggle flips to dark and the
     // choice is persisted across visits ──
@@ -296,37 +300,24 @@
       applyTheme(next);
     };
 
-    // ── model cache: Cache Storage via bitgpu's fetch overrides, so "downloaded once" is real ──
-    const CACHE = 'bitgpu-models-v1';
-    async function cachedResponse(url) {
-      const c = await caches.open(CACHE);
-      const hit = await c.match(url);
-      if (hit) return hit;
-      const res = await fetch(url);
-      if (!res.ok) throw new Error(`fetch ${url} failed: HTTP ${res.status}`);
-      c.put(url, res.clone()).catch(() => {}); // streams to cache alongside consumption; quota errors are non-fatal
-      return res;
-    }
-    const fetchJson = async (u) => (await cachedResponse(u)).json();
-    const fetchArrayBuffer = async (u) => (await cachedResponse(u)).arrayBuffer();
-    const fetchStream = async (u) => (await cachedResponse(u)).body;
+    // ── model cache (bitgpu/cache): its four read functions stand in for the engine's, the chat
+    // layer's and the vision encoder's fetches, so "downloaded once" is real ──
     async function refreshStorage() {
       try {
-        const est = await navigator.storage.estimate();
+        const est = await cache.estimate();
         const fmt = (b) => { const mb = b / 1048576; return mb >= 1024 ? (mb / 1024).toFixed(1) + ' GB' : mb.toFixed(0) + ' MB'; };
-        const has = (await (await caches.open(CACHE)).keys()).length > 0;
-        const persisted = (await navigator.storage.persisted?.()) ?? false;
+        const has = est.cached > 0;
         $('usage').textContent = has
-          ? `~${fmt(est.usage ?? 0)} of models cached${est.quota ? ` (of ~${fmt(est.quota)} available)` : ''}${persisted ? ' · persistent' : ''}`
-          : 'no models downloaded yet';
+          ? `~${fmt(est.cached)} of models cached${est.quota ? ` (of ~${fmt(est.quota)} available)` : ''}${est.persisted ? ' · persistent' : ''}`
+          : cache.backend === 'none' ? 'this browser keeps no model files here (private window?): every load downloads' : 'no models downloaded yet';
         $('wipe').hidden = !has;
       } catch { $('usage').textContent = ''; }
     }
     $('wipe').onclick = async () => {
-      await caches.delete(CACHE);
+      await cache.clear();
       await refreshStorage();
       await markCached();
-      status(`downloaded models removed - the next load streams from the network again.${engine ? ' The model that is loaded stays in memory until you switch or close the page.' : ''}`);
+      status(`downloaded models removed - the next load streams from the network again.${chat ? ' The model that is loaded stays in memory until you switch or close the page.' : ''}`);
     };
     refreshStorage();
 
@@ -351,25 +342,36 @@
       chat.save().then((snap) => snap && idbOp('readwrite', (s) => s.put({ snap, msgs }, sessKey))).catch(() => {});
     };
     // The browser can take the GPU away (memory pressure, a driver reset, a job that ran too long).
-    // Nothing submitted after that ever completes, so say so and stop accepting input instead of
-    // showing a raw WebGPU error or hanging on an empty reply. Safari tears its GPU process down
-    // right after raising the loss, so the event can go missing there: the two WebKit error texts
-    // below are what a pending call rejects with in that case, and count as the same thing.
+    // createRecoverableChat (bitgpu/chat) then loads the model again - from the cache, so nothing
+    // downloads twice - and the conversation goes on: a reply that had not started is retried, one
+    // that had is cut, and the next message works. Errors are told apart by name, which holds
+    // whether or not the CDN gives each entry its own copy of the error classes.
+    // Past MAX_RECOVERIES losses in a row, or when the loss cannot be told from a WebGPU error
+    // (Safari tears its GPU process down right after raising the loss, so the event can go
+    // missing there: the two WebKit error texts below are what a pending call rejects with in
+    // that case), the page says so and stops accepting input instead of showing a raw WebGPU
+    // error or hanging on an empty reply.
+    const MAX_RECOVERIES = 3;
     const GPU_LOST_ERR = /popErrorScope failed|map async was not successful|device (is|was) lost/i;
+    const isLost = (e) => e?.name === 'DeviceLostError';
     let deviceLost = false; // set once; the load handler and Clear check it so nothing re-enables the page
     const gpuLost = () => {
       deviceLost = true;
       abort?.abort();
-      chat = null; engine = null; loadedKey = null; loading = false;
+      const old = chat;
+      chat = null; loadedKey = null; loading = false;
+      try { old?.dispose(); } catch { /* already gone */ }
       setReady(false);
       $('load').disabled = true; $('model').disabled = true;
       $('prog').hidden = true;
-      status('<span class="err">The browser took the GPU away from this page, so the model stopped. Reload the page to continue.</span>');
+      status(['err', 'The browser took the GPU away from this page, so the model stopped. Reload the page to continue.']);
     };
     const dropSession = () => { if (sessKey) idbOp('readwrite', (s) => s.delete(sessKey)).catch(() => {}); };
 
     // ── load ──
-    let engine = null, chat = null, busy = false, abort = null, bonsai2Sampling = null;
+    // chat: a Chat from createRecoverableChat; chat.engine is the engine under it now.
+    // parts: that engine and its vision encoder (made when the first picture is sent).
+    let chat = null, parts = null, busy = false, abort = null;
     let loadedKey = null; // the model in memory
     let loading = false;
     let turn = null; //      the reply being generated, as a promise that never rejects
@@ -378,7 +380,7 @@
     // picked at any time; loading it unloads the current one first.
     const syncLoad = () => {
       const same = loadedKey !== null && $('model').value === loadedKey;
-      $('load').disabled = loading || deviceLost || same;
+      $('load').disabled = loading || deviceLost || !gpu.available || same;
       $('load').textContent = loadedKey === null ? 'Load model' : same ? 'Loaded' : 'Switch model';
       $('model').disabled = loading || deviceLost;
     };
@@ -388,80 +390,88 @@
     async function unload() {
       if (busy) { abort?.abort(); await turn; }
       setReady(false);
-      const old = engine;
-      chat = null; engine = null; loadedKey = null; sessKey = null;
+      const old = chat;
+      chat = null; parts = null; loadedKey = null; sessKey = null;
       messages.length = 0;
       $('log').replaceChildren();
       $('thinkMode').checked = false; $('thinkMode').disabled = true;
       $('attach').hidden = true; setAttachment(null);
-      try { vision?.dispose(); } catch { /* already gone */ }
-      vision = null;
-      try { old?.dispose(); } catch { /* already gone */ }
+      try { old?.dispose(); } catch { /* already gone */ } // the engine, its vision encoder and their GPU memory
     }
     $('model').onchange = syncLoad;
 
     async function markCached() {
-      const c = await caches.open(CACHE);
       for (const opt of $('model').options) {
-        const m = MODELS[opt.value];
-        const hit = await c.match(m.data);
+        const hit = await cache.has(MODELS[opt.value].urls.data).catch(() => false);
         const base = opt.textContent.replace(/ · downloaded$/, '');
         opt.textContent = hit ? `${base} · downloaded` : base;
       }
     }
     markCached();
+    syncLoad();
 
     $('load').onclick = async () => {
-      const key = $('model').value, m = MODELS[key];
+      const key = $('model').value, p = MODELS[key];
       if (loading || deviceLost || key === loadedKey) return;
+      const fit = fitOf(p);
+      if (fit.fits === 'no') { status(['err', `${p.name} does not fit this GPU: ${fit.reason}`]); return; }
       loading = true; syncLoad();
-      if (engine) await unload();
-      let made = null; // an engine created by this attempt, released if the attempt fails
+      if (chat) await unload();
       // Ask for durable storage so the browser will not silently evict multi-GB model weights
       // under storage pressure (best-effort; browsers may grant automatically or prompt).
       navigator.storage?.persist?.().catch(() => {});
+      let made = null; // the chat made by this attempt, released if the attempt fails
       try {
         status('loading bitgpu...');
-        const [{ createEngine, WebGPUUnavailableError }, { createChat, BONSAI2_SAMPLING }] = await Promise.all(ENTRY.map((u) => import(u)));
-        bonsai2Sampling = BONSAI2_SAMPLING;
-        status(`loading <b>${key}</b> - first time streams from the Hugging Face Hub, afterwards it comes from your browser's cache...`);
-        $('prog').hidden = false;
-        try {
-          made = engine = await createEngine({
-            manifestUrl: `${REPO}/${key}/manifest.json`,
-            auxUrl: `${REPO}/${key}/${m.aux}`,
-            dataUrl: m.data,
+        const { createChat, createRecoverableChat } = await import(entry('chat'));
+        status('loading ', ['b', p.name], ` - the first time it streams from the Hugging Face Hub (${size(p.downloadBytes)}), afterwards from this browser's storage...`);
+        $('prog').value = 0; $('prog').hidden = false;
+        // one engine + chat; called again by createRecoverableChat after a device loss
+        const create = async () => {
+          const engine = await core.createEngine({
+            ...engineUrls(p),
+            ...cache.fetchers,
             // q8 KV: quarter-of-f32 cache memory on ANY adapter (no shader-f16 needed), which
             // pays for the 4096-token window and keeps session snapshots small.
             kvCache: 'q8',
             // activation: the engine's default, integer decode on every model.
             maxSeqLen: 4096,
-            fetchJson, fetchArrayBuffer, fetchStream,
-            onProgress: (p) => { if (p.total) $('prog').value = p.loaded / p.total; },
-            onDeviceLost: () => gpuLost(),
+            onProgress: (q) => { if (q.total) $('prog').value = q.loaded / q.total; },
+          });
+          try {
+            const c = await createChat(engine, { ...models.chatOptions(p), ...cache.fetchers });
+            const own = { engine, vision: null };
+            parts = own;
+            return { engine, chat: c, dispose: () => { try { own.vision?.dispose(); } catch { /* lost */ } engine.dispose(); } };
+          } catch (e) { engine.dispose(); throw e; }
+        };
+        try {
+          made = chat = await createRecoverableChat({
+            create,
+            maxRecoveries: MAX_RECOVERIES,
+            onRecover: ({ info }) => {
+              if (chat !== made) return; // a chat this page has let go of
+              status(['ok', 'GPU reset'], ` - the browser took the GPU away (${info.reason}); ${p.name} was loaded again from this browser's storage. The conversation goes on (the next turn reads it again).`);
+            },
           });
         } catch (e) {
-          if (e instanceof WebGPUUnavailableError) {
-            status('<span class="err">WebGPU is not available here. Try Chrome or Edge on desktop, or Safari 26+.</span>');
+          if (e?.name === 'WebGPUUnavailableError') {
+            status(['err', 'WebGPU is not available here. Try Chrome or Edge on desktop, or Safari 26+.']);
             $('prog').hidden = true;
             loading = false; syncLoad();
             return;
           }
           throw e;
         }
-        chat = await createChat(engine, {
-          tokenizerJsonUrl: `${m.tok}/tokenizer.json`,
-          tokenizerConfigUrl: `${m.tok}/tokenizer_config.json`,
-          fetchJson,
-        });
         if (deviceLost) return; // lost while the tokenizer loaded: keep the reload notice
-        $('thinkMode').disabled = !m.bonsai2;
-        $('attach').hidden = !m.vision;
+        $('thinkMode').disabled = p.weights !== 'ternary';
+        $('attach').hidden = !p.vision;
         $('prog').hidden = true;
-        const cap = engine.capabilities;
-        status(`<span class="ok">ready</span> - ${key} on ${cap.adapter.vendor ?? 'your GPU'} (${cap.useSubgroups ? 'subgroups' : 'fallback'} path, ${cap.activation} decode, kv ${cap.kvCache}, window ${cap.maxSeqLen} tokens)`);
-        // restore the previous session for this model, KV cache included - no re-prefill
-        sessKey = `${key}:${cap.kvCache}`;
+        const cap = chat.engine.capabilities;
+        status(['ok', 'ready'], ` - ${p.name} on ${cap.adapter.vendor || 'your GPU'} (${cap.useSubgroups ? 'subgroups' : 'fallback'} path, ${cap.activation} decode, kv ${cap.kvCache}, window ${cap.maxSeqLen} tokens)`);
+        // restore the previous session for this model, KV cache included - no re-prefill. The key
+        // is the manifest's directory, as in earlier versions of this page.
+        sessKey = `${p.urls.manifest.split('/').at(-2)}:${cap.kvCache}`;
         try {
           const sess = await idbOp('readonly', (s) => s.get(sessKey));
           if (sess?.snap && sess.msgs?.length) {
@@ -474,13 +484,10 @@
               else if (m.role === 'assistant') { pendingCalls = [...(m.tool_calls ?? [])]; if (m.content) { const b = bubble('assistant', ''); b.classList.add('md'); setMd(b, m.content); } }
               else if (m.role === 'tool') {
                 const call = pendingCalls.shift();
-                const tb = bubble('toolcall', '');
-                tb.innerHTML = '⚙ <b></b> → ';
-                tb.querySelector('b').textContent = call ? `${call.name}(${JSON.stringify(call.arguments)})` : 'tool';
-                tb.appendChild(document.createTextNode(m.content));
+                toolBubble(call ? `${call.name}(${JSON.stringify(call.arguments)})` : 'tool', m.content);
               }
             }
-            status(`<span class="ok">session restored</span> - ${key} picks up where you left off: the model's memory came back from IndexedDB, the next turn just appends (no re-prefill).`);
+            status(['ok', 'session restored'], ` - ${p.name} picks up where you left off: the model's memory came back from IndexedDB, the next turn just appends (no re-prefill).`);
           }
         } catch { if (!deviceLost) dropSession(); } // stale/mismatched snapshot (e.g. new engine version): start fresh
         if (deviceLost) return; // lost during restore: the saved session is fine, keep it for the reload
@@ -489,11 +496,11 @@
         setPlaceholder(); $('prompt').focus();
         markCached(); refreshStorage();
       } catch (e) {
-        if (deviceLost || GPU_LOST_ERR.test(e?.message ?? String(e))) { gpuLost(); return; }
+        if (deviceLost || isLost(e) || GPU_LOST_ERR.test(e?.message ?? String(e))) { gpuLost(); return; }
         $('prog').hidden = true;
-        chat = null; engine = null; sessKey = null;
+        chat = null; parts = null; sessKey = null;
         try { made?.dispose(); } catch { /* never came up */ }
-        status(`<span class="err">load failed: ${escHtml(e?.message ?? e)}</span>`);
+        status(['err', `load failed: ${e?.message ?? e}`]);
       }
       loading = false; syncLoad();
     };
@@ -514,19 +521,81 @@
     ];
     function runDemoTool(call) {
       if (call.name === 'get_time') return new Date().toString();
-      if (call.name === 'calculate') {
-        let ex = String(call.arguments.expression ?? '').replace(/,/g, '').trim();
-        if (!ex || ex.length > 200) return 'error: give one arithmetic expression of at most 200 characters';
-        // accept the common "X% of Y" phrasing, then require pure arithmetic
-        ex = ex.replace(/([\d.]+)\s*%\s*(?:of\s*)?/gi, '($1/100)*').replace(/\*\s*$/, '');
-        if (!/^[\d\s+\-*/().]+$/.test(ex)) return 'error: only numbers, + - * / and parentheses are allowed';
-        try {
-          const v = Function(`"use strict"; return (${ex})`)();
-          return Number.isFinite(v) ? String(v) : 'error: not a finite number';
-        } catch { return 'error: could not evaluate the expression'; }
-      }
+      if (call.name === 'calculate') return calculate(call.arguments.expression);
       return `error: unknown tool ${call.name}`;
     }
+    // ── calculator ── (scripts/verify-demo.mjs reads this function out of the page and tests it)
+    // Arithmetic is parsed here, not handed to the JavaScript engine (no eval or Function), so
+    // the page runs under a Content-Security-Policy without 'unsafe-eval'. It reads the text as
+    // JavaScript would: numbers like 12, 1.5, .5 and 5., unary + and -, ** (right to left, and
+    // not right after a unary minus), * and /, + and -, parentheses.
+    function calculate(expression) {
+      let ex = String(expression ?? '').replace(/,/g, '').trim();
+      if (!ex || ex.length > 200) return 'error: give one arithmetic expression of at most 200 characters';
+      // accept the common "X% of Y" phrasing, then require pure arithmetic
+      ex = ex.replace(/([\d.]+)\s*%\s*(?:of\s*)?/gi, '($1/100)*').replace(/\*\s*$/, '');
+      if (!/^[\d\s+\-*/().]+$/.test(ex)) return 'error: only numbers, + - * / and parentheses are allowed';
+      const tokens = [];
+      const word = /\s*(\d+\.?\d*|\.\d+|\*\*|\+\+|--|[-+*/()])\s*/y;
+      while (word.lastIndex < ex.length) {
+        const m = word.exec(ex);
+        if (!m) return 'error: could not evaluate the expression';
+        tokens.push(m[1]);
+      }
+      let at = 0, depth = 0;
+      const bad = () => { throw new SyntaxError('not arithmetic'); };
+      const deeper = () => { if (++depth > 64) bad(); };
+      const sum = () => {
+        let v = product();
+        while (tokens[at] === '+' || tokens[at] === '-') v = tokens[at++] === '+' ? v + product() : v - product();
+        return v;
+      };
+      const product = () => {
+        let v = power();
+        while (tokens[at] === '*' || tokens[at] === '/') v = tokens[at++] === '*' ? v * power() : v / power();
+        return v;
+      };
+      const signed = () => { // a unary + or - and what it applies to
+        if (tokens[at] !== '+' && tokens[at] !== '-') return atom();
+        const minus = tokens[at++] === '-';
+        deeper();
+        const v = signed();
+        depth--;
+        return minus ? -v : +v;
+      };
+      const power = () => {
+        if (tokens[at] === '+' || tokens[at] === '-') {
+          const v = signed();
+          if (tokens[at] === '**') bad(); // -2 ** 2 is not arithmetic in JavaScript either
+          return v;
+        }
+        const base = atom();
+        if (tokens[at] !== '**') return base;
+        at++;
+        deeper();
+        const v = base ** power();
+        depth--;
+        return v;
+      };
+      const atom = () => {
+        const t = tokens[at++];
+        if (t === '(') {
+          deeper();
+          const v = sum();
+          if (tokens[at++] !== ')') bad();
+          depth--;
+          return v;
+        }
+        if (t === undefined || !/^[\d.]/.test(t)) bad();
+        return Number(t);
+      };
+      try {
+        const v = sum();
+        if (at !== tokens.length) bad();
+        return Number.isFinite(v) ? String(v) : 'error: not a finite number';
+      } catch { return 'error: could not evaluate the expression'; }
+    }
+    // ── end calculator ──
 
     // ── chat ──
     const setPlaceholder = () => {
@@ -618,7 +687,7 @@
     // first time a picture is sent, never before. A sent picture is kept in the conversation as
     // its encoded rows plus a small thumbnail, so a restored session needs no encoder at all
     // until another picture is attached.
-    let vision = null, attached = null; // attached: { blob, url }
+    let attached = null; // attached: { blob, url }
     const PIC_TOKENS = 576; // cap per picture (a 768 x 768 picture's worth): about 3 s on an M1
     const setAttachment = (blob) => {
       if (attached) URL.revokeObjectURL(attached.url);
@@ -637,20 +706,21 @@
     foot.addEventListener('dragleave', () => foot.classList.remove('drop'));
     foot.addEventListener('drop', (ev) => { foot.classList.remove('drop'); const f = [...(ev.dataTransfer?.files ?? [])].find((x) => x.type.startsWith('image/')); if (f) { ev.preventDefault(); offerPicture(f); } });
     async function ensureVision() {
-      if (vision) return vision;
-      const { createVision } = await import(VISION_ENTRY);
-      let total = 0;
-      status('loading the vision encoder - a one-time download, cached like the model...');
+      const own = parts; // the engine in use now (a device loss replaces it, and its encoder with it)
+      if (own.vision) return own.vision;
+      const { createVision } = await import(entry('vision'));
+      status('loading the vision encoder - a one-time download, kept like the model...');
       $('prog').value = 0; $('prog').hidden = false;
       try {
-        vision = await createVision(engine, {
+        own.vision = await createVision(own.engine, {
           maxTokens: PIC_TOKENS,
-          fetchStream: async (u) => { const res = await cachedResponse(u); total = Number(res.headers.get('content-length')) || 0; return res.body; },
-          onProgress: (loaded) => { if (total) $('prog').value = loaded / total; },
+          mmprojUrl: models.visionOptions(MODELS[loadedKey]).mmprojUrl,
+          fetchStream: cache.fetchStream,
+          onProgress: (loaded, total) => { if (total) $('prog').value = loaded / total; },
         });
       } finally { $('prog').hidden = true; }
       refreshStorage();
-      return vision;
+      return own.vision;
     }
     // a thumbnail small enough to keep with the saved session
     async function thumbnail(blob) {
@@ -677,6 +747,13 @@
       $('log').appendChild(d);
       d.scrollIntoView({ block: 'end', behavior: 'smooth' });
       return d;
+    };
+    // a tool call and its result, as text
+    const toolBubble = (call, result) => {
+      const tb = bubble('toolcall', '⚙ ');
+      tb.appendChild(document.createElement('b')).textContent = call;
+      tb.append(' → ', result);
+      return tb;
     };
 
     $('clear').onclick = async () => {
@@ -725,7 +802,7 @@
           const enc = await v.encode(pic, { signal: abort.signal });
           messages[base].content[0].image = { rows: enc.rows, grid: enc.grid };
           picNote = ` · picture ${enc.tokens} tokens, ${(enc.ms / 1000).toFixed(1)} s`;
-          status(`<span class="ok">ready</span> - picture read as ${enc.tokens} tokens (${enc.width}×${enc.height})`);
+          status(['ok', 'ready'], ` - picture read as ${enc.tokens} tokens (${enc.width}×${enc.height})`);
         }
         const json = $('jsonMode').checked;
         const toolsOn = $('toolMode').checked;
@@ -738,15 +815,15 @@
             catch { throw new Error('the schema box does not contain valid JSON'); }
           } else format = 'json';
         }
-        // per-model sampling: models with a `gen` override (the 27B) use it; the rest keep the default.
-        // minP prunes candidates below 5% of the top token's probability - without it, a bare "hello"
-        // (no language anchor) can sample a Spanish/Russian opening from the top-K tail, and the first
-        // token locks the reply's language.
+        // per-model sampling: the model card's sets for direct answers and for thinking, from the
+        // preset (the Ternary Bonsai 2 models, and Bonsai 27B for direct answers); the dense models
+        // keep this page's set. Its minP prunes candidates below 5% of the top token's probability -
+        // without it, a bare "hello" (no language anchor) can sample a Spanish/Russian opening from
+        // the top-K tail, and the first token locks the reply's language.
         const model = MODELS[loadedKey]; // the model in memory, not the selection (which may be the next one)
         // Thinking (Ternary Bonsai 2): off for JSON mode (a think block cannot be valid JSON)
-        const think = !!model?.bonsai2 && $('thinkMode').checked && !json;
-        const gen = model?.bonsai2 ? (think ? (model.sampling ?? bonsai2Sampling).thinking : (model.sampling ?? bonsai2Sampling).nonThinking)
-          : (model?.gen ?? { temperature: 0.5, topK: 20, minP: 0.05, repetitionPenalty: 1.1 });
+        const think = model?.weights === 'ternary' && $('thinkMode').checked && !json;
+        const gen = (think ? model.sampling.thinking : model?.sampling.nonThinking) ?? { temperature: 0.5, topK: 20, minP: 0.05, repetitionPenalty: 1.1 };
         let thinkEl = null, thinkRaw = '';
         const sendOnce = () => chat.send(messages, {
           ...gen,
@@ -779,7 +856,7 @@
           onOverflow: () => {
             // conversation outgrew the KV window: keep the latest turns that fit
             let msgs = messages.slice();
-            while (msgs.length > 1 && chat.countTokens(msgs) > engine.capabilities.maxSeqLen - 256) msgs = msgs.slice(2);
+            while (msgs.length > 1 && chat.countTokens(msgs) > chat.engine.capabilities.maxSeqLen - 256) msgs = msgs.slice(2);
             return msgs;
           },
         });
@@ -794,10 +871,7 @@
           messages.push({ role: 'assistant', content: r.text, tool_calls: r.toolCalls });
           for (const call of r.toolCalls) {
             const result = runDemoTool(call);
-            const tb = bubble('toolcall', '');
-            tb.innerHTML = `⚙ <b></b> → `;
-            tb.querySelector('b').textContent = `${call.name}(${JSON.stringify(call.arguments)})`;
-            tb.appendChild(document.createTextNode(result));
+            toolBubble(`${call.name}(${JSON.stringify(call.arguments)})`, result);
             messages.push({ role: 'tool', content: result });
           }
           calls++;
@@ -829,10 +903,13 @@
         }
       } catch (e) {
         const msg = e?.message ?? String(e);
-        const lost = deviceLost || GPU_LOST_ERR.test(msg);
+        // a loss createRecoverableChat came back from: this reply is cut, the next one works
+        const recovered = !deviceLost && isLost(e) && chat && chat.recoveries < MAX_RECOVERIES;
+        const lost = !recovered && (deviceLost || isLost(e) || GPU_LOST_ERR.test(msg));
         out.classList.remove('md');
         const stopped = !lost && e?.name === 'AbortError'; // Stop pressed while the picture was being read
-        out.textContent = lost ? 'The model stopped: the browser took the GPU away. Reload the page to continue.' : stopped ? '[stopped]' : `error: ${msg}`;
+        out.textContent = recovered ? 'The browser took the GPU away while this reply was being written; the model was loaded again. Send the message again.'
+          : lost ? 'The model stopped: the browser took the GPU away. Reload the page to continue.' : stopped ? '[stopped]' : `error: ${msg}`;
         messages.length = base; // unwind the whole turn, including any tool round-trip messages
         if (lost) gpuLost();
       }

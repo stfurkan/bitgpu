@@ -94,6 +94,7 @@ jobs:
       - run: npm run test:fetch
       - run: npm run test:models
       - run: npm run test:webgpu
+      - run: npm run test:errors
       # What each built entry may contain and import (no engine code in bitgpu/cache, ...).
       - run: npm run build && npm run check:bundle
       - name: Tag must match package.json version
@@ -109,7 +110,7 @@ jobs:
         run: |
           v="$(npm pkg get version | tr -d '"')"
           fail=0
-          for f in README.md models/README.md examples/chat.html examples/worker.js src/models/presets.generated.ts; do
+          for f in README.md models/README.md examples/chat.html examples/worker.html examples/worker.js src/models/presets.generated.ts; do
             pins=$(grep -oE '(esm\.sh/bitgpu@|stfurkan/bitgpu@v)[0-9]+\.[0-9]+\.[0-9]+' "$f" || true)
             [ -n "$pins" ] || { echo "$f: no pinned version found"; fail=1; }
             for p in $pins; do

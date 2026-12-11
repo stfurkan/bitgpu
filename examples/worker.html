@@ -1,8 +1,9 @@
 <!doctype html>
-<!-- bitgpu off the main thread: the engine runs inside examples/worker.js (a module Worker), and
-     this page only renders messages. The spinning square is driven by requestAnimationFrame on
-     the MAIN thread - it keeps spinning at full frame rate through model load, prefill, and
-     decode, which is the whole point of the demo. -->
+<!-- bitgpu off the main thread: the engine runs inside examples/worker.js (a module Worker that
+     calls serveWorker() from bitgpu/worker/host), and this page talks to it through
+     bitgpu/worker's connectWorker(). The page holds no engine, chat or shader code. The spinning
+     square is driven by requestAnimationFrame on the MAIN thread - it keeps spinning at full
+     frame rate through model load, prefill, and decode, which is the whole point of the demo. -->
 <html lang="en">
 <head>
   <meta charset="utf-8" />
@@ -14,58 +15,125 @@
     #spin { width: 28px; height: 28px; background: #4f7cff; display: inline-block; vertical-align: middle; border-radius: 6px; margin-right: .6rem; }
     #out { white-space: pre-wrap; border: 1px solid #8884; border-radius: 8px; padding: .8rem; min-height: 8rem; margin-top: 1rem; }
     textarea { width: 100%; box-sizing: border-box; min-height: 4rem; margin-top: 1rem; font: inherit; padding: .5rem; }
-    button { font: inherit; padding: .4rem 1rem; margin-right: .5rem; }
+    button, select { font: inherit; padding: .4rem 1rem; margin-right: .5rem; }
     #status { color: #888; }
+    #pic[hidden] { display: none; }
   </style>
 </head>
 <body>
   <h1><span id="spin"></span>bitgpu in a Web Worker</h1>
   <p>The model loads, prefills, and decodes in a worker; this square is animated by the main
-     thread and never stutters. Bonsai 1.7B (~240 MB) streams from the Hugging Face Hub.</p>
-  <p id="status">worker idle</p>
-  <button id="load">Load model</button>
+     thread and never stutters. The weights stream from the Hugging Face Hub once and are kept in
+     this browser's storage (bitgpu/cache, opened in the worker).</p>
+  <p id="status">starting the worker...</p>
+  <select id="model"></select>
+  <button id="load" disabled>Load model</button>
   <button id="stop" disabled>Stop</button>
+  <button id="clear" disabled>New chat</button>
   <textarea id="prompt">Explain in two sentences why running an LLM in a Web Worker keeps a page responsive.</textarea>
   <button id="send" disabled>Send</button>
+  <label id="pic" hidden>Picture: <input type="file" id="file" accept="image/*" /></label>
   <div id="out"></div>
   <script type="module">
+    // The page side: connectWorker() (bitgpu/worker) and the presets (bitgpu/models), pinned to
+    // the same release as examples/worker.js.
+    import { connectWorker } from 'https://esm.sh/bitgpu@0.29.0/worker'
+    import { MODELS, engineOptions, chatOptions } from 'https://esm.sh/bitgpu@0.29.0/models'
+
     const $ = (id) => document.getElementById(id)
+    const say = (text) => { $('status').textContent = text }
     // main-thread liveness: rAF-driven rotation; any main-thread stall would freeze it
     let a = 0
     const tick = () => { $('spin').style.transform = `rotate(${(a += 3)}deg)`; requestAnimationFrame(tick) }
     tick()
 
-    const worker = new Worker('./worker.js', { type: 'module' })
+    const client = connectWorker(new Worker('./worker.js', { type: 'module' }))
+    const mb = (b) => (b / 1048576).toFixed(0)
+    for (const p of Object.values(MODELS)) $('model').add(new Option(`${p.name} · ${mb(p.downloadBytes)} MB · ${p.memoryGuide}`, p.id))
+
+    // what the worker's adapter offers, asked in the worker (checkWebGPU of bitgpu runs there)
+    const gpu = await client.checkWebGPU().catch((e) => ({ available: false, reason: e?.message ?? String(e) }))
+    if (gpu.available) {
+      say(`worker idle - WebGPU in the worker: ${gpu.vendor || 'an adapter'}${gpu.subgroups ? ', subgroups' : ''}${gpu.f16 ? ', f16' : ''}`)
+      $('load').disabled = false
+    } else say(`WebGPU is not available in a worker here (${gpu.reason}). Try Chrome or Edge on desktop, or Safari 26+.`)
+
+    let chat = null, model = null, visionLoaded = false, ctl = null
     const history = []
-    worker.onmessage = ({ data: m }) => {
-      if (m.type === 'progress') {
-        $('status').textContent = m.phase === 'ready' ? 'model ready'
-          : m.phase === 'weights' && m.total ? `downloading weights ${(m.loaded / 1048576).toFixed(0)} / ${(m.total / 1048576).toFixed(0)} MB`
-          : `loading: ${m.phase}`
-        if (m.phase === 'ready') $('send').disabled = false
-      } else if (m.type === 'delta') {
-        $('out').textContent += m.delta
-      } else if (m.type === 'result') {
-        history.push({ role: 'assistant', content: m.text })
-        $('status').textContent = `done (${m.tokensPerSecond.toFixed(1)} tok/s, ${m.finishReason})`
-        $('send').disabled = false
-        $('stop').disabled = true
-      } else if (m.type === 'error') {
-        $('status').textContent = `error: ${m.message}`
-        $('send').disabled = false
-        $('stop').disabled = true
+    const ready = (on) => { $('send').disabled = !on; $('clear').disabled = !on }
+
+    // Load (or switch: a second load() stops the first chat and frees its GPU memory in the
+    // worker before the new model loads). `recover`: when the browser takes the GPU away, the
+    // worker loads the model again (from the cache) and the conversation goes on.
+    $('load').onclick = async () => {
+      const p = MODELS[$('model').value]
+      $('load').disabled = true
+      ready(false)
+      say(`loading ${p.name}...`)
+      try {
+        chat = await client.load({
+          engine: { ...engineOptions(p), kvCache: 'q8', maxSeqLen: 4096 },
+          chat: chatOptions(p),
+          cache: { namespace: 'demo' },
+          recover: { onRecover: ({ info }) => say(`the browser took the GPU away (${info.reason}); the model was loaded again in the worker`) },
+          onProgress: (q) => say(q.phase === 'weights' && q.total ? `loading ${p.name}: weights ${mb(q.loaded)} / ${mb(q.total)} MB` : `loading ${p.name}: ${q.phase}`),
+        })
+        model = p
+        visionLoaded = false
+        history.length = 0
+        $('out').textContent = ''
+        $('pic').hidden = !p.vision
+        say(`model ready: ${p.name} (${chat.capabilities.activation} decode, kv ${chat.capabilities.kvCache})`)
+        ready(true)
+      } catch (e) {
+        say(`load failed: ${e?.message ?? e}`)
       }
+      $('load').disabled = false
     }
-    $('load').onclick = () => { $('load').disabled = true; $('status').textContent = 'loading...'; worker.postMessage({ type: 'load' }) }
-    $('send').onclick = () => {
-      history.push({ role: 'user', content: $('prompt').value })
+
+    $('send').onclick = async () => {
+      const file = model?.vision ? $('file').files[0] : undefined
+      const text = $('prompt').value
+      history.push({ role: 'user', content: file ? [{ type: 'image', image: file }, { type: 'text', text }] : text })
+      $('file').value = ''
       $('out').textContent = ''
-      $('send').disabled = true
+      ready(false)
       $('stop').disabled = false
-      $('status').textContent = 'generating...'
-      worker.postMessage({ type: 'send', messages: [...history] })
+      ctl = new AbortController()
+      try {
+        // the vision file is downloaded the first time a picture is sent, not at load
+        if (file && !visionLoaded) {
+          say('loading the vision encoder...')
+          await chat.loadVision({ onProgress: (loaded, total) => total && say(`loading the vision encoder: ${mb(loaded)} / ${mb(total)} MB`), signal: ctl.signal })
+          visionLoaded = true
+        }
+        say('generating...')
+        const s = model.sampling.nonThinking ?? { temperature: 0.7, topK: 20 }
+        const it = chat.stream([...history], { ...s, maxTokens: 512, signal: ctl.signal })
+        let r
+        for (;;) {
+          const n = await it.next()
+          if (n.done) { r = n.value; break }
+          $('out').textContent += n.value
+        }
+        history.push({ role: 'assistant', content: r.text })
+        say(`done (${r.tokensPerSecond.toFixed(1)} tok/s, ${r.finishReason})`)
+      } catch (e) {
+        history.pop() // the question goes with a reply that did not come
+        // by name: it holds whatever copies of the error classes the CDN serves
+        say(e?.name === 'DeviceLostError' ? 'the browser took the GPU away during this reply; send it again' : `error: ${e?.message ?? e}`)
+      }
+      ctl = null
+      ready(true)
+      $('stop').disabled = true
     }
-    $('stop').onclick = () => worker.postMessage({ type: 'stop' })
+    $('stop').onclick = () => ctl?.abort()
+    $('clear').onclick = async () => {
+      history.length = 0
+      $('out').textContent = ''
+      await chat.reset()
+      say('new chat: the model forgot the conversation')
+    }
   </script>
 </body>
 </html>

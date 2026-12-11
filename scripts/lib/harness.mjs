@@ -52,15 +52,18 @@ export const blankPage = (title = 'bitgpu') => `<!doctype html><link rel="icon" 
  *   isolate cross-origin isolation for every response (pages, scripts, worker scripts, files):
  *           cross-origin-opener-policy: same-origin plus cross-origin-embedder-policy
  *           require-corp (true or 'require-corp') or credentialless ('credentialless')
+ *   csp     a Content-Security-Policy every response carries (pages and worker scripts take
+ *           theirs from their own response)
  *   onRequest ({ method, path, range }) => void, called for every request (to count them)
  * It also answers /__job, /__log and /__done for runInFirefox(). close() drops open connections
  * first (a keep-alive connection otherwise keeps the process alive).
  */
-export async function serveRepo({ root = REPO, pages = {}, mounts = {}, routes = {}, range = false, cors = false, isolate = false, onRequest = null } = {}) {
+export async function serveRepo({ root = REPO, pages = {}, mounts = {}, routes = {}, range = false, cors = false, isolate = false, csp = null, onRequest = null } = {}) {
   const jobs = new Map()
   const coep = isolate === true ? 'require-corp' : isolate || null
   const common = {
     'cache-control': 'no-store',
+    ...(csp ? { 'content-security-policy': csp } : {}),
     ...(coep ? { 'cross-origin-opener-policy': 'same-origin', 'cross-origin-embedder-policy': coep } : {}),
     ...(cors
       ? {
