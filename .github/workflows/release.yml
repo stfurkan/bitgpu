@@ -59,6 +59,7 @@ jobs:
       - run: npm run test:vision
       - run: npm run test:lost
       - run: npm run test:cache
+      - run: npm run test:webgpu:browser
 
   model-gate:
     # The full gate on every model, on the exact commit being released.
@@ -91,6 +92,7 @@ jobs:
       - run: npm run test:unpack
       - run: npm run test:fetch
       - run: npm run test:models
+      - run: npm run test:webgpu
       # What each built entry may contain and import (no engine code in bitgpu/cache, ...).
       - run: npm run build && npm run check:bundle
       - name: Tag must match package.json version

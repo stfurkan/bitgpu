@@ -1,4 +1,6 @@
 export { createEngine } from './engine'
+export { checkModelFit, checkWebGPU } from './adapter'
+export type { WebGPUSupport } from './adapter'
 export { DeviceLostError, GpuOutOfMemoryError, WebGPUUnavailableError } from './errors'
 export type {
   DeviceLostInfo,

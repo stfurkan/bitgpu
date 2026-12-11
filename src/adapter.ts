@@ -2,7 +2,8 @@
 // that change which kernels run, the subgroup sizes, the vendor and browser, and the limits a
 // model is checked against. `probeAdapter` reads them into a plain record; `deviceRequest` turns
 // a model's needs into the device descriptor. createEngine (src/engine.ts) runs both; neither is
-// exported from the package.
+// exported from the package. `checkWebGPU` and `checkModelFit` (exported) give an app the same
+// reading and the same limit rule before it loads anything.
 import { GpuOutOfMemoryError, WebGPUUnavailableError } from './errors'
 import { isWebKit } from './runtime'
 
@@ -30,6 +31,8 @@ export interface AdapterProbe {
   /** the adapter's maximums the engine checks a model's buffers against */
   maxStorageBufferBindingSize: number
   maxBufferSize: number
+  /** the browser marks the adapter as a software / fallback implementation */
+  isFallback: boolean
 }
 
 /** Ask for an adapter and read it. Throws WebGPUUnavailableError when there is no adapter. */
@@ -53,6 +56,7 @@ export async function probeAdapter(powerPreference: 'low-power' | 'high-performa
     webkit: isWebKit(),
     maxStorageBufferBindingSize: adapter.limits.maxStorageBufferBindingSize,
     maxBufferSize: adapter.limits.maxBufferSize,
+    isFallback: !!(info.isFallbackAdapter ?? (adapter as { isFallbackAdapter?: boolean }).isFallbackAdapter),
   }
 }
 
@@ -79,20 +83,92 @@ export function deviceRequest(p: AdapterProbe, want: { subgroups: boolean; shade
   // paths never use it.
   if (p.timestampQuery) features.push('timestamp-query' as GPUFeatureName)
   const { needBind } = want
+  const short = limitShortfall(p, needBind)
+  if (short) throw new GpuOutOfMemoryError(short)
   const requiredLimits: Record<string, number> = {}
-  if (needBind > DEFAULT_BINDING) {
-    if (needBind > p.maxStorageBufferBindingSize)
-      throw new GpuOutOfMemoryError(
-        `this model needs a ${Math.ceil(needBind / 1048576)} MiB storage binding but the adapter's maxStorageBufferBindingSize is ${Math.floor(p.maxStorageBufferBindingSize / 1048576)} MiB`,
-      )
-    requiredLimits.maxStorageBufferBindingSize = needBind
-  }
-  if (needBind > DEFAULT_BUFFER) {
-    if (needBind > p.maxBufferSize)
-      throw new GpuOutOfMemoryError(
-        `this model needs a ${Math.ceil(needBind / 1048576)} MiB buffer but the adapter's maxBufferSize is ${Math.floor(p.maxBufferSize / 1048576)} MiB`,
-      )
-    requiredLimits.maxBufferSize = needBind
-  }
+  if (needBind > DEFAULT_BINDING) requiredLimits.maxStorageBufferBindingSize = needBind
+  if (needBind > DEFAULT_BUFFER) requiredLimits.maxBufferSize = needBind
   return { requiredFeatures: features, requiredLimits: Object.keys(requiredLimits).length ? requiredLimits : undefined }
+}
+
+/** Why an adapter with these limits cannot hold a buffer / binding of `needBind` bytes, or null
+ *  when it can. Up to WebGPU's guaranteed minimums every adapter can; above them the adapter's
+ *  own maximum decides. The engine refuses a load with this message (GpuOutOfMemoryError). */
+function limitShortfall(p: { maxStorageBufferBindingSize: number; maxBufferSize: number }, needBind: number): string | null {
+  const mib = (n: number): string => `${Math.floor(n / 1048576)} MiB`
+  const need = `${Math.ceil(needBind / 1048576)} MiB`
+  if (needBind > DEFAULT_BINDING && needBind > p.maxStorageBufferBindingSize)
+    return `this model needs a ${need} storage binding but the adapter's maxStorageBufferBindingSize is ${mib(p.maxStorageBufferBindingSize)}`
+  if (needBind > DEFAULT_BUFFER && needBind > p.maxBufferSize) return `this model needs a ${need} buffer but the adapter's maxBufferSize is ${mib(p.maxBufferSize)}`
+  return null
+}
+
+/** What {@link checkWebGPU} reads: plain data (structured-cloneable, no GPU objects). */
+export interface WebGPUSupport {
+  /** A WebGPU adapter was found. */
+  available: boolean
+  /** Why not: no `navigator.gpu` ('no-webgpu'), a page that is not a secure context
+   *  ('insecure-context': WebGPU exists only on https and localhost), or no adapter. */
+  reason?: 'no-webgpu' | 'insecure-context' | 'no-adapter'
+  /** The adapter's identification as the browser reports it (often shortened or empty). */
+  vendor?: string
+  architecture?: string
+  device?: string
+  description?: string
+  /** The browser marks the adapter as a software / fallback implementation (slow). */
+  isFallback: boolean
+  /** The adapter offers `shader-f16` / `subgroups`. */
+  f16: boolean
+  subgroups: boolean
+  /** WebKit (Safari, and every browser on iOS). */
+  webkit: boolean
+  /** The adapter's maximums a model's largest buffer is checked against (0 when unavailable). */
+  maxBufferSize: number
+  maxStorageBufferBindingSize: number
+  /** `navigator.deviceMemory` where the browser has it (Chromium): the device's memory in GiB,
+   *  rounded down to a power of two and capped (at 8 in Chrome). */
+  deviceMemoryGB?: number
+}
+
+/** Is WebGPU usable here, and on what adapter? Asks for an adapter as createEngine would (no
+ *  device is created) and reads it. Never throws: no WebGPU gives `available: false` with a
+ *  `reason`. Works in a page and in a worker. */
+export async function checkWebGPU(o: { powerPreference?: 'low-power' | 'high-performance' } = {}): Promise<WebGPUSupport> {
+  const nav = typeof navigator !== 'undefined' ? (navigator as Navigator & { deviceMemory?: number }) : undefined
+  const out: WebGPUSupport = { available: false, isFallback: false, f16: false, subgroups: false, webkit: isWebKit(), maxBufferSize: 0, maxStorageBufferBindingSize: 0 }
+  if (typeof nav?.deviceMemory === 'number') out.deviceMemoryGB = nav.deviceMemory
+  if (!nav?.gpu) return { ...out, reason: (globalThis as { isSecureContext?: boolean }).isSecureContext === false ? 'insecure-context' : 'no-webgpu' }
+  try {
+    const p = await probeAdapter(o.powerPreference ?? 'high-performance')
+    return {
+      ...out, available: true, vendor: p.vendor, architecture: p.architecture, device: p.device, description: p.description,
+      isFallback: p.isFallback, f16: p.shaderF16, subgroups: p.subgroups, maxBufferSize: p.maxBufferSize, maxStorageBufferBindingSize: p.maxStorageBufferBindingSize,
+    }
+  } catch {
+    return { ...out, reason: 'no-adapter' } // no adapter, or requestAdapter itself failed
+  }
+}
+
+/** Does a model fit this adapter? `need` is what a `bitgpu/models` preset carries (pass the
+ *  preset): `largestBufferBytes`, the largest buffer the engine binds, and optionally
+ *  `gpuBytes`, the weight buffers' total.
+ *
+ *  - `'no'`: WebGPU is unavailable, or the largest buffer is over the adapter's limits (the
+ *    engine would refuse the load with the same message), or the device reports so little
+ *    memory that the weights cannot fit: `deviceMemoryGB` below 8 (so not capped) and
+ *    `gpuBytes` over twice it (the reported figure is rounded down to a power of two, so the
+ *    device has less than twice it).
+ *  - `'yes'`: the limits pass and `gpuBytes` is at most a quarter of `deviceMemoryGB`.
+ *  - `'unknown'`: the limits pass and memory decides; WebGPU reports no GPU memory figure, so
+ *    only a load can tell. */
+export function checkModelFit(s: WebGPUSupport, need: { largestBufferBytes: number; gpuBytes?: number }): { fits: 'yes' | 'no' | 'unknown'; reason?: string } {
+  if (!s.available) return { fits: 'no', reason: `WebGPU is not available (${s.reason ?? 'no-webgpu'})` }
+  const short = limitShortfall(s, need.largestBufferBytes)
+  if (short) return { fits: 'no', reason: short }
+  const gb = s.deviceMemoryGB
+  if (need.gpuBytes === undefined || gb === undefined) return { fits: 'unknown', reason: `the buffer limits pass; ${need.gpuBytes === undefined ? 'no gpuBytes given' : 'the browser reports no device memory'}` }
+  const GiB = 1073741824
+  if (gb < 8 && need.gpuBytes > 2 * gb * GiB) return { fits: 'no', reason: `the weights take ${(need.gpuBytes / GiB).toFixed(2)} GiB but the device has less than ${2 * gb} GiB of memory` }
+  if (need.gpuBytes <= (gb * GiB) / 4) return { fits: 'yes' }
+  return { fits: 'unknown', reason: `the buffer limits pass; the weights take ${(need.gpuBytes / GiB).toFixed(2)} GiB of a device that reports ${gb} GiB` }
 }

@@ -57,6 +57,46 @@ await engine.generate(promptTokenIds, { repetitionPenalty: 1.15, noRepeatNgramSi
 engine.dispose()
 ```
 
+### Before loading: `checkWebGPU()` and `checkModelFit()`
+
+`checkWebGPU()` asks for an adapter the way `createEngine` does, without creating a device, and
+returns plain data (it can be posted from a worker, where it works too). It never throws: without
+WebGPU it returns `available: false` and a `reason`.
+
+```ts
+import { checkWebGPU, checkModelFit } from 'bitgpu'
+import { preset } from 'bitgpu/models'
+
+const gpu = await checkWebGPU()
+// { available, reason?, vendor?, architecture?, device?, description?, isFallback, f16,
+//   subgroups, webkit, maxBufferSize, maxStorageBufferBindingSize, deviceMemoryGB? }
+if (!gpu.available) showFallback(gpu.reason) // 'no-webgpu' | 'insecure-context' | 'no-adapter'
+
+const fit = checkModelFit(gpu, preset('ternary-bonsai-2-4b')) // { fits: 'yes' | 'no' | 'unknown', reason? }
+```
+
+- `reason`: `'no-webgpu'` (no `navigator.gpu`), `'insecure-context'` (WebGPU exists only on https
+  and localhost) or `'no-adapter'` (the browser has WebGPU but gave no adapter, or the request
+  failed).
+- `isFallback` is the browser's mark for a software adapter; `webkit` is Safari and every browser
+  on iOS; `deviceMemoryGB` is `navigator.deviceMemory` where the browser has it (Chrome: rounded
+  down to a power of two and capped at 8; Firefox and Safari do not report it).
+
+`checkModelFit(support, need)` takes what a `bitgpu/models` preset carries (pass the preset, or
+any `{ largestBufferBytes, gpuBytes? }`):
+
+| `fits` | when |
+| --- | --- |
+| `'no'` | WebGPU is unavailable; or `largestBufferBytes` is over the adapter's `maxStorageBufferBindingSize` or `maxBufferSize` (above WebGPU's guaranteed 128 MiB / 256 MiB) - the same rule and the same message with which `createEngine` refuses the load (`GpuOutOfMemoryError`) before any weight is fetched; or `deviceMemoryGB` is below 8 (not capped) and `gpuBytes` is over twice it |
+| `'yes'` | the limits pass and `gpuBytes` is at most a quarter of `deviceMemoryGB` |
+| `'unknown'` | the limits pass and memory decides: WebGPU reports no GPU memory figure, so only a load can tell (always the case in Firefox and Safari, and for weights over 2 GiB in Chrome) |
+
+A preset's `largestBufferBytes` is at the engine's defaults (2048 positions, f32 cache); a larger
+`maxSeqLen` makes the KV buffers larger. `npm run test:webgpu:browser` checks in Chrome and
+Firefox that the engine refuses exactly the presets `checkModelFit` calls `'no'`, on the real
+adapter and on one stubbed to the minimum limits (where the 27B ternary models, the 9B and the
+ternary 4B do not fit).
+
 ### Load progress (`onProgress`)
 
 `onProgress` receives `{ phase, loaded?, total? }`. The phases overlap, so treat the latest

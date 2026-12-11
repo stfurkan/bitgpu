@@ -12,19 +12,21 @@ const ENGINE = ['@compute', 'navigator.gpu', 'requestAdapter', 'createComputePip
 const VISION = ['vit_'] // bitgpu/vision's kernels
 const CACHE = ['bitgpu-cache', 'createWritable', 'openModelCache'] // bitgpu/cache
 const PRESETS = ['huggingface.co', 'cdn.jsdelivr.net'] // bitgpu/models' URLs
+const CHAT = ['applyChatTemplate', 'createRecoverableChat'] // bitgpu/chat (its template code, its device-loss wrapper)
 
 // file: a dist file name or a prefix ending in '-' (the shared chunks carry a hash)
 // imports: the chunk prefixes it may import (relative imports only; nothing from node_modules)
-// maxBytes: null = no budget yet
+// maxBytes: null = no budget yet. index.js: 405,743 bytes with checkWebGPU / checkModelFit (0.30
+// work), budget about 1% above that.
 const RULES = [
-  { file: 'index.js', forbid: [...VISION, ...CACHE, ...PRESETS], imports: ['fetch-'], maxBytes: null },
+  { file: 'index.js', forbid: [...VISION, ...CACHE, ...PRESETS, ...CHAT], imports: ['fetch-'], maxBytes: 410000 },
   { file: 'chat.js', forbid: [...ENGINE, ...VISION, ...CACHE, ...PRESETS], imports: ['fetch-'], maxBytes: null },
-  { file: 'gguf.js', forbid: [...ENGINE, ...VISION, ...CACHE, ...PRESETS], imports: ['fetch-', 'gguf-header-'], maxBytes: null },
-  { file: 'vision.js', forbid: [...CACHE, ...PRESETS], imports: ['fetch-', 'gguf-header-'], maxBytes: null },
-  { file: 'cache.js', forbid: [...ENGINE, ...VISION, ...PRESETS], imports: ['fetch-'], maxBytes: null },
-  { file: 'models.js', forbid: [...ENGINE, ...VISION, ...CACHE, 'fetch('], imports: [], maxBytes: null },
-  { file: 'fetch-', forbid: [...ENGINE, ...VISION, ...CACHE, ...PRESETS], imports: [], maxBytes: null },
-  { file: 'gguf-header-', forbid: [...ENGINE, ...VISION, ...CACHE, ...PRESETS], imports: [], maxBytes: null },
+  { file: 'gguf.js', forbid: [...ENGINE, ...VISION, ...CACHE, ...PRESETS, ...CHAT], imports: ['fetch-', 'gguf-header-'], maxBytes: null },
+  { file: 'vision.js', forbid: [...CACHE, ...PRESETS, ...CHAT], imports: ['fetch-', 'gguf-header-'], maxBytes: null },
+  { file: 'cache.js', forbid: [...ENGINE, ...VISION, ...PRESETS, ...CHAT], imports: ['fetch-'], maxBytes: null },
+  { file: 'models.js', forbid: [...ENGINE, ...VISION, ...CACHE, ...CHAT, 'fetch('], imports: [], maxBytes: null },
+  { file: 'fetch-', forbid: [...ENGINE, ...VISION, ...CACHE, ...PRESETS, ...CHAT], imports: [], maxBytes: null },
+  { file: 'gguf-header-', forbid: [...ENGINE, ...VISION, ...CACHE, ...PRESETS, ...CHAT], imports: [], maxBytes: null },
 ]
 
 if (!existsSync(join(DIST, 'index.js'))) {

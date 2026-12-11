@@ -17,12 +17,16 @@ npm run test:fetch    # the network reads (src/fetch.ts) against a mocked fetch:
                       # HTTP errors, abort, Range reads
 npm run test:models   # bitgpu/models: the preset table, preset() and the helpers, pinned URLs, the GPU figures against
                       # the engine's sizing code, and that the generated file is what its inputs give
+npm run test:webgpu   # checkWebGPU / checkModelFit: the limit rule against the engine's device request, the memory rule,
+                      # every preset as `need`, checkWebGPU with a stubbed navigator (no WebGPU, no adapter, low limits)
 npm run gen:presets   # regenerate bitgpu/models' table (below); -- --offline / --check / --verify-remote
 npm run check:publish # publint + are-the-types-wrong
 npm run check:bundle  # what each built entry may contain and import (no engine code in bitgpu/cache, no
                       # cache or preset code in bitgpu, ...): scripts/check-bundle.mjs, a table per dist file
 npm run test:demo     # drives examples/chat.html?dev in Chrome (needs two models' weights on disk)
 npm run test:firefox  # the installed Firefox (below); exits 77 (skipped) when there is none
+npm run test:webgpu:browser  # checkWebGPU / checkModelFit on the real adapter, in a page and a worker, and the engine's
+                      # verdict on every committed manifest against checkModelFit's (no weights read); BROWSER=firefox|safari
 ```
 
 ## GPU verification gate
@@ -182,7 +186,7 @@ Or serve the repo root (`python3 -m http.server 8000`) and open
 `http://localhost:8000/examples/verify.html` in a WebGPU browser and click Run. The release
 workflow runs this gate on every model before publishing (see Releasing). CI on every push covers
 the CPU-checkable parts (types, sampler math, drafter, chat, packaging) plus a real-GPU smoke job
-on the hosted Mac runners that runs the five weight-free gates (test:kernels, test:hybrid, test:vision, test:lost and test:cache). The headless driver also runs the baseline model once with
+on the hosted Mac runners that runs the six weight-free gates (test:kernels, test:hybrid, test:vision, test:lost, test:cache and test:webgpu:browser). The headless driver also runs the baseline model once with
 `?nosg=1` (the no-subgroup workgroup-reduction fallback used on Firefox and older adapters), so
 that path is release-gated too - it is bit-identical to the subgroup path on the committed
 known-good ids.
@@ -234,8 +238,8 @@ git tag v0.1.1 && git push origin main v0.1.1
 
 The release workflow then runs four jobs, each holding only the permission it needs:
 
-1. `gpu-smoke` - the five weight-free real-GPU gates (`test:kernels`, `test:hybrid`, `test:vision`, `test:lost`,
-   `test:cache`) on a hosted Mac runner, on the tagged commit.
+1. `gpu-smoke` - the six weight-free real-GPU gates (`test:kernels`, `test:hybrid`, `test:vision`, `test:lost`,
+   `test:cache`, `test:webgpu:browser`) on a hosted Mac runner, on the tagged commit.
 2. `model-gate` - the full model gate on every model (the `Model gate` workflow above), on the
    tagged commit. If one job flakes, "Re-run failed jobs" repeats only that one.
 3. `publish` - re-runs the CPU checks and the bundle check, verifies the tag matches the package

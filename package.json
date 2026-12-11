@@ -90,7 +90,9 @@
     "test:cache": "python3 tools/gen-synth-qwen35.py && npm run build && node scripts/verify-cache.mjs",
     "gen:presets": "tsx scripts/gen-presets.ts",
     "test:models": "tsx scripts/verify-models.ts",
-    "test:models:browser": "npm run build && node scripts/verify-models-browser.mjs"
+    "test:models:browser": "npm run build && node scripts/verify-models-browser.mjs",
+    "test:webgpu": "tsx scripts/verify-webgpu.ts",
+    "test:webgpu:browser": "npm run build && node scripts/verify-webgpu-browser.mjs"
   },
   "devDependencies": {
     "@arethetypeswrong/cli": "0.18.5",

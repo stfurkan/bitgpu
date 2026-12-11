@@ -108,6 +108,11 @@ published in. Each preset has:
   (`huggingface.co/<repo>/resolve/<commit>/<file>`), never a branch, so a preset always names the
   same bytes.
 
+Before loading, `checkModelFit(await checkWebGPU(), p)` from `bitgpu` says whether the preset's
+largest buffer fits the adapter's limits (`'no'` is the engine's own refusal, without fetching
+anything) and, where the browser reports the device's memory, whether its weights do
+([details](engine.md#before-loading-checkwebgpu-and-checkmodelfit)).
+
 `engineOptions(p)`, `chatOptions(p)` and `visionOptions(p)` return `{ manifestUrl, auxUrl,
 dataUrl }`, `{ tokenizerJsonUrl, tokenizerConfigUrl }` and `{ mmprojUrl }` (the last throws for a
 model without a vision file). They combine with `bitgpu/cache`: `{ ...engineOptions(p),
