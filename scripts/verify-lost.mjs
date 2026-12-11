@@ -4,7 +4,9 @@
 // were running or queued must reject with it instead of hanging, the onDeviceLost callback and
 // `engine.lost` must report it, bitgpu/vision and bitgpu/chat calls must do the same, a dispose()
 // must NOT count as a loss, and a fresh engine created afterwards must give the tokens an engine
-// gave before any loss. Nothing may take longer than TIMEOUT_MS.
+// gave before any loss. Nothing may take longer than TIMEOUT_MS (5 s; the in-flight greedy and
+// sampled cases: TIMEOUT_MS plus the prefill they run before their kill point), and a call
+// running when the device goes must reject within a second of the loss.
 //
 // bitgpu/chat's createRecoverableChat on the same device losses: a chat that never loses its
 // device gives a plain chat's tokens; a loss while idle is recovered at once and the next send
@@ -24,8 +26,10 @@ import { REPO, blankPage, browserName, launchChrome, runInBrowser, serveRepo } f
 const SYNTH = join(REPO, 'examples', 'model-synth-qwen35')
 if (!existsSync(join(SYNTH, 'manifest.json'))) { console.log('stage the model first: python3 tools/gen-synth-qwen35.py'); process.exit(1) }
 if (!existsSync(join(REPO, 'dist', 'index.js'))) { console.log('build first: npm run build'); process.exit(1) }
-// LOST_DENSE=0 leaves the 1.7B out (in Firefox 162 its 300-token prefill outlasts TIMEOUT_MS
-// before the in-flight cases reach their kill point, so those four checks time out there)
+// LOST_DENSE=0 leaves the 1.7B out. The greedy and sampled in-flight cases kill the device at
+// their third token, after a 300-token prefill; the wait for them is TIMEOUT_MS plus twice that
+// prefill's time measured in the same browser (Firefox 162 takes longer than TIMEOUT_MS for it on
+// the 1.7B), and the promptness claim is the separate "within a second of the loss" check.
 const dense = process.env.LOST_DENSE !== '0' && existsSync(join(REPO, 'examples', 'model-1.7b-gguf', 'manifest.json'))
 const server = await serveRepo({ pages: { '/': blankPage('lost') } })
 const base = server.base
@@ -41,11 +45,12 @@ const pageRun = async ({ base, ids, dense }) => {
   const { createEngine, DeviceLostError } = await import(`${base}/dist/index.js`)
   const { createVision } = await import(`${base}/dist/vision.js`)
   const { createChat } = await import(`${base}/dist/chat.js`)
-  // settle(p): how p ended, within TIMEOUT_MS
-  const settle = async (p) => {
+  // settle(p): how p ended, within `ms` (TIMEOUT_MS unless a case's wait includes work before
+  // its kill point)
+  const settle = async (p, ms = TIMEOUT_MS) => {
     const t0 = performance.now()
     let timer
-    const to = new Promise((r) => (timer = setTimeout(() => r({ timeout: true }), TIMEOUT_MS)))
+    const to = new Promise((r) => (timer = setTimeout(() => r({ timeout: true, ms }), ms)))
     const r = await Promise.race([Promise.resolve(p).then((v) => ({ value: v }), (e) => ({ error: e })), to])
     clearTimeout(timer)
     return { ...r, ms: performance.now() - t0 }
@@ -58,7 +63,7 @@ const pageRun = async ({ base, ids, dense }) => {
     }
   }
   const isLost = (r) => r.error instanceof DeviceLostError
-  const say = (r) => (r.timeout ? `TIMEOUT after ${TIMEOUT_MS} ms` : r.error ? `${r.error.name}: ${String(r.error.message).slice(0, 80)}${r.ms !== undefined ? ` (${r.ms.toFixed(1)} ms)` : ''}` : `resolved${r.ms !== undefined ? ` (${r.ms.toFixed(1)} ms)` : ''}`)
+  const say = (r) => (r.timeout ? `TIMEOUT after ${Math.round(r.ms)} ms` : r.error ? `${r.error.name}: ${String(r.error.message).slice(0, 80)}${r.ms !== undefined ? ` (${r.ms.toFixed(1)} ms)` : ''}` : `resolved${r.ms !== undefined ? ` (${r.ms.toFixed(1)} ms)` : ''}`)
   const expectLost = (name, r) => check(name, isLost(r), say(r))
 
   // a ChatML tokenizer whose ids all fit the synthetic model's 256-token vocabulary: byte tokens
@@ -93,6 +98,10 @@ const pageRun = async ({ base, ids, dense }) => {
     // reference tokens from an engine that never saw a loss
     const ref = await createEngine({ modelUrl: url, tune: false })
     const want = (await ref.generate(ids.slice(0, 8), { maxTokens: 6 })).tokens
+    // the prefill before the greedy / sampled kill point, timed on a fresh engine as theirs are
+    const prefillMs = (await ref.prefill(ids)).prefillMs
+    const flightMs = TIMEOUT_MS + 2 * prefillMs
+    check(`${tag} the 300-token prefill before the in-flight kill points, timed`, prefillMs > 0, `${prefillMs.toFixed(0)} ms; in-flight wait ${flightMs.toFixed(0)} ms`)
     ref.dispose()
 
     // at rest
@@ -128,7 +137,7 @@ const pageRun = async ({ base, ids, dense }) => {
       else if (mode === 'prefill') { p = e.prefill([...ids, ...ids, ...ids]); setTimeout(kill, 0) }
       else { p = e.saveCache(); kill() }
       const q = e.generate(ids.slice(0, 4), { maxTokens: 4 })
-      const r = await settle(p)
+      const r = await settle(p, mode === 'greedy' || mode === 'sampled' ? flightMs : TIMEOUT_MS)
       const since = performance.now() - tKill
       expectLost(`${tag} ${mode} in flight: rejects`, r)
       check(`${tag} ${mode} in flight: within a second of the loss`, since < 1000, `${since.toFixed(1)} ms`)
