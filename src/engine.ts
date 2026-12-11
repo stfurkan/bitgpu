@@ -1158,9 +1158,12 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
       //     the cut. This also fixes plain (unpipelined) greedy decode, where a stop token used
       //     to leave the state advanced past the last emitted token.
       // One batch in flight (the old behaviour, minus one round trip per batch) under a WebKit
-      // time budget, a rolling window (it evicts between batches) and GPU-timestamp profiling.
+      // time budget and GPU-timestamp profiling. A rolling window evicts between batches, moving
+      // cache rows down, and a truncation sets the slot from the slots its batch was given, so
+      // there a batch that has to evict first waits until nothing is in flight (once per
+      // quarter of the window; the batches between evictions stay pipelined).
       const pipeHook = (globalThis as { __DECODE_PIPE?: number }).__DECODE_PIPE
-      let PIPE = tsOn || budgetMs > 0 || roll ? 1 : Math.max(1, Math.min(2, pipeHook ?? 2))
+      let PIPE = tsOn || budgetMs > 0 ? 1 : Math.max(1, Math.min(2, pipeHook ?? 2))
       // each batch in flight pins one more state set: stay unpipelined when that is a lot of memory (the 27B)
       if (hybrid && PIPE > 1 && linearLayers.length * (rsSz + csSz) > 128 * 1048576) PIPE = 1
       if (hybrid) hybrid.ensureSets(PIPE + 2)
@@ -1246,7 +1249,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
       }
       while (!stopped) {
         const aborted = ctl?.signal?.aborted ?? false
-        while (!aborted && flights.length < PIPE && sched < nTokens) submitBatch()
+        while (!aborted && flights.length < PIPE && sched < nTokens && !(roll && flights.length > 0 && schedSlot + Math.min(chain, nTokens - sched) > maxSeqLen)) submitBatch()
         if (flights.length === 0) break
         if (aborted) {
           // drop what is in flight: the tokens returned so far are exactly what the state holds
