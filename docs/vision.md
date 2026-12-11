@@ -105,7 +105,9 @@ kernels in the same session (the 9B / 27B tower takes about twice as long: its 4
 | 2040 | 1920 x 1080 | 17.4 s | 54 s | | 9 s |
 
 Safari 27.2 has not been timed with these kernels yet; with 0.28's it took about Chrome's time
-(2.6 s at 300 tokens, 48 s at 2,040).
+(2.6 s at 300 tokens, 48 s at 2,040). Firefox 162 on the same Mac takes 4.5-5.1 s at 300 tokens
+(Chrome 1.2 s in the same session; [Firefox](engine.md#firefox)), with the same rows to within
+4.6e-6 of numpy on the 48-token check picture.
 
 The linear layers grow with the token count and attention with its square, which is what
 makes the top of the range slow: a phone photo at the default ceiling (2,067 tokens) takes

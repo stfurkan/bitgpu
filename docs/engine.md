@@ -622,6 +622,43 @@ these cards and the engine ran the float kernels.
 
 The kernel tests pass on both cards and on an A100 (the models were not run on the A100).
 
+<a id="firefox"></a>
+#### Firefox
+
+Firefox 162 runs the engine on the hardware GPU without flags or settings, measured on a
+MacBook Air M1 (macOS) with `npm run test:firefox`, December 2026; other platforms have not been
+measured. It has no subgroups, so the engine takes the workgroup fallback kernels, and it gives
+the same results as Chrome on what was checked: the 1.7B's fast package gate (48 checks: layer
+outputs against the reference, the known-good greedy ids, sampler, cache reuse, prompt lookup,
+chat), the 2B's 48 greedy tokens equal to llama.cpp's, a picture's rows within 4.6e-6 of numpy
+(relative), and `DeviceLostError` for a device destroyed during a decode.
+
+It is slower. Same machine, default settings, each run after a five-minute cool-down:
+
+| MacBook Air M1 | Firefox 162 | Chrome 159 |
+| --- | --- | --- |
+| Bonsai 1.7B, greedy decode | 38-40 tok/s | 117-124 tok/s |
+| Bonsai 1.7B, sampled decode | 10 tok/s | 89 tok/s |
+| Bonsai 1.7B, first token of a 12-token prompt | 0.55 s | 0.06 s |
+| Ternary-Bonsai-2 2B, greedy decode | 35 tok/s | 77 tok/s |
+| Ternary-Bonsai-2 2B, prefill of 512 tokens | 8.9 s (57 tok/s) | 2.1 s (246 tok/s) |
+| Ternary-Bonsai-2 2B, load from disk | 11-18 s | 2.3 s |
+| a 300-token picture, 2B tower | 4.5-5.1 s | 1.2 s |
+
+Two measurements say where the time goes. A page learns that a small GPU job has finished
+100 ms after submitting it (99-101 ms, every time, with nothing else running; Chrome: 0.2 ms),
+and a destroyed device is reported 92-96 ms after `destroy()` (Chrome: under 1 ms): Firefox
+looks for finished GPU work on a timer, which costs most when the page waits on the GPU often,
+as sampled decode does. And the GPU work itself takes longer: the engine's GPU timestamps put a
+1.7B decode step's dispatches, each cut to one workgroup, at 12.3 ms in Firefox against 3.3 ms in
+Chrome (which runs the subgroup kernels there).
+
+Its limits differ from Chrome's on the same Mac: buffers and storage bindings up to 2 GiB (4 GiB
+in Chrome) and 9 storage buffers per shader stage (10). The 2 GiB limit keeps no model in
+`models/` from loading: the largest buffer any of the 12 manifests asks for is 304 MiB (the two
+ternary 27B models), which the smoke test checks by stopping each load at its device request.
+Whether the 27B models run in Firefox, given the memory, was not measured.
+
 ### f16 activation-compute (`activation: 'f16'`)
 
 `activation: 'f16'` runs the decode matmuls with **f16 activations** (the 1-bit weights stay packed,

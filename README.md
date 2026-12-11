@@ -219,7 +219,7 @@ WebGPU with compute is required (a clear `WebGPUUnavailableError` is thrown othe
 | --- | --- | --- |
 | Chrome / Edge (desktop) | subgroups when uniform 32/64, else workgroup fallback | fastest path |
 | Safari 26+ (macOS/iOS) | workgroup fallback (Safari has no subgroups before 27.3), kernels compiled with their loops written out | about two thirds to three quarters of Chrome's decode speed on the same Mac ([why](docs/engine.md#webkit)) |
-| Firefox | workgroup fallback | WebGPU shipped, but per-dispatch overhead is high; expect low throughput |
+| Firefox 162 (macOS) | workgroup fallback (Firefox has no subgroups) | works without flags on the hardware GPU (tested on an M1); the same tokens as Chrome on the checks run there; decode at a third to a half of Chrome's speed, prefill and pictures at a quarter ([numbers](docs/engine.md#firefox)). Other platforms not measured |
 | Android Chrome | device-dependent | works where WebGPU is exposed; VRAM limits apply |
 
 The engine has no DOM dependencies and WebGPU is available in workers, so the whole stack runs
