@@ -2,7 +2,7 @@
 on prism-ml/Bonsai-27B-unpacked and compare the clean-room numpy oracle (tools/qwen35_numpy) to it
 layer-by-layer at 27B scale (rep=3, 64 layers, real weights, the -exp(A_log) convention). Memory-
 efficient: the model lives on one A100 (bf16), the oracle streams one layer's weights at a time.
-    modal run bonsai27b_modal.py
+    modal run tools/validate-27b-modal.py
 """
 import modal
 
