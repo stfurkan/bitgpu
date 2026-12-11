@@ -349,8 +349,12 @@ turn equals a cold prefill on these models (in Safari too since 0.25).
 The 1-bit hybrid Bonsai-27B (since 0.28) runs its 1-bit projections through the same integer
 kernels with no rotation, in decode and in prefill. The two small projections that set the
 DeltaNet decay and beta stay on the float kernels, because their outputs steer the recurrence
-state. A `reuseCache` turn is not guaranteed to equal a cold prefill on it. Its run is from an
-NVIDIA L4 (Chrome 159, Linux / Vulkan), same script and gates:
+state. A `reuseCache` turn is not guaranteed to equal a cold prefill on it. Since 0.29 the
+projections of one input are one weight, as on the other models: gate|up with the SwiGLU in one
+integer dispatch, q|k|v and in_qkv|z one dispatch each. That gives the same bits as running them
+one at a time (0.28) and 1014 dispatches per decode token instead of 1222 (M1, Chrome 159; the
+speed there, about 11 tok/s, is set by swapping the weights, not by the dispatches). Its quality
+run is from an NVIDIA L4 (Chrome 159, Linux / Vulkan), same script and gates:
 
 | integer vs float decode, NVIDIA L4 | gate | Bonsai 27B |
 | --- | --- | --- |
