@@ -31,7 +31,10 @@ const LOADS = [
   ['ternary-bonsai-2-2b', 'PQ2_0', 'ternary-bonsai-2-2b-gguf', 't2-2b-gguf', 'Ternary-Bonsai-2-2B-PQ2_0.gguf'],
   ['ternary-bonsai-2-4b', 'PQ2_0', 'ternary-bonsai-2-4b-gguf', 't2-4b-gguf', 'Ternary-Bonsai-2-4B-PQ2_0.gguf'],
   ['ternary-bonsai-2-9b', 'PQ2_0', 'ternary-bonsai-2-9b-gguf', 't2-9b-gguf', 'Ternary-Bonsai-2-9B-PQ2_0.gguf'],
-].filter(([, , , tag, file]) => staged(tag, file)).map(([id, packing, dir, tag, file]) => ({ id, packing, dir, data: `/examples/model-${tag}/${file}` }))
+].filter(([, , , tag, file]) => staged(tag, file))
+  // MODELS=<preset id>[,<preset id>...] keeps only those loads (to run one large model on its own)
+  .filter(([id]) => !process.env.MODELS || process.env.MODELS.split(',').includes(id))
+  .map(([id, packing, dir, tag, file]) => ({ id, packing, dir, data: `/examples/model-${tag}/${file}` }))
 // the lines of dist/index.js whose createBuffer calls make the weight buffers and the K/V buffers
 const built = readFileSync(join(REPO, 'dist', 'index.js'), 'utf8').split('\n')
 const lineOf = (re) => built.findIndex((l) => re.test(l)) + 1
