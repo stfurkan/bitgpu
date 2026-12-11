@@ -4,9 +4,10 @@
 // descending order = ONNX TopK over the (penalty-filtered) logits, which is what the transformers.js
 // sampler consumes. Then only K pairs are read back (not the full vocab), and the CPU does
 // temperature + softmax + multinomial. Single workgroup, no subgroup ops -> all devices. Tie-break =
-// lowest index (strict >), matching ORT TopK in practice. The engine now selects with
+// lowest index (strict >), matching ORT TopK in practice. The engine selects with
 // topk_scan + topk_merge (top-K) and argmax_chunks + argmax_pick (greedy); this kernel is the
-// reference both are tested against, and the A/B baseline (globalThis.__TOPK_ROUNDS).
+// reference both are tested against (scripts/verify-kernels.mjs). Not part of the engine bundle:
+// the kernels in shaders/reference/ are read by the tests only.
 override WG: u32 = 256u;
 struct Params { N: u32, roundCount: u32, _0: u32, _1: u32 };
 

@@ -18,7 +18,7 @@ import { createDenseLayer } from './layers/dense'
 import { createHybridLayer, hybridScratchPerTok as hybridScratchBytesPerTok, RECUR_FLUSH } from './layers/hybrid'
 import { checkManifest, createAuxReader, createWeightLoader, finalNormName, isHeadShared, openDataStream, planWeights, signTables, synthRope, weightFormat } from './loader'
 import { createOps, type KvCache, type LayerEnv } from './ops'
-import { attFlash, attScoresSG, compilePipelines, planKernels, probeSubgroupSplit, WEBKIT_UNROLL, type PopCfg, type UnrollPlan } from './pipelines'
+import { attFlash, attScoresSG, compilePipelines, planKernels, probeSubgroupSplit, WEBKIT_UNROLL, type PopCfg } from './pipelines'
 import { POP_CANDIDATES, POP_WEBKIT, tuneGet, tuneKey, tunePop, tuneSet, type PopUse } from './tune'
 import { draftNgram, pldWorthIt, PLD_PROBATION } from './pld'
 import { createRuntime, isWebKit } from './runtime'
@@ -373,9 +373,9 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   const popPrefill = (globalThis as { __POP_PREFILL?: boolean }).__POP_PREFILL ?? true
   const popT2 = fmt.ternary && !!A.hadamard && A.hadamard.block_size % 32 === 0 && (opts.activation ?? 'int8') === 'int8'
   // The 1-bit hybrid (Bonsai 27B) the same way, its layer runner quantizing each projection
-  // input (src/layers/hybrid.ts); globalThis.__POP_HYBRID1 = false keeps it on the float kernels.
+  // input (src/layers/hybrid.ts).
   const popB1 =
-    !fmt.ternary && (!A.hybrid || (globalThis as { __POP_HYBRID1?: boolean }).__POP_HYBRID1 !== false) && (opts.activation ?? 'int8') === 'int8' && fmt.group === 128 &&
+    !fmt.ternary && (opts.activation ?? 'int8') === 'int8' && fmt.group === 128 &&
     [A.hidden, A.intermediate, A.heads * A.head_dim, (A.hybrid?.linear_value_heads ?? 0) * (A.hybrid?.linear_head_dim ?? 0)].every((n) => n % 128 === 0)
   const pop: PopCfg | null =
     (popT2 || popB1) && popHook !== false
@@ -435,10 +435,8 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   // stream into their buffers below, and both are awaited together.
   let compiled = false
   // WebKit: the listed kernels are compiled with their constants folded and their inner loops
-  // written out (src/unroll.ts). globalThis.__UNROLL is the test hook: false = the sources as
-  // they are, true = the WebKit list on any browser, an object = that list instead.
-  const unrollHook = (globalThis as { __UNROLL?: boolean | Record<string, UnrollPlan> }).__UNROLL
-  const unroll = typeof unrollHook === 'object' ? unrollHook : (unrollHook ?? isWebKit()) ? WEBKIT_UNROLL : null
+  // written out (src/unroll.ts).
+  const unroll = isWebKit() ? WEBKIT_UNROLL : null
   const pipelinesP = compilePipelines(device, kernels.specs, scaleF16, unroll).then((p) => {
     compiled = true
     return p
@@ -1325,20 +1323,10 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   // Plain greedy decode (generateImpl) is the separate, untouched GPU-resident path.
   // Exact top-K of one row of logits into candIds/candVals, in descending order (lowest id first
   // among equals): four dispatches that read the vocabulary twice, in parallel, instead of K
-  // single-workgroup scans (see topk_scan.wgsl). Same result as K rounds of argmax_masked, which
-  // globalThis.__TOPK_ROUNDS selects for A/B runs.
+  // single-workgroup scans (see topk_scan.wgsl). Same result as K rounds of a masked argmax
+  // (scripts/verify-kernels.mjs compares them with shaders/reference/argmax_masked.wgsl).
   function makeTopK(K: number, vocab: number): { bufs: GPUBuffer[]; run: (pass: GPUComputePassEncoder, lg: GPUBuffer, candIds: GPUBuffer, candVals: GPUBuffer) => void } {
-    if ((globalThis as { __TOPK_ROUNDS?: boolean }).__TOPK_ROUNDS === true)
-      return {
-        bufs: [],
-        run: (pass, lg, candIds, candVals) => {
-          for (let r = 0; r < K; r++) {
-            setup(pass, 'argmax_masked', [['u', vocab], ['u', r], ['u', 0], ['u', 0]], [lg], [candIds, candVals])
-            pass.dispatchWorkgroups(1)
-          }
-        },
-      }
-    const C = (globalThis as { __TOPK_CHUNK?: number }).__TOPK_CHUNK ?? TOPK_CHUNK
+    const C = TOPK_CHUNK
     const chunks = Math.ceil(vocab / C)
     const cap = Math.max(1024, 8 * K)
     const mk = (n: number): GPUBuffer => device.createBuffer({ size: n * 4, usage: S_ })
@@ -2609,7 +2597,6 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
     fullHistory = []
     cacheLen = 0
     if (popStore) void tuneSet(popKey, { shapes: pop.shapes, checked: popLive(), rows: popLive() && pop.rows === true })
-    if ((globalThis as { __POP_LOG?: boolean }).__POP_LOG) console.log(`bitgpu: integer decode self-check cosine ${cos.toFixed(6)}, prefill rows ${cosRows.toFixed(6)}`)
   }
   return api
 }

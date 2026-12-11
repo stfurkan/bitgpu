@@ -4,6 +4,8 @@
 // block-scale multiply at read time; all online-softmax arithmetic stays f32, so this matches the f32
 // attention_online_cache exactly except for the single snorm8 rounding of K/V at write (nothing
 // compounds). Same structure: one workgroup per query (s,h), thread d owns output dim d. head_dim <=256.
+// The reference of the attn1 kernels' q8 forms (scripts/verify-kernels.mjs); test-only, like
+// every kernel in shaders/reference/.
 override WGD: u32 = 256u;                  // threads == head_dim D
 struct Params { S: u32, H: u32, KV: u32, D: u32, scale: f32, posBase: u32, _p1: u32, _p2: u32 };
 @group(0) @binding(0) var<uniform> p: Params;

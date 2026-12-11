@@ -77,13 +77,10 @@ export const attLanes = (headDim: number): number => Math.max(1, Math.floor(256 
  *  at most 8 query heads, and the rolling window (keys rotated at read) has only the
  *  thread-per-row form. A head wider than one subgroup's columns (head_dim 256 at subgroup
  *  size 32: the hybrids) takes several subgroups per workgroup, where `split` says the device
- *  lays subgroups out as the kernel assumes (probeSubgroupSplit).
- *
- *  globalThis.__ATT_SG = false: the thread-per-row kernel always. */
+ *  lays subgroups out as the kernel assumes (probeSubgroupSplit). */
 export const attScoresSG = (A: { heads: number; kv_heads: number; head_dim: number; hybrid?: unknown }, useSG: boolean, sgMax: number, roll: boolean, split: boolean): number => {
   const D4 = A.head_dim / 4,
     G = A.heads / A.kv_heads
-  if ((globalThis as { __ATT_SG?: boolean }).__ATT_SG === false) return 0
   if (!(useSG && !(roll && !A.hybrid) && sgMax > 0 && D4 % sgMax === 0 && G <= 8 && ATT_PC * G <= 64)) return 0
   const n = D4 / sgMax
   return n === 1 || (split && n <= 4) ? n : 0
@@ -97,15 +94,14 @@ export const attScoresSG = (A: { heads: number; kv_heads: number; head_dim: numb
  *  (probeSubgroupSplit).
  *
  *  Whether a device runs it is decided in engine.ts (it wins on NVIDIA and loses on Apple
- *  silicon); globalThis.__ATT_FLASH_LN sets the lanes. */
+ *  silicon). */
 export const attFlash = (A: { heads: number; kv_heads: number; head_dim: number; hybrid?: unknown }, useSG: boolean, sgMax: number, roll: boolean, kv8: boolean, split: (n: number) => boolean): { nsg: number; ln: number } | null => {
   const D4 = A.head_dim / 4,
     G = A.heads / A.kv_heads
-  const hook = globalThis as { __ATT_FLASH_LN?: number }
   if (!(useSG && sgMax > 0 && D4 % sgMax === 0 && G <= 8) || (roll && !A.hybrid && kv8)) return null
   const nsg = D4 / sgMax
   const fits = (ln: number): boolean => D4 * ln <= 256 && 4 * nsg * ATT_P * G + 16 * D4 * ln * G + 4 * D4 * ln <= 16384 && (nsg * ln === 1 || split(nsg * ln))
-  let ln = hook.__ATT_FLASH_LN ?? Math.max(1, Math.floor(128 / D4))
+  let ln = Math.max(1, Math.floor(128 / D4))
   while (ln > 1 && !fits(ln)) ln >>= 1
   return fits(ln) ? { nsg, ln } : null
 }
@@ -157,7 +153,7 @@ export type KernelSpec = [name: string, constants?: Record<string, number>, as?:
 export function planKernels(cfg: KernelCfg) {
   const { A, useSG, sgMax, WG_NS, kv16, kv8, actF16, roll, ternary, group, pop, attSG, attFl, attStages, attShort } = cfg
   const ROWS_MR = 4 // output rows per workgroup in the multi-row GEMV
-  const specs: KernelSpec[] = [...WGSLS.map((n): [string] => [n]), ['matmul_split_tiled'], ['matmul_resid_tiled'], ['argmax_chunks'], ['argmax_pick'], ['embed_gather'], ['embed_gather_batch'], ['sampler_penalty'], ['argmax_masked'], ['topk_scan'], ['topk_merge'], ['logsumexp'], ['sampler_sigma'], ['sampler_draw'], ['sampler_penalty_set'], ['quant32']]
+  const specs: KernelSpec[] = [...WGSLS.map((n): [string] => [n]), ['matmul_split_tiled'], ['matmul_resid_tiled'], ['argmax_chunks'], ['argmax_pick'], ['embed_gather'], ['embed_gather_batch'], ['sampler_penalty'], ['topk_scan'], ['topk_merge'], ['logsumexp'], ['sampler_sigma'], ['sampler_draw'], ['sampler_penalty_set'], ['quant32']]
   if (useSG) {
     for (const n of ['rmsnorm_sg', 'attention_sg', 'matmul_split_sg', 'rmsnorm_rope_sg']) specs.push([n, { SG: sgMax }])
     specs.push(['matmul_b1_sg', { SG: sgMax, ROWS: ROWS_MR }])
@@ -218,7 +214,6 @@ export function planKernels(cfg: KernelCfg) {
     specs.push(['deltanet_ab_gbeta'])
     specs.push(['deltanet_norm_gate', { WG: 64 }])
     specs.push(['attention_online', { WGD: A.head_dim }])
-    specs.push([kv8 ? 'attention_online_cache_kv8' : 'attention_online_cache', { WGD: A.head_dim }])
   }
   // the decode step's attention, whose time does not grow with the context (every model)
   {
@@ -277,13 +272,13 @@ export function planKernels(cfg: KernelCfg) {
 /** Threads per 32-element unit of quant_planes (its TPU): 4, and 8 on WebKit, where the unrolled
  *  kernel runs a third faster with them (Safari 27.2, M1: 11 us per dispatch against 16; Chrome
  *  is level between the two). The result is the same bit for bit at every setting. */
-export const quantThreads = (): number => (globalThis as { __QUANT_TPU?: number }).__QUANT_TPU ?? (isWebKit() ? 8 : 4)
+export const quantThreads = (): number => (isWebKit() ? 8 : 4)
 
 /** Threads per workgroup of hadamard_wg for a block size: as many as a workgroup may hold (256).
  *  Each owns block / threads elements (at most 16, its register stage); a GPU thread is slow in
  *  series, so more threads with less work each is faster (M1, block 512: 1.65 ms per token of
  *  rotation at 128 threads, 1.27 ms at 256). */
-export const hadamardThreads = (block: number): number => (globalThis as { __HAD_LN?: number }).__HAD_LN ?? Math.min(256, block)
+export const hadamardThreads = (block: number): number => Math.min(256, block)
 
 /** What to unroll in one kernel: fixed, or chosen from the constants it is compiled with. */
 export type UnrollPlan = UnrollOpt | ((constants: Record<string, number>) => UnrollOpt)

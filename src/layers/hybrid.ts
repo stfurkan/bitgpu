@@ -53,8 +53,7 @@ export function hybridScratchPerTok(A: ManifestArch, planes1 = false): number {
 }
 
 export function createHybridLayer(env: LayerEnv) {
-  const { device, A, W, rt, useSG, kv8, actF16, ROPE_D, dummy, dummy2 } = env
-  const { Kc, Vc, Ksc, Vsc } = env.kv
+  const { device, A, W, rt, useSG, actF16, ROPE_D, dummy, dummy2 } = env
   const { actBuf, actBuf16, setup, run, runN, runWG, grid2d } = rt
   const { rms, fusedMM, residMM, appendKV, rotIn, rmsIn, rotate, denseMM, attn1, popRow, popW, popMM, snrPair, quantize, floatOf } = env.ops
   // Integer arithmetic on the 1-bit hybrid (Bonsai 27B): as on the dense 1-bit models, every
@@ -200,9 +199,8 @@ export function createHybridLayer(env: LayerEnv) {
       } else {
         // The scan: deltanet_scan over keys and queries normalized up front (deltanet_qk_norm),
         // both reading the conv output in place. deltanet_recur, the kernel they replace, takes
-        // sliced q / k / v and stays as the reference (globalThis.__GDN_RECUR) and for head
-        // dims outside the scan kernel's geometry.
-        const scan = DKV % 32 === 0 && DKV <= 128 && (globalThis as { __GDN_RECUR?: boolean }).__GDN_RECUR !== true
+        // sliced q / k / v and stays for head dims outside the scan kernel's geometry.
+        const scan = DKV % 32 === 0 && DKV <= 128
         let kqn: GPUBuffer | null = null
         let q: GPUBuffer | null = null,
           k: GPUBuffer | null = null,
@@ -274,18 +272,11 @@ export function createHybridLayer(env: LayerEnv) {
       prep(kk, `layers.${li}.attn.k_norm`, KV, Dh, kr)
       appendKV(pass, kr, 0, li, S * KV, posBase * KV) // roped K + V into the KV cache (f32 or q8)
       appendKV(pass, vv, 1, li, S * KV, posBase * KV)
+      // the decode attention kernels (attn1 in ops.ts): every cached position its own thread,
+      // so a decode step's time does not grow with the context, and the S rows of a prefill
+      // segment in the same dispatches, each computed as the decode step computes it
       const att = actBuf(S * H * Dh)
-      const aP: Array<['u' | 'f', number]> = [['u', S], ['u', H], ['u', KV], ['u', Dh], ['f', 1 / Math.sqrt(Dh)], ['u', posBase], ['u', 0], ['u', 0]]
-      const hook = globalThis as { __ATTN1?: boolean; __ATT_ROWS?: boolean }
-      if (hook.__ATTN1 !== false && (S === 1 || hook.__ATT_ROWS !== false)) {
-        // the staged kernels (attn1_*): every cached position its own thread, so a decode step's
-        // time does not grow with the context, and the S rows of a prefill segment in the same
-        // dispatches, each computed as the decode step computes it. The online kernel below
-        // walks the positions in series, one workgroup reduction per position: at 4,000 tokens
-        // it was most of the prefill (globalThis.__ATT_ROWS = false keeps it for S > 1).
-        attn1(pass, qr, li, posBase + 1, att, S)
-      } else if (kv8) runN(pass, 'attention_online_cache_kv8', aP, [qr, Kc[li], Ksc[li], Vc[li], Vsc[li]], att, S * H)
-      else runN(pass, 'attention_online_cache', aP, [qr, Kc[li], Vc[li]], att, S * H)
+      attn1(pass, qr, li, posBase + 1, att, S)
       // output gate: att * sigmoid(gate), the gate being the second half of the doubled q
       // projection. A Hadamard-basis o_proj takes it inside its input rotation.
       const wo = w('attn.o_proj')

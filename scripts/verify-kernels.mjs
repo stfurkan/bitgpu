@@ -471,7 +471,7 @@ console.log('\ntop-K (topk_scan + topk_merge) and greedy argmax (argmax_chunks +
   cases.push({ name: 'no finite logit N=5000 K=5', N: 5000, K: 5, C: 64, kind: 'none', seed: seed++ })
   cases.push({ name: 'random N=248320 K=20, list capacity 8', N: 248320, K: 20, C: 64, kind: 'random', seed: seed++, cap: 8 }) // forced overflow
   const src = (n) => readFileSync(join(REPO, 'shaders', `${n}.wgsl`), 'utf8')
-  const r = await page.evaluate(runTopK, { scanSrc: src('topk_scan'), mergeSrc: src('topk_merge'), roundsSrc: src('argmax_masked'), chunksSrc: src('argmax_chunks'), pickSrc: src('argmax_pick'), cases })
+  const r = await page.evaluate(runTopK, { scanSrc: src('topk_scan'), mergeSrc: src('topk_merge'), roundsSrc: readFileSync(join(REPO, 'shaders', 'reference', 'argmax_masked.wgsl'), 'utf8'), chunksSrc: src('argmax_chunks'), pickSrc: src('argmax_pick'), cases })
   if (r.err) { console.log(`  [FAIL] validation: ${r.err}`); fails++ }
   for (const c of r.out) {
     const ok = c.vsCpu && c.vsRounds !== false && c.amax
@@ -626,7 +626,7 @@ console.log('\ndecode attention (attn1 scores, soft, mix, reduce) vs the online 
   page.on('console', (m) => { if (m.type() === 'error') console.log('  [page error]', m.text()) })
   await page.goto(`http://127.0.0.1:${port}/`)
   await page.waitForFunction(() => !!navigator.gpu, { timeout: 10000 })
-  const src = Object.fromEntries(['attn1_scores', 'attn1_scores_sg', 'attn1_soft', 'attn1_mix', 'attn1_reduce', 'attn1_scores_kv8', 'attn1_scores_sg_kv8', 'attn1_mix_kv8', 'attn1_flash', 'attn1_flash_kv8', 'attn1_flash_reduce', 'attn1_softmix', 'attn1_softmix_kv8', 'attention_online_cache', 'attention_online_cache_kv8'].map((n) => [n, readFileSync(join(REPO, 'shaders', `${n}.wgsl`), 'utf8')]))
+  const src = Object.fromEntries(['attn1_scores', 'attn1_scores_sg', 'attn1_soft', 'attn1_mix', 'attn1_reduce', 'attn1_scores_kv8', 'attn1_scores_sg_kv8', 'attn1_mix_kv8', 'attn1_flash', 'attn1_flash_kv8', 'attn1_flash_reduce', 'attn1_softmix', 'attn1_softmix_kv8', 'reference/attention_online_cache', 'reference/attention_online_cache_kv8'].map((n) => [n.replace('reference/', ''), readFileSync(join(REPO, 'shaders', `${n}.wgsl`), 'utf8')]))
   const cases = []
   let seed = 11
   for (const q8 of [false, true]) for (const [H, KV, D, L] of [[8, 2, 256, 1], [8, 2, 256, 37], [8, 2, 256, 430], [16, 4, 256, 1500], [4, 2, 128, 65], [16, 8, 128, 130], [16, 8, 128, 200], [16, 8, 128, 300]]) cases.push({ name: `${q8 ? 'q8 ' : 'f32'} H=${H} KV=${KV} D=${D} L=${L}`, H, KV, D, L, q8, seed: seed++ })

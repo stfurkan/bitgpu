@@ -114,7 +114,12 @@ const vision = new Map<string, string>()
 for (const file of readdirSync(visionDir).filter((f) => f.endsWith('.wgsl')).sort()) vision.set(file.slice(0, -'.wgsl'.length), readFileSync(join(visionDir, file), 'utf8'))
 for (const name of vision.keys()) if (shaders.has(name)) throw new Error(`gen-shaders: shaders/vision/${name}.wgsl has the name of an engine kernel`)
 
-const unlisted = [...shaders, ...vision].flatMap(([name, src]) => loopVars(name, src)).filter((v) => !LOOP_VARS_WRITTEN_FIRST.has(v))
+// shaders/reference/: kernels the engine no longer runs, kept as what scripts/verify-kernels.mjs
+// compares the engine's kernels with. They are inlined nowhere; the same loop-variable rule.
+const refDir = join(shaderDir, 'reference')
+const reference = new Map(readdirSync(refDir).filter((f) => f.endsWith('.wgsl')).map((f) => [f.slice(0, -'.wgsl'.length), readFileSync(join(refDir, f), 'utf8')]))
+
+const unlisted = [...shaders, ...vision, ...reference].flatMap(([name, src]) => loopVars(name, src)).filter((v) => !LOOP_VARS_WRITTEN_FIRST.has(v))
 if (unlisted.length) {
   console.error(`gen-shaders: loop-scoped variable(s) without an initializer: ${unlisted.join(', ')}\n  give each an initializer or zero it by hand (see LOOP_VARS_WRITTEN_FIRST in scripts/gen-shaders.ts)`)
   process.exit(1)

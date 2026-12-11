@@ -1,9 +1,10 @@
 // Decode-step attention, stage 1 of 4: the scaled scores q_h . k_j of every cached position.
 //
-// attention_online_cache.wgsl walks the positions one after another with a workgroup reduction
-// per position, which is right for many queries but makes a decode step's cost grow with the
-// context. Here the positions are spread over threads, so the step does not wait on a serial
-// walk (attn1_soft, attn1_mix and attn1_reduce finish: softmax, the weighted sum of V).
+// The kernel these replaced (shaders/reference/attention_online_cache.wgsl, now their test
+// reference) walks the positions one after another with a workgroup reduction per position,
+// which makes a decode step's cost grow with the context. Here the positions are spread over
+// threads, so the step does not wait on a serial walk (attn1_soft, attn1_mix and attn1_reduce
+// finish: softmax, the weighted sum of V).
 //
 // A thread is one key row (position, kv head): it reads the row once and computes the score of
 // every query head that shares it (G = H / KV heads, grouped-query attention). Threads follow

@@ -9,14 +9,11 @@ export function createDenseLayer(env: LayerEnv): LayerFn {
   const { Kc, Ksc } = env.kv
   const { actBuf, actBuf16, setup, run, runN, runWG, isFull } = rt
   const { rms, fusedMM, residMM, appendKV, attIns, popRow, popMM, snrPair, quantize, attn1 } = env.ops
-  // A decode step's attention: every cached position its own thread (attn1 in ops.ts). The
-  // ATT kernels walk the positions in series, right for prefill rows but on one decode row
+  // A decode step's attention, and the rows of an integer prefill: every cached position its
+  // own thread (attn1 in ops.ts), each row computed as the decode step computes it. The ATT
+  // kernels walk the positions in series, right for float prefill rows but on one decode row
   // their time grows with the context: at 430 positions, 30 ms of a 48 ms float step on the
-  // 1.7B (M1). globalThis.__ATTN1 = false keeps the serial kernel (the A/B baseline).
-  const ATTN1 = (): boolean => (globalThis as { __ATTN1?: boolean }).__ATTN1 !== false
-  // Integer prefill rows through the decode step's attention kernels (see attn1 in ops.ts);
-  // globalThis.__ATT_ROWS = false keeps the serial prefill kernel (the A/B baseline).
-  const ATTROWS = (): boolean => (globalThis as { __ATT_ROWS?: boolean }).__ATT_ROWS !== false
+  // 1.7B (M1).
   const KV = A.kv_heads,
     Dh = A.head_dim,
     Hd = A.hidden,
@@ -28,7 +25,6 @@ export function createDenseLayer(env: LayerEnv): LayerFn {
   // prefill segment. Everything between the projections - q/k norms, RoPE, the caches,
   // attention - is the float path's for that row count, with or without subgroups.
   function popLayer(pass: GPUComputePassEncoder, li: number, h: GPUBuffer, S: number, posBase: number, cos: GPUBuffer, sin: GPUBuffer): GPUBuffer {
-    const Ltot = posBase + S
     const qkv = W[`layers.${li}.attn.qkv`]
     const n1q = quantize(pass, h, Hd, `layers.${li}.input_layernorm`, S)
     const q = actBuf(S * H * Dh),
@@ -69,8 +65,7 @@ export function createDenseLayer(env: LayerEnv): LayerFn {
       appendKV(pass, roll ? kn : kr, 0, li, KV, posBase * KV)
     }
     const att = actBuf(S * H * Dh)
-    if (ATTN1() && (S === 1 || ATTROWS())) attn1(pass, qr, li, posBase + 1, att, S)
-    else runN(pass, ATT, [['u', S], ['u', H], ['u', KV], ['u', Dh], ['u', posBase], ['u', Ltot]], attIns(qr, li), att, S * H)
+    attn1(pass, qr, li, posBase + 1, att, S)
     const o = W[`layers.${li}.attn.o_proj`],
       h2 = actBuf(S * Hd)
     const attq = quantize(pass, att, H * Dh, undefined, S)
@@ -142,8 +137,7 @@ export function createDenseLayer(env: LayerEnv): LayerFn {
         runN(pass, ROPE_K, [['u', KV], ['u', Dh], ['f', A.rms_eps], ['u', posBase * KV * Dh], ['u', Dh], ['u', 0]], [k, W[`layers.${li}.attn.k_norm`].buf!, kcos, ksin], Kc[li], KV)
       }
       const att = actBuf(H * Dh)
-      if (ATTN1()) attn1(pass, qr, li, Ltot, att)
-      else runN(pass, ATT, [['u', 1], ['u', H], ['u', KV], ['u', Dh], ['u', posBase], ['u', Ltot]], attIns(qr, li), att, H)
+      attn1(pass, qr, li, Ltot, att)
       const o = W[`layers.${li}.attn.o_proj`],
         h2 = actBuf(Hd)
       const attq = sim(att, H * Dh)
@@ -184,7 +178,7 @@ export function createDenseLayer(env: LayerEnv): LayerFn {
     const att = actBuf(S * H * Dh)
     const attF: Field[] = [['u', S], ['u', H], ['u', KV], ['u', Dh], ['u', posBase], ['u', Ltot]]
     // one decode row without subgroups takes the same kernels
-    if (S === 1 && ATTN1()) attn1(pass, qr, li, Ltot, att)
+    if (S === 1) attn1(pass, qr, li, Ltot, att)
     else runN(pass, ATT, attF, attIns(qr, li), att, S * H)
     const o = W[`layers.${li}.attn.o_proj`],
       h2 = actBuf(S * Hd)

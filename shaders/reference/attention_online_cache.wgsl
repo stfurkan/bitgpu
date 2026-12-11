@@ -3,6 +3,9 @@
 // and decode. One workgroup per query (s,h); thread d owns output dim d. The query at absolute
 // position posBase+s attends to cache positions 0 .. posBase+s (causal). Keys are cached already
 // RoPE'd, so no read-time rotation.
+// The engine runs the attn1 kernels instead (a thread per cached position); this kernel is the
+// reference they are tested against (scripts/verify-kernels.mjs). Not part of the engine bundle:
+// the kernels in shaders/reference/ are read by the tests only.
 override WGD: u32 = 256u;                  // threads == head_dim D
 struct Params { S: u32, H: u32, KV: u32, D: u32, scale: f32, posBase: u32, _p1: u32, _p2: u32 };
 @group(0) @binding(0) var<uniform> p: Params;

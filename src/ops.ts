@@ -77,8 +77,8 @@ export function createOps(env: OpsEnv) {
   const tiledPrefill = (S: number): boolean => FORCETILE || (!NOTILE && !NOTILE_AUTO && S >= 64)
   // The ternary tiled GEMM does win on WebKit once it fills its tiles: one layer's four matmuls
   // of the 2B at 256 rows, Safari 27.2 / M1, 52 ms tiled against 80 multi-row. Under 64 rows
-  // the multi-row kernels stay ahead there too. globalThis.__T2_TILE_WEBKIT = false: as before.
-  const tiledT2 = (S: number): boolean => FORCETILE || (!NOTILE && S >= 64 && (!NOTILE_AUTO || (globalThis as { __T2_TILE_WEBKIT?: boolean }).__T2_TILE_WEBKIT !== false))
+  // the multi-row kernels stay ahead there too.
+  const tiledT2 = (S: number): boolean => FORCETILE || (!NOTILE && S >= 64)
   // Segments too short for the tiled GEMM use the multi-row scalar kernels: rows per thread for
   // an S-row pass, 0 = the one-row scalar kernel. Measured on Apple silicon (1.7B and 4B, with
   // and without subgroups): 8 rows wins from S=8, 4 rows for S=4..7, and below 4 the padded
@@ -91,7 +91,7 @@ export function createOps(env: OpsEnv) {
   const tileSplit = (S: number, pad = TILE_PAD_B1): [number, number, number] => {
     const rest = S % 64
     if (rest === 0 || S < 64 || (globalThis as { __PREFILL_MR?: boolean }).__PREFILL_MR === false) return [S, 0, 0]
-    if (rest >= ((globalThis as { __TILE_PAD?: number }).__TILE_PAD ?? pad)) return [S, 0, 0]
+    if (rest >= pad) return [S, 0, 0]
     return [S - rest, rest, rest >= 8 ? 8 : 4]
   }
   // out16: write the normalized activation as f16 (activation:'f16' decode path; feeds the f16
