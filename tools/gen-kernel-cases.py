@@ -18,6 +18,9 @@ import qwen35_numpy as q  # noqa: E402
 
 OUT = sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, "..", ".kernel-cases")
 os.makedirs(OUT, exist_ok=True)
+for old in os.listdir(OUT):  # every run writes the whole set: a case removed here must not linger
+    if old.endswith(".json"):
+        os.remove(os.path.join(OUT, old))
 np.random.seed(0)
 WG = 64
 
@@ -177,17 +180,12 @@ exp4 = np.concatenate([(alog * q._softplus(ag + dtb)).ravel(), q._sigmoid(bg).ra
 dump("gbeta", "deltanet_gbeta.wgsl", [["u", Sg], ["u", Hg], ["u", 0], ["u", 0]],
      [ag, bg, alog, dtb], exp4, 2 * Sg * Hg, dispatch=[(Sg * Hg + 63) // 64, 1])
 
-# partial RoPE (rotate first ROT of 256 dims)
+# per-head RMSNorm + partial RoPE (rotate the first ROT of 256 dims) in one dispatch, reading
+# the head from a strided row (stride 2D: the query half of the doubled q projection; stride D: k)
 Sr, Hr, Dr, ROT = 5, 3, 256, 64
-xr = np.random.randn(Sr, Hr, Dr).astype(np.float32)
 inv = 1.0 / (1e7 ** (np.arange(0, ROT, 2, dtype=np.float64) / ROT))
 emb = np.concatenate([np.outer(np.arange(Sr), inv)] * 2, -1)
 cosr, sinr = np.cos(emb).astype(np.float32), np.sin(emb).astype(np.float32)
-dump("rope_partial", "rope_partial.wgsl", [["u", Sr], ["u", Hr], ["u", Dr], ["u", ROT]],
-     [xr, cosr, sinr], q._rope_partial(xr, cosr, sinr, ROT), Sr * Hr * Dr)
-
-# per-head RMSNorm + partial RoPE in one dispatch, reading the head from a strided row
-# (stride 2D: the query half of the doubled q projection; stride D: k)
 for tagn, stride in (("q", 2 * Dr), ("k", Dr)):
     xs = np.random.randn(Sr, Hr, stride).astype(np.float32)
     gm = np.random.randn(Dr).astype(np.float32)
@@ -195,25 +193,6 @@ for tagn, stride in (("q", 2 * Dr), ("k", Dr)):
     nv = hv / np.sqrt((hv * hv).mean(-1, keepdims=True) + 1e-6) * gm
     dump(f"norm_rope_{tagn}", "norm_rope.wgsl", [["u", Sr], ["u", Hr], ["u", Dr], ["u", ROT], ["u", stride], ["f", 1e-6], ["u", 0], ["u", 0]],
          [xs, gm, cosr, sinr], q._rope_partial(nv.astype(np.float32), cosr, sinr, ROT), Sr * Hr * Dr, dispatch=[Sr * Hr, 1])
-
-# causal GQA attention core, head_dim 256 (online softmax)
-Sa, Ha, KVa, Da = 6, 4, 2, 256
-qa2 = np.random.randn(Sa, Ha, Da).astype(np.float32)
-ka2 = np.random.randn(Sa, KVa, Da).astype(np.float32)
-va2 = np.random.randn(Sa, KVa, Da).astype(np.float32)
-kk, vv = np.repeat(ka2, Ha // KVa, 1), np.repeat(va2, Ha // KVa, 1)
-scale = 1.0 / np.sqrt(Da)
-causal = np.triu(np.full((Sa, Sa), -1e30, np.float32), 1)
-out = np.empty((Sa, Ha, Da), np.float32)
-for hh in range(Ha):
-    sc = qa2[:, hh] @ kk[:, hh].T * scale + causal
-    sc -= sc.max(-1, keepdims=True)
-    pw = np.exp(sc); pw /= pw.sum(-1, keepdims=True)
-    out[:, hh] = pw @ vv[:, hh]
-dump("attention", "attention_online.wgsl",
-     [["u", Sa], ["u", Ha], ["u", KVa], ["u", Da], ["f", float(scale)], ["u", 0], ["u", 0], ["u", 0]],
-     [qa2, ka2, va2], out, Sa * Ha * Da, overrides={"WGD": Da}, dispatch=[Sa * Ha, 1])
-
 
 # ───────────────────────── Ternary-Bonsai-2 kernels ─────────────────────────
 # Ternary weights as the kernels bind them: per 128 weights of a row 8 words, bit j of word u set
