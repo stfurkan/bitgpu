@@ -83,8 +83,9 @@ const SUPPORTED = new Set(['type', 'properties', 'required', 'additionalProperti
 // This lets real MCP / OpenAI tool schemas - which put `description` on nearly every property, and
 // `$schema` at the root - pass through untouched, and their descriptions reach the model via the
 // chat template. Genuinely-constraining-but-unsupported keywords (pattern, format, multipleOf,
-// const, allOf/anyOf/not, $ref, contains, uniqueItems, ...) still THROW - stripping just those is a
-// far smaller ask than stripping all documentation.
+// allOf, not, contains, uniqueItems, ...) still THROW - stripping just those is a far smaller ask
+// than stripping all documentation. ($ref, const, anyOf and nullable types are read by the
+// resolve pass below, which throws for the forms of them it cannot enforce.)
 const ANNOTATIONS = new Set(['description', 'title', 'default', 'examples', 'deprecated', 'readOnly', 'writeOnly', '$comment', '$schema', '$id'])
 const TYPES = new Set(['object', 'array', 'string', 'number', 'integer', 'boolean', 'null'])
 
@@ -211,8 +212,10 @@ export function resolveJsonSchema(schema: JsonSchema, path = 'schema'): JsonSche
       let changed = false
       const np: Record<string, JsonSchema> = {}
       for (const [k, v] of Object.entries(props)) {
-        np[k] = norm(v, `${at}.properties.${k}`)
-        if (np[k] !== v) changed = true
+        const r = norm(v, `${at}.properties.${k}`)
+        // an own key, whatever its name ("__proto__" would set the prototype by assignment)
+        Object.defineProperty(np, k, { value: r, enumerable: true, writable: true, configurable: true })
+        if (r !== v) changed = true
       }
       if (changed) edit().properties = np
     }
@@ -232,15 +235,41 @@ export function resolveJsonSchema(schema: JsonSchema, path = 'schema'): JsonSche
   return norm(root, path)
 }
 
-/** A schema's identity for the shared-property comparison of union branches (JSON text, with
- *  nullability, which JSON.stringify cannot see). Equal to JSON.stringify for schemas without it. */
-const schemaKey = (v: JsonSchema): string => JSON.stringify(v, (_k, x) => (isObj(x) && (x as Node)[NULLABLE] ? { ...x, '\u0000nullable': true } : x))
+/** Structural identity of schemas for the shared-property comparison of union branches: two
+ *  get the same key exactly when their JSON text (with nullability, which JSON.stringify cannot
+ *  see) is the same. Each node is keyed once (a WeakMap) and a child is named by the number of
+ *  its distinct structure, so a definition reached along many paths (a diamond of $refs) costs
+ *  its size once, not once per path as JSON text of the expanded tree would. */
+function schemaKeys(): (v: JsonSchema) => string {
+  const memo = new WeakMap<object, string>()
+  const intern = new Map<string, string>()
+  const skip = (x: unknown): boolean => x === undefined || typeof x === 'function' || typeof x === 'symbol' // as JSON.stringify
+  const key = (v: unknown): string => {
+    if (typeof v !== 'object' || v === null) return JSON.stringify(v) ?? 'null'
+    const hit = memo.get(v)
+    if (hit !== undefined) return hit
+    let text: string
+    if (Array.isArray(v)) text = `[${v.map((x) => (skip(x) ? 'null' : key(x))).join(',')}]`
+    else {
+      const parts: string[] = []
+      for (const [k, x] of Object.entries(v)) if (!skip(x)) parts.push(`${JSON.stringify(k)}:${key(x)}`)
+      if ((v as Node)[NULLABLE]) parts.push('"\u0000nullable":true')
+      text = `{${parts.join(',')}}`
+    }
+    let id = intern.get(text)
+    if (id === undefined) intern.set(text, (id = `#${intern.size}`))
+    memo.set(v, id)
+    return id
+  }
+  return key
+}
 
 /** The discriminator of a branch list: a property required by every branch, with a single-value
  *  string enum in every branch, all values distinct. null when the union is not discriminated. */
 export function findDiscriminator(branches: JsonSchema[]): string | null {
+  const prop = (b: JsonSchema, k: string): JsonSchema | undefined => (b.properties && Object.hasOwn(b.properties, k) ? b.properties[k] : undefined) // own keys only
   for (const k of Object.keys(branches[0]?.properties ?? {})) {
-    if (branches.every((b) => b.required?.includes(k) && b.properties?.[k]?.enum?.length === 1)) {
+    if (branches.every((b) => b.required?.includes(k) && prop(b, k)?.enum?.length === 1)) {
       const vals = branches.map((b) => (b.properties as Record<string, JsonSchema>)[k].enum?.[0])
       if (new Set(vals).size === branches.length) return k
     }
@@ -251,14 +280,14 @@ export function findDiscriminator(branches: JsonSchema[]): string | null {
 /** Validate a schema against the enforceable subset; throws listing anything unsupported. Local
  *  `$ref`s, nullable forms, `const` and `anyOf` are resolved first. */
 export function validateJsonSchema(schema: JsonSchema, path = 'schema', isRoot = true): void {
-  validateNode(resolveJsonSchema(schema, path), path, isRoot, new Set())
+  validateNode(resolveJsonSchema(schema, path), path, isRoot, { seen: new Set(), key: schemaKeys() })
 }
 
 // `seen`: the nodes already validated in this call. A definition referenced from many places is
 // one shared object after resolving; it is checked once, not once per path to it.
-function validateNode(schema: JsonSchema, path: string, isRoot: boolean, seen: Set<JsonSchema>): void {
-  if (!isRoot && seen.has(schema)) return
-  seen.add(schema)
+function validateNode(schema: JsonSchema, path: string, isRoot: boolean, cx: { seen: Set<JsonSchema>; key: (v: JsonSchema) => string }): void {
+  if (!isRoot && cx.seen.has(schema)) return
+  cx.seen.add(schema)
   const unknown = Object.keys(schema).filter((k) => !SUPPORTED.has(k) && !ANNOTATIONS.has(k))
   if (unknown.length) throw new Error(`bitgpu/chat: unsupported JSON Schema keyword(s) at ${path}: ${unknown.join(', ')} (enforceable subset: ${[...SUPPORTED].join(', ')}, and local $ref, const, anyOf, nullable types; annotations accepted-and-ignored: ${[...ANNOTATIONS].join(', ')})`)
   if (isRoot && isNullable(schema)) throw new Error(`bitgpu/chat: the schema root at ${path} cannot be nullable; JSON mode requires a container root`)
@@ -268,7 +297,7 @@ function validateNode(schema: JsonSchema, path: string, isRoot: boolean, seen: S
     if (extra.length) throw new Error(`bitgpu/chat: ${kw} at ${path} cannot combine with other keywords (got ${extra.join(', ')})`)
     if (!Array.isArray(schema.oneOf) || schema.oneOf.length < 2) throw new Error(`bitgpu/chat: ${kw} at ${path} needs at least 2 branches`)
     schema.oneOf.forEach((b, i) => {
-      validateNode(resolveJsonSchema(b, `${path}.${kw}[${i}]`), `${path}.${kw}[${i}]`, false, seen)
+      validateNode(resolveJsonSchema(b, `${path}.${kw}[${i}]`), `${path}.${kw}[${i}]`, false, cx)
       if (b.type !== 'object' || b.additionalProperties !== false || b.properties === undefined || isNullable(b))
         throw new Error(`bitgpu/chat: every ${kw} branch must be { type: 'object', additionalProperties: false, properties: ... } (${path}.${kw}[${i}])`)
     })
@@ -279,7 +308,7 @@ function validateNode(schema: JsonSchema, path: string, isRoot: boolean, seen: S
     for (const b of schema.oneOf)
       for (const [k, v] of Object.entries(b.properties ?? {})) {
         if (k === disc) continue
-        const s = schemaKey(v)
+        const s = cx.key(v)
         const prev = shared.get(k)
         if (prev !== undefined && prev !== s)
           throw new Error(`bitgpu/chat: property '${k}' differs between ${kw} branches at ${path} (non-discriminator properties shared by branches must be identical)`)
@@ -311,15 +340,15 @@ function validateNode(schema: JsonSchema, path: string, isRoot: boolean, seen: S
     if (schema.type !== undefined && schema.type !== 'string') throw new Error(`bitgpu/chat: enum at ${path} requires type 'string'`)
   }
   if (schema.required !== undefined && schema.properties !== undefined)
-    for (const k of schema.required) if (!(k in schema.properties)) throw new Error(`bitgpu/chat: required key '${k}' at ${path} is missing from properties`)
+    for (const k of schema.required) if (!Object.hasOwn(schema.properties, k)) throw new Error(`bitgpu/chat: required key '${k}' at ${path} is missing from properties`)
   if (schema.additionalProperties === false && schema.properties === undefined)
     throw new Error(`bitgpu/chat: additionalProperties: false at ${path} needs a properties map`)
   if (schema.properties !== undefined)
     for (const [k, v] of Object.entries(schema.properties)) {
       if (/["\\\u0000-\u001f]/.test(k)) throw new Error(`bitgpu/chat: property name ${JSON.stringify(k)} at ${path} contains characters that require JSON escaping (unsupported)`)
-      validateNode(resolveJsonSchema(v, `${path}.properties.${k}`), `${path}.properties.${k}`, false, seen)
+      validateNode(resolveJsonSchema(v, `${path}.properties.${k}`), `${path}.properties.${k}`, false, cx)
     }
-  if (schema.items !== undefined) validateNode(resolveJsonSchema(schema.items, `${path}.items`), `${path}.items`, false, seen)
+  if (schema.items !== undefined) validateNode(resolveJsonSchema(schema.items, `${path}.items`), `${path}.items`, false, cx)
   if (schema.minItems !== undefined && schema.maxItems !== undefined && schema.minItems > schema.maxItems)
     throw new Error(`bitgpu/chat: minItems > maxItems at ${path}`)
 }

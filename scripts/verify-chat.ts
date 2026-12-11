@@ -1951,6 +1951,67 @@ console.log('\n(Q) XML tool arguments: own keys only')
   check('undeclared keys (additionalProperties not false) stay raw strings, own, prototype untouched', u.name === 'f' && own(u.arguments, 'hasOwnProperty') === '7' && Object.hasOwn(u.arguments, '__proto__') && Object.getPrototypeOf(u.arguments) === Object.prototype)
 }
 
+// ── (R) shared definitions (diamonds of $refs) and prototype-named properties in schemas ───────
+console.log('\n(R) diamond $ref DAGs, prototype-named schema properties')
+await (async () => {
+  const { makeJsonFilter, findDiscriminator, resolveJsonSchema } = await import('../src/chat/json')
+  const { makeToolFilter } = await import('../src/chat/tools')
+  const enc = new TextEncoder()
+  // D0 = {a: D1, b: D1}, D1 = {a: D2, b: D2}, ... D40 = integer: 2^40 paths, 41 definitions
+  const defs: Record<string, JsonSchema> = { D40: { type: 'integer' } }
+  for (let i = 39; i >= 0; i--) defs[`D${i}`] = { type: 'object', additionalProperties: false, required: ['a'], properties: { a: { $ref: `#/$defs/D${i + 1}` }, b: { $ref: `#/$defs/D${i + 1}` } } }
+  const branch = (tag: string): JsonSchema => ({ type: 'object', additionalProperties: false, required: ['kind', 'v'], properties: { kind: { const: tag }, v: { $ref: '#/$defs/D0' } } })
+  const DIAMOND: JsonSchema = { type: 'object', required: ['u'], properties: { u: { oneOf: [branch('x'), branch('y')] } }, $defs: defs }
+  const t0 = performance.now()
+  const err = (() => { try { validateJsonSchema(DIAMOND); return '' } catch (e) { return (e as Error).message } })()
+  const tValid = performance.now() - t0
+  // the shared property 'v' of the two union branches is compared structurally: same definition, same key
+  check('a 40-level $ref diamond inside a discriminated union validates fast', err === '' && tValid < 300, `${tValid.toFixed(1)} ms ${err}`)
+  const diffV = { ...DIAMOND, properties: { u: { oneOf: [branch('x'), { ...branch('y'), properties: { kind: { const: 'y' }, v: { $ref: '#/$defs/D1' } } }] } } } as JsonSchema
+  const t1 = performance.now()
+  const err2 = (() => { try { validateJsonSchema(diffV); return '' } catch (e) { return (e as Error).message } })()
+  check('... and a branch whose shared property is a different definition is told apart, fast', /property 'v' differs between oneOf branches/.test(err2) && performance.now() - t1 < 300, `${(performance.now() - t1).toFixed(1)} ms`)
+  const { json, config } = miniTokenizer()
+  const tk = new ChatTokenizer(json, config)
+  const t2 = performance.now()
+  const f = makeJsonFilter(new TokenByteTable(tk), tk.eosTokenId, DIAMOND)
+  const doc = '{"u":{"kind":"x","v":{"a":{"a":{"a":'
+  for (const ch of doc) f.advance(tk.encode(ch, false)[0])
+  const next = f.filter(Array.from({ length: 256 }, (_, i) => i))
+  check('its JSON filter builds and walks 3 levels down fast', next.includes(tk.encode('{', false)[0]) && !next.includes(tk.encode('1', false)[0]) && performance.now() - t2 < 300, `${(performance.now() - t2).toFixed(1)} ms`)
+  const DT: ChatTool[] = [{ type: 'function', function: { name: 'deep', parameters: { type: 'object', properties: { u: { oneOf: [branch('x'), branch('y')] } }, $defs: defs } as JsonSchema } }]
+  const t3 = performance.now()
+  validateTools(DT, 'auto')
+  for (const format of ['json', 'xml'] as const) makeToolFilter(new TokenByteTable(tk), { tools: DT, ids: { open: 1, close: 2, eos: 3 }, forced: null, format })
+  const engine = mockEngine(tk)
+  engine.script(['ok'])
+  const chat = await createChat(engine, { tokenizer: { json, config } })
+  const r = await chat.send([{ role: 'user', content: 'x' }], { tools: DT })
+  const n = chat.countTokens([{ role: 'user', content: 'x' }], { tools: DT })
+  check('as tool parameters: validated, both grammars built, rendered (the declaration as given) and counted fast', r.text === 'ok' && n === r.inputTokenIds.length && performance.now() - t3 < 1000, `${(performance.now() - t3).toFixed(1)} ms, prompt ${n} tokens`)
+  // properties named like Object.prototype members (own keys after JSON.parse)
+  const P = JSON.parse('{"type": "object", "additionalProperties": false, "required": ["__proto__", "constructor", "toString"], "properties": {"__proto__": {"type": "integer"}, "constructor": {"type": "string"}, "toString": {"$ref": "#/$defs/B"}}, "$defs": {"B": {"type": "boolean"}}}')
+  const R = resolveJsonSchema(P)
+  check('resolving keeps a "__proto__" property an own key (and the copy\'s prototype ordinary)', Object.hasOwn(R.properties!, '__proto__') && Object.getPrototypeOf(R.properties) === Object.prototype && Object.keys(R.properties!).join() === '__proto__,constructor,toString' && R.properties!['toString'].type === 'boolean')
+  const feed = (sc: JsonSchema, t: string): { ok: boolean; complete: boolean } => { const m = new JsonMachine(sc); const ok = m.feed(enc.encode(t)); return { ok, complete: ok && m.complete } }
+  check('JSON mode: keys __proto__, constructor, toString enforced as declared', valid0(P) && feed(P, '{"__proto__":1,"constructor":"c","toString":true}').complete && !feed(P, '{"__proto__":"').ok && !feed(P, '{"valueOf').ok && !feed(P, '{"__proto__":1}').ok)
+  const reqInherited = (() => { try { validateJsonSchema({ type: 'object', required: ['toString'], properties: { a: { type: 'string' } } }); return '' } catch (e) { return (e as Error).message } })()
+  check("required: ['toString'] without such a property is refused (no inherited match)", /required key 'toString' .* is missing from properties/.test(reqInherited), reqInherited)
+  check('findDiscriminator reads own properties only', findDiscriminator([{ type: 'object', properties: { k: { enum: ['a'] } }, required: ['k', 'constructor'] }, { type: 'object', properties: { k: { enum: ['b'] } }, required: ['k', 'constructor'] }]) === 'k' && findDiscriminator(JSON.parse('[{"properties": {"constructor": {"enum": ["a"]}}, "required": ["constructor"]}, {"properties": {}, "required": ["constructor"]}]')) === null)
+  const PT: ChatTool[] = [{ type: 'function', function: { name: 'f', parameters: P } }]
+  const bo = ToolBodyMachine.bytesOf
+  const props = new Map([[bo('f'), { keys: Object.keys(R.properties!).map(bo), required: (R.required ?? []).map(bo), schemas: new Map(Object.entries(R.properties!).map(([k, v]) => [bo(k), v])) }]])
+  const xm = new ToolBodyMachineXml([bo('f')], props)
+  const xbody = '<function=f>\n<parameter=__proto__>\n1\n</parameter>\n<parameter=constructor>\nc\n</parameter>\n<parameter=toString>\ntrue\n</parameter>\n</function>'
+  const xp = parseToolCallXml(xbody, PT)
+  check('XML tools: the body grammar takes those keys; the parse gives them own and typed', xm.feed(enc.encode(xbody)) && xm.complete && xp.name === 'f' && Object.getOwnPropertyDescriptor(xp.arguments, '__proto__')?.value === 1 && Object.getOwnPropertyDescriptor(xp.arguments, 'toString')?.value === true && Object.getPrototypeOf(xp.arguments) === Object.prototype)
+  const jm = new ToolBodyMachine([bo('f')], new Map([[bo('f'), R]]))
+  const jbody = '{"name": "f", "arguments": {"__proto__": 1, "constructor": "c", "toString": false}}'
+  const jp = parseToolCall(jbody)
+  check('JSON tools: the body grammar takes those keys; the parse gives them own', jm.feed(enc.encode(jbody)) && jm.complete && Object.getOwnPropertyDescriptor(jp.arguments, '__proto__')?.value === 1 && Object.getOwnPropertyDescriptor(jp.arguments, 'toString')?.value === false && ({} as Record<string, unknown>).constructor === Object)
+})()
+function valid0(s: JsonSchema): boolean { try { validateJsonSchema(s); return true } catch { return false } }
+
 // ── (P) createRecoverableChat on mock engines that lose their device ─────────────────────────
 console.log('\n(P) createRecoverableChat (mock engines; the GPU version is in test:lost)')
 await (async () => {
