@@ -154,43 +154,45 @@ export async function createRecoverableChat(o: RecoverableChatOptions): Promise<
     if (disposed) return Promise.reject(disposedError())
     if (failed) return Promise.reject(failed)
     if (g !== gen) return recovering ?? Promise.resolve()
-    recovering ??= (async () => {
-      try {
-        release(cur)
-        for (;;) {
-          if (recoveries >= max) throw (failed = cause)
-          const attempt = ++recoveries
-          await waitVisible()
-          await pause(attempt === 1 ? 0 : Math.min(4000, 250 * 2 ** (attempt - 2)))
-          if (disposed) throw disposedError()
-          let next: RecoverableParts
-          try {
-            next = await o.create()
-          } catch (e) {
-            if (!isLost(e)) throw e // a load that fails for another reason: the caller hears it
-            info = e.info ?? info // lost again while loading: try again
-            cause = e
-            continue
-          }
-          if (disposed) {
-            release(next)
-            throw disposedError()
-          }
-          cur = next
-          gen++
-          watch(next, gen)
-          try {
-            o.onRecover?.({ attempt, info })
-          } catch {
-            // an app callback must not undo the recovery
-          }
-          return
+    if (recovering) return recovering
+    const run = (async () => {
+      release(cur)
+      for (;;) {
+        if (recoveries >= max) throw (failed = cause)
+        const attempt = ++recoveries
+        await waitVisible()
+        await pause(attempt === 1 ? 0 : Math.min(4000, 250 * 2 ** (attempt - 2)))
+        if (disposed) throw disposedError()
+        let next: RecoverableParts
+        try {
+          next = await o.create()
+        } catch (e) {
+          if (!isLost(e)) throw e // a load that fails for another reason: the caller hears it
+          info = e.info ?? info // lost again while loading: try again
+          cause = e
+          continue
         }
-      } finally {
-        recovering = null
+        if (disposed) {
+          release(next)
+          throw disposedError()
+        }
+        cur = next
+        gen++
+        watch(next, gen)
+        try {
+          o.onRecover?.({ attempt, info })
+        } catch {
+          // an app callback must not undo the recovery
+        }
+        return
       }
     })()
-    return recovering
+    recovering = run
+    const clear = (): void => {
+      if (recovering === run) recovering = null
+    }
+    run.then(clear, clear)
+    return run
   }
 
   // a loss while no call is running: recover now, not at the next call
