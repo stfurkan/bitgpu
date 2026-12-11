@@ -11,6 +11,8 @@ npm run typecheck
 npm run test:sampler  # sampler parity vs transformers.js v4.2.0
 npm run test:pld      # prompt-lookup drafter unit checks
 npm run test:chat     # bitgpu/chat: stream logic, orchestration, template/encode parity vs transformers.js
+npm run test:fetch    # the network reads (src/fetch.ts) against a mocked fetch: load progress phases,
+                      # HTTP errors, abort, Range reads
 npm run check:publish # publint + are-the-types-wrong
 npm run test:demo     # drives examples/chat.html?dev in Chrome (needs two models' weights on disk)
 ```
@@ -62,12 +64,17 @@ npm run test:hybrid                          # the Qwen3.5 hybrid on four tiny s
                                              #   packings), no weights needed (also in CI): stages and logits against numpy,
                                              #   decode against prefill, segments, snapshots, integer decode, turn endings,
                                              #   and the 1-bit model's fused projections against 0.28's bits (below)
+npm run test:lost                            # device loss, no weights needed (also in CI): the device destroyed at rest and
+                                             #   while generate / prefill / saveCache, chat and vision calls run; every call
+                                             #   must fail with DeviceLostError within 5 s, dispose() must not count as a
+                                             #   loss, and a fresh engine must give the same tokens (the 1.7B too when staged)
 node scripts/verify-vision-tower.mjs <mmproj.gguf> [picture ...] [--kernels]
                                              # one vision file against numpy, without its language model (the 9B / 27B towers);
                                              #   --kernels also asks the three linear kernels for the same bits
 npm run test:safari                          # the real Safari via safaridriver: a long prompt on the real Bonsai-1.7B with
                                              #   default settings (WebKit kills GPU jobs that run 3 s - Chrome gates cannot
-                                             #   see that), and the rolling window's bits against the default cache's. Needs
+                                             #   see that), the rolling window's bits against the default cache's, and
+                                             #   DeviceLostError for a device destroyed mid-decode. Needs
                                              #   Safari 26+ and "Allow remote automation". Local only (Safari on hosted CI
                                              #   Macs has no WebGPU adapter): run before every release.
 ```
@@ -118,7 +125,7 @@ Or serve the repo root (`python3 -m http.server 8000`) and open
 `http://localhost:8000/examples/verify.html` in a WebGPU browser and click Run. The release
 workflow runs this gate on every model before publishing (see Releasing). CI on every push covers
 the CPU-checkable parts (types, sampler math, drafter, chat, packaging) plus a real-GPU smoke job
-on the hosted Mac runners that runs the three weight-free gates (test:kernels, test:hybrid and test:vision). The headless driver also runs the baseline model once with
+on the hosted Mac runners that runs the four weight-free gates (test:kernels, test:hybrid, test:vision and test:lost). The headless driver also runs the baseline model once with
 `?nosg=1` (the no-subgroup workgroup-reduction fallback used on Firefox and older adapters), so
 that path is release-gated too - it is bit-identical to the subgroup path on the committed
 known-good ids.
@@ -144,7 +151,7 @@ git tag v0.1.1 && git push origin main v0.1.1
 
 The release workflow then runs four jobs, each holding only the permission it needs:
 
-1. `gpu-smoke` - the three weight-free real-GPU gates (`test:kernels`, `test:hybrid`, `test:vision`) on a hosted
+1. `gpu-smoke` - the four weight-free real-GPU gates (`test:kernels`, `test:hybrid`, `test:vision`, `test:lost`) on a hosted
    Mac runner, on the tagged commit.
 2. `model-gate` - the full model gate on every model (the `Model gate` workflow above), on the
    tagged commit. If one job flakes, "Re-run failed jobs" repeats only that one.

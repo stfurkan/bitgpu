@@ -57,6 +57,7 @@ jobs:
       - run: npm run test:kernels
       - run: npm run test:hybrid
       - run: npm run test:vision
+      - run: npm run test:lost
 
   model-gate:
     # The full gate on every model, on the exact commit being released.
@@ -87,6 +88,7 @@ jobs:
       - run: npm run test:chat
       - run: npm run test:gguf
       - run: npm run test:unpack
+      - run: npm run test:fetch
       - name: Tag must match package.json version
         if: github.event_name == 'push'
         run: |
