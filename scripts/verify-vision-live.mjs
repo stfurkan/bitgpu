@@ -20,12 +20,12 @@
 //
 // Needs examples/model-t2-2b-gguf with the Q2_0 weights, the mmproj-Q8_0 file and the tokenizer
 // beside the manifest; python3 with numpy and pillow; llama.cpp on PATH for the llama parts
-// (skipped with a notice otherwise). BROWSER=safari runs the page in Safari.
+// (skipped with a notice otherwise). BROWSER=safari or firefox runs the page in that browser.
 //   --write-fixture   also records the small fixture scripts/verify-t2.mjs checks on hosted CI
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { REPO, browserName, runInBrowser, serve } from './vision-driver.mjs'
+import { REPO, browserName, blankPage, runInBrowser, serveRepo } from './lib/harness.mjs'
 
 const tag = 't2-2b-gguf'
 const dir = join(REPO, 'examples', `model-${tag}`)
@@ -159,8 +159,8 @@ async function inPage({ dir, GGUF, MMPROJ, pics, question, nText, llama, fixture
   return out
 }
 
-const srv = await serve({ '/px/': cache + '/' })
-const out = await runInBrowser(srv.base, inPage, { dir: `/examples/model-${tag}`, GGUF, MMPROJ, pics: PICS, question: QUESTION, nText: N_TEXT, llama, fixturePic: FIXTURE_PIC, nFix: N_FIX })
+const srv = await serveRepo({ pages: { '/': blankPage('vision gate') }, mounts: { '/px/': cache + '/' }, range: true })
+const out = await runInBrowser(srv, inPage, { dir: `/examples/model-${tag}`, GGUF, MMPROJ, pics: PICS, question: QUESTION, nText: N_TEXT, llama, fixturePic: FIXTURE_PIC, nFix: N_FIX })
 if (!out?.ok) { srv.close(); console.log('ERROR:', out?.err ?? 'no result'); process.exit(1) }
 
 console.log(`\n${out.ua}: vision file loaded in ${(out.loadMs / 1000).toFixed(1)} s, ${out.gpuMB.toFixed(0)} MB on the GPU`)

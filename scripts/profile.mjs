@@ -6,31 +6,9 @@
 //
 // Drives examples/verify.html?model=<tag>&profile=1 (the profile() routine there), which is NOT
 // a correctness gate - run scripts/headless-verify.mjs for that.
-import { chromium } from 'playwright-core'
-import { createServer } from 'node:http'
-import { createReadStream, existsSync, readdirSync, statSync } from 'node:fs'
-import { extname, join, normalize, sep, dirname } from 'node:path'
-import { fileURLToPath } from 'node:url'
-
-const root = join(dirname(fileURLToPath(import.meta.url)), '..')
-const MIME = {
-  '.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/javascript',
-  '.json': 'application/json', '.map': 'application/json',
-  '.bin': 'application/octet-stream', '.gguf': 'application/octet-stream',
-  '.css': 'text/css', '.wgsl': 'text/plain',
-}
-function serveRepo() {
-  const server = createServer((req, res) => {
-    const url = new URL(req.url, 'http://localhost')
-    const rel = normalize(decodeURIComponent(url.pathname)).replace(/^([/\\])+/, '')
-    const path = join(root, rel)
-    if (rel.split(sep).includes('..') || !existsSync(path) || !statSync(path).isFile()) return void res.writeHead(404).end()
-    res.writeHead(200, { 'content-type': MIME[extname(path)] ?? 'application/octet-stream', 'content-length': statSync(path).size, 'cache-control': 'no-store' })
-    if (req.method === 'HEAD') return res.end()
-    createReadStream(path).pipe(res)
-  })
-  return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve({ server, port: server.address().port })))
-}
+import { existsSync, readdirSync } from 'node:fs'
+import { join } from 'node:path'
+import { REPO as root, launchChrome, serveRepo } from './lib/harness.mjs'
 
 // Which model tags to profile: CLI args, else every staged GGUF model with a fixture set.
 let tags = process.argv.slice(2)
@@ -41,15 +19,11 @@ if (tags.length === 0) {
   if (tags.length === 0) { console.error('no staged GGUF models found (examples/model-<tag>-gguf)'); process.exit(2) }
 }
 
-const { server, port } = await serveRepo()
-const browser = await chromium.launch({
-  executablePath: process.env.CHROME_BIN || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-  headless: true,
-  args: ['--enable-unsafe-webgpu', '--enable-gpu', '--use-angle=metal'],
-})
+const server = await serveRepo()
+const browser = await launchChrome()
 try {
   for (const tag of tags) {
-    const url = `http://127.0.0.1:${port}/examples/verify.html?model=${encodeURIComponent(tag)}&profile=1`
+    const url = `${server.base}/examples/verify.html?model=${encodeURIComponent(tag)}&profile=1`
     console.log(`\n===== profile ${tag} =====`)
     const page = await browser.newPage()
     page.on('pageerror', (e) => console.log('[pageerror]', e.message))

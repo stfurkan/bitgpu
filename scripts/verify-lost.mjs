@@ -9,34 +9,18 @@
 // Models: the synthetic 1-bit hybrid (and its synthetic vision file), and the dense 1.7B when it
 // is staged (examples/model-1.7b-gguf; skipped otherwise). Stage the synthetic model first:
 // `python3 tools/gen-synth-qwen35.py && npm run build` (== npm run test:lost).
-import { chromium } from 'playwright-core'
 import { readFileSync, existsSync } from 'node:fs'
-import { join, dirname, extname } from 'node:path'
-import { fileURLToPath } from 'node:url'
-import { createServer } from 'node:http'
+import { join } from 'node:path'
+import { REPO, blankPage, launchChrome, serveRepo } from './lib/harness.mjs'
 
-const REPO = join(dirname(fileURLToPath(import.meta.url)), '..')
 const SYNTH = join(REPO, 'examples', 'model-synth-qwen35')
 if (!existsSync(join(SYNTH, 'manifest.json'))) { console.log('stage the model first: python3 tools/gen-synth-qwen35.py'); process.exit(1) }
 if (!existsSync(join(REPO, 'dist', 'index.js'))) { console.log('build first: npm run build'); process.exit(1) }
 const dense = existsSync(join(REPO, 'examples', 'model-1.7b-gguf', 'manifest.json'))
-const CT = { '.js': 'text/javascript', '.json': 'application/json', '.html': 'text/html' }
-const server = createServer((req, res) => {
-  try {
-    const p = decodeURIComponent(req.url.split('?')[0])
-    if (p === '/') { res.setHeader('content-type', 'text/html'); return res.end('<!doctype html><title>lost</title>') }
-    const body = readFileSync(join(REPO, p))
-    res.setHeader('content-type', CT[extname(p)] || 'application/octet-stream')
-    res.end(body)
-  } catch { res.statusCode = 404; res.end('nf') }
-})
-await new Promise((r) => server.listen(0, '127.0.0.1', r))
-const base = `http://127.0.0.1:${server.address().port}`
+const server = await serveRepo({ pages: { '/': blankPage('lost') } })
+const base = server.base
 const ids = JSON.parse(readFileSync(join(REPO, 'test-fixtures', 'forward-synth-qwen35', 'params.json'), 'utf8')).ids
-const browser = await chromium.launch({
-  executablePath: process.env.CHROME_BIN || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-  headless: process.env.BROWSER_HEADLESS !== '0', args: ['--enable-unsafe-webgpu', '--enable-gpu', '--use-angle=metal'],
-})
+const browser = await launchChrome()
 
 // Runs in the page. Returns [name, ok, detail] rows.
 const pageRun = async ({ base, ids, dense }) => {

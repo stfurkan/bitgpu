@@ -10,11 +10,11 @@
 // bits when encoded again and under another time budget (other block cuts), and a hash of the
 // rows (to compare browsers). --kernels also encodes with every linear kernel (vit_linear,
 // vit_lintq, vit_lintq16 where the device has shader-f16) and asks for the same bits.
-// Needs python3 with numpy and pillow, and system Chrome + WebGPU (BROWSER=safari for Safari).
+// Needs python3 with numpy and pillow, and system Chrome + WebGPU (BROWSER=safari or firefox for those).
 import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, statSync } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
-import { REPO, browserName, runInBrowser, serve } from './vision-driver.mjs'
+import { REPO, browserName, blankPage, runInBrowser, serveRepo } from './lib/harness.mjs'
 
 const file = process.argv[2] && resolve(process.argv[2])
 if (!file || !existsSync(file)) { console.log('usage: node scripts/verify-vision-tower.mjs <mmproj.gguf> [picture.png ...]'); process.exit(2) }
@@ -83,8 +83,8 @@ async function inPage({ url, pics, kernels }) {
   return out
 }
 
-const srv = await serve({ '/tower/': dirname(file) + '/', '/px/': cache + '/', ...Object.fromEntries(pics.map((p, k) => [`/pic${k}/`, dirname(p) + '/'])) })
-const out = await runInBrowser(srv.base, inPage, { url: `/tower/${basename(file)}`, kernels, pics: pics.map((p, k) => ({ name: basename(p), url: `/pic${k}/${basename(p)}`, ref: `/px/${stem}--${basename(p).replace(/\.\w+$/, '')}` })) })
+const srv = await serveRepo({ pages: { '/': blankPage('vision gate') }, mounts: { '/tower/': dirname(file) + '/', '/px/': cache + '/', ...Object.fromEntries(pics.map((p, k) => [`/pic${k}/`, dirname(p) + '/'])) }, range: true })
+const out = await runInBrowser(srv, inPage, { url: `/tower/${basename(file)}`, kernels, pics: pics.map((p, k) => ({ name: basename(p), url: `/pic${k}/${basename(p)}`, ref: `/px/${stem}--${basename(p).replace(/\.\w+$/, '')}` })) })
 srv.close()
 if (!out?.ok) { console.log('ERROR:', out?.err ?? 'no result'); process.exit(1) }
 let fail = 0

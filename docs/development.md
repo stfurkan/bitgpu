@@ -79,6 +79,27 @@ npm run test:safari                          # the real Safari via safaridriver:
                                              #   Macs has no WebGPU adapter): run before every release.
 ```
 
+**Browsers and switches.** Every script that starts a browser does it through
+`scripts/lib/harness.mjs` (the static server, Chrome, Safari and the Firefox page runner), so
+the same environment variables apply to all of them:
+
+| Variable | Effect |
+| --- | --- |
+| `CHROME_BIN` | the Chrome executable (default `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome`) |
+| `CHROME_ARGS` | extra Chrome switches, split on whitespace, after the defaults (`--enable-unsafe-webgpu`, and on macOS `--enable-gpu --use-angle=metal`); a switch named here replaces a default of the same name |
+| `BROWSER_HEADLESS=0` | shows the Chrome window |
+| `BROWSER=safari` / `firefox` | runs the vision gates (`test:vision`, `test:vision:live`, `verify-vision-tower.mjs`) in that browser; the scripts that drive Chrome's page directly refuse it |
+| `FIREFOX` | the Firefox binary or `.app` the Firefox runner opens pages with |
+
+On Linux with an NVIDIA GPU (a Colab VM, for example) Chrome needs the Vulkan switches and a
+Vulkan ICD file for the driver:
+
+```sh
+CHROME_BIN=/usr/bin/google-chrome \
+CHROME_ARGS='--use-angle=vulkan --enable-features=Vulkan --disable-vulkan-surface' \
+npm run test:kernels
+```
+
 **The 1-bit hybrid against 0.28.** Since 0.29 the 1-bit hybrid (Bonsai-27B) loads the
 projections of one input as one weight, as the other models do (gate|up, run with the SwiGLU in
 one integer dispatch; q|k|v; in_qkv|z); 0.28 ran each projection on its own. `test:hybrid`

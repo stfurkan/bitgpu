@@ -26,13 +26,10 @@
 //
 //   node scripts/verify-t2.mjs [tag]        default tag: t2-2b-gguf
 // Needs system Chrome + WebGPU and a staged model (node scripts/stage-model.mjs <tag>).
-import { chromium } from 'playwright-core'
-import { createServer } from 'node:http'
-import { createReadStream, existsSync, readFileSync, realpathSync, statSync } from 'node:fs'
-import { dirname, extname, join, normalize, sep } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { existsSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { REPO as root, blankPage, launchChrome, serveRepo } from './lib/harness.mjs'
 
-const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 const tag = process.argv[2] ?? 't2-2b-gguf'
 const modelDir = join(root, 'examples', `model-${tag}`)
 const fx = join(root, 'test-fixtures', `forward-${tag}`)
@@ -51,27 +48,9 @@ const extra = ['Q2_0', 'PTQ1_0'].map(sibling).filter((f) => f !== manifest.data_
 const visionFx = existsSync(join(fx, 'vision.json')) ? JSON.parse(readFileSync(join(fx, 'vision.json'), 'utf8')) : null
 const vision = visionFx && question !== null && manifest.vision?.mmproj && existsSync(join(modelDir, manifest.vision.mmproj)) ? visionFx : null
 
-const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.json': 'application/json' }
-const server = createServer((req, res) => {
-  const rel = normalize(decodeURIComponent(new URL(req.url, 'http://x').pathname)).replace(/^([/\\])+/, '')
-  let path = join(root, rel)
-  if (rel === 'blank.html') return void res.writeHead(200, { 'content-type': 'text/html' }).end('<!doctype html><title>t2 gate</title>')
-  if (rel.split(sep).includes('..') || !existsSync(path)) return void res.writeHead(404).end()
-  path = realpathSync(path) // a hand-staged model dir is a symlink
-  if (!statSync(path).isFile()) return void res.writeHead(404).end()
-  const size = statSync(path).size
-  const range = /bytes=(\d+)-(\d+)?/.exec(req.headers.range ?? '') // fromGguf reads the header by range
-  if (range) {
-    const a = Number(range[1])
-    const b = Math.min(range[2] ? Number(range[2]) : size - 1, size - 1)
-    res.writeHead(206, { 'content-type': 'application/octet-stream', 'content-length': b - a + 1, 'content-range': `bytes ${a}-${b}/${size}` })
-    return void createReadStream(path, { start: a, end: b }).pipe(res)
-  }
-  res.writeHead(200, { 'content-type': MIME[extname(path)] ?? 'application/octet-stream', 'content-length': size, 'cache-control': 'no-store' })
-  createReadStream(path).pipe(res)
-})
-await new Promise((r) => server.listen(0, '127.0.0.1', r))
-const base = `http://127.0.0.1:${server.address().port}`
+// Range requests answered: fromGguf reads the header by range
+const server = await serveRepo({ pages: { '/blank.html': blankPage('t2 gate') }, range: true })
+const base = server.base
 
 // Runs in the page. One engine alive at a time (the gate also runs on 7 GB hosted runners).
 const pageRun = async ({ base, tag, ids, nGen, extra, question, vision, KG }) => {
@@ -308,10 +287,7 @@ const pageRun = async ({ base, tag, ids, nGen, extra, question, vision, KG }) =>
   } catch (e) { await new Promise((r) => setTimeout(r, 200)); return { ok: false, error: `during "${stage}": ${String(e && e.stack || e)}`, errors } }
 }
 
-const browser = await chromium.launch({
-  executablePath: process.env.CHROME_BIN || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-  headless: true, args: ['--enable-unsafe-webgpu', '--enable-gpu', '--use-angle=metal'],
-})
+const browser = await launchChrome()
 let fail = 0
 const check = (name, ok, detail = '') => { console.log(`  [${ok ? 'PASS' : 'FAIL'}] ${name}${detail ? '  ' + detail : ''}`); if (!ok) fail++ }
 try {

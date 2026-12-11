@@ -28,31 +28,19 @@
 //
 // The gates are the ones a q8_0-class activation quantization is held to; the run prints every
 // number so a failure says by how much.
-import { chromium } from 'playwright-core'
-import { createServer } from 'node:http'
-import { createReadStream, existsSync, readFileSync, statSync, realpathSync } from 'node:fs'
-import { dirname, extname, join, normalize, sep } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { existsSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { homedir } from 'node:os'
-const root = join(dirname(fileURLToPath(import.meta.url)), '..')
+import { launchChrome, serveRepo } from './lib/harness.mjs'
 const [tag, tokArg = '20480', optArg = '{}'] = process.argv.slice(2)
 if (!tag) { console.log('usage: node scripts/quality-int8.mjs <tag> [tokens] [options JSON]'); process.exit(1) }
 const O = { window: 512, tasks: true, ...JSON.parse(optArg) }
 const textFile = process.env.QUALITY_TEXT || join(homedir(), 'Desktop', 'bitgpu-models', 'eval', 'wikitext2-test-head.txt')
 if (!existsSync(textFile)) { console.log(`no evaluation text at ${textFile} (set QUALITY_TEXT)`); process.exit(1) }
 const text = readFileSync(textFile, 'utf8')
-const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.json': 'application/json' }
-const server = createServer((req, res) => {
-  const rel = normalize(decodeURIComponent(new URL(req.url, 'http://x').pathname)).replace(/^([/\\])+/, '')
-  let path = join(root, rel)
-  if (rel.split(sep).includes('..') || !existsSync(path)) return void res.writeHead(404).end()
-  path = realpathSync(path)
-  res.writeHead(200, { 'content-type': MIME[extname(path)] ?? 'application/octet-stream', 'content-length': statSync(path).size, 'cache-control': 'no-store' })
-  createReadStream(path).pipe(res)
-})
-await new Promise((r) => server.listen(0, '127.0.0.1', r))
-const base = `http://127.0.0.1:${server.address().port}`
-const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', headless: true, args: ['--enable-unsafe-webgpu', '--enable-gpu', '--use-angle=metal'] })
+const server = await serveRepo()
+const base = server.base
+const browser = await launchChrome()
 let failed = 0
 try {
   const page = await browser.newPage()

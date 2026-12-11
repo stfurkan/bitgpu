@@ -21,13 +21,10 @@
 // it alone. The weights (~250 MB) stream from the Hugging Face Hub unless BITGPU_MODEL_DIR points
 // at a folder that holds Bonsai-1.7B-Q1_0.gguf (BITGPU_MODEL_FILE overrides the file stem, with
 // BITGPU_MODEL=4b-gguf|8b-gguf for the other dense models).
-import { createServer } from 'node:http'
-import { createReadStream, existsSync, statSync } from 'node:fs'
-import { spawn } from 'node:child_process'
-import { extname, join, normalize, sep, dirname } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { existsSync } from 'node:fs'
+import { join } from 'node:path'
+import { REPO as root, blankPage, safariSession, serveRepo } from './lib/harness.mjs'
 
-const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 if (!existsSync(join(root, 'dist', 'index.js'))) {
   console.log('build first: npm run build')
   process.exit(1)
@@ -49,37 +46,9 @@ const WATCHDOG_MS = 3000 // WebKit's limit; a waited segment must stay clearly u
 const SEG_LIMIT_MS = 2500
 const RUN_LIMIT_MS = 12 * 60000 // the whole in-page run; the 1.7B takes about a minute on an M1
 
-const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.json': 'application/json' }
-const server = createServer((req, res) => {
-  const url = new URL(req.url, 'http://localhost')
-  if (url.pathname === '/blank.html') return res.writeHead(200, { 'content-type': 'text/html' }).end('<!doctype html><link rel="icon" href="data:,"><title>bitgpu safari gate</title>')
-  const rel = normalize(decodeURIComponent(url.pathname)).replace(/^([/\\])+/, '')
-  const path = rel.startsWith('ext/') && localDir ? join(localDir, rel.slice(4)) : join(root, rel)
-  if (rel.split(sep).includes('..') || !existsSync(path) || !statSync(path).isFile()) return res.writeHead(404).end()
-  res.writeHead(200, { 'content-type': MIME[extname(path)] ?? 'application/octet-stream', 'content-length': statSync(path).size, 'cache-control': 'no-store' })
-  createReadStream(path).pipe(res)
-})
-await new Promise((r) => server.listen(0, '127.0.0.1', r))
-const base = `http://127.0.0.1:${server.address().port}`
+const server = await serveRepo({ pages: { '/blank.html': blankPage('bitgpu safari gate') }, mounts: localDir ? { '/ext/': localDir } : {} })
+const base = server.base
 const dataUrl = localDir ? `${base}/ext/${stem}.gguf` : `https://huggingface.co/${model.repo}/resolve/main/${stem}.gguf`
-
-const DP = 4700 + Math.floor(Math.random() * 200)
-const drv = spawn('safaridriver', ['-p', String(DP)], { stdio: ['ignore', 'ignore', 'pipe'] })
-let drvErr = ''
-drv.stderr.on('data', (d) => { drvErr = (drvErr + d).slice(-2000) })
-drv.on('error', (e) => { drvErr += `spawn failed: ${e.message}` })
-// Ctrl-C or a CI cancel must not leave safaridriver (and its automation window) behind
-for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => { drv.kill(); process.exit(130) })
-const wd = async (method, path, body) => {
-  const r = await fetch(`http://127.0.0.1:${DP}${path}`, { method, headers: { 'content-type': 'application/json' }, body: body ? JSON.stringify(body) : undefined })
-  const j = await r.json()
-  if (j.value?.error && j.value?.gate === undefined && j.value?.message !== undefined) throw new Error(`${j.value.error}: ${j.value.message}`)
-  return j.value
-}
-let up = false
-for (let i = 0; i < 40 && !up; i++) {
-  try { await wd('GET', '/status'); up = true } catch { await new Promise((r) => setTimeout(r, 500)) }
-}
 
 // Runs in the page. It only STARTS the run and leaves its state in window.__gate, which the
 // driver polls: one WebDriver call held open for the whole run would hit the HTTP client's
@@ -164,20 +133,18 @@ const [base, manifestUrl, auxUrl, dataUrl, N] = arguments;
   out.done = true;
 })();`
 
-let sid
+let session
 let out
 try {
-  if (!up) throw new Error(`safaridriver did not start${drvErr ? ': ' + drvErr.trim() : ''}`)
-  sid = (await wd('POST', '/session', { capabilities: { alwaysMatch: { browserName: 'safari' } } })).sessionId
-  await wd('POST', `/session/${sid}/timeouts`, { script: 900000, pageLoad: 60000 })
-  await wd('POST', `/session/${sid}/url`, { url: `${base}/blank.html` })
+  session = await safariSession({ scriptTimeoutMs: 900000 })
+  await session.go(`${base}/blank.html`)
   const M = `${base}/models/${model.dir}`
-  await wd('POST', `/session/${sid}/execute/sync`, { script: pageFn, args: [base, `${M}/manifest.json`, `${M}/${model.file}.aux.bin`, dataUrl, PROMPT_TOKENS] })
+  await session.exec(pageFn, [base, `${M}/manifest.json`, `${M}/${model.file}.aux.bin`, dataUrl, PROMPT_TOKENS])
   const deadline = Date.now() + RUN_LIMIT_MS
   let seen = 0
   for (;;) {
     await new Promise((r) => setTimeout(r, 2000))
-    out = await wd('POST', `/session/${sid}/execute/sync`, { script: 'return window.__gate', args: [] })
+    out = await session.exec('return window.__gate')
     for (; seen < (out?.steps?.length ?? 0); seen++) console.log(`  .. ${out.steps[seen]}`)
     if (out?.done) break
     if (Date.now() > deadline) { out = { ...out, ok: false, error: `no result after ${RUN_LIMIT_MS / 60000} minutes (hang)` }; break }
@@ -185,8 +152,7 @@ try {
 } catch (e) {
   out = { ok: false, error: `driver: ${e.message}`, steps: [] }
 } finally {
-  if (sid) await wd('DELETE', `/session/${sid}`).catch(() => {})
-  drv.kill()
+  await session?.close()
   server.close()
 }
 

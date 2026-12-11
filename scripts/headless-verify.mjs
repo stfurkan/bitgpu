@@ -18,58 +18,21 @@
 //
 // With a url argument, that single URL is run against whatever server it points at
 // (no server is started).
-import { chromium } from 'playwright-core'
-import { createServer } from 'node:http'
-import { createReadStream, existsSync, readdirSync, statSync } from 'node:fs'
-import { extname, join, normalize, sep } from 'node:path'
-import { dirname } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { existsSync, readdirSync } from 'node:fs'
+import { join } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { MODELS } from './stage-model.mjs'
+import { REPO as root, launchChrome, serveRepo } from './lib/harness.mjs'
 
-const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 const BASELINE = '1.7b-gguf' // verify.html's default model; also gets the no-subgroup run
-
-const MIME = {
-  '.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/javascript',
-  '.json': 'application/json', '.map': 'application/json',
-  '.bin': 'application/octet-stream', '.gguf': 'application/octet-stream',
-  '.css': 'text/css', '.wgsl': 'text/plain',
-}
-
-/** Minimal static file server over the repo root (follows the model-dir symlinks; streams the
- *  multi-GB weight files instead of buffering). Only what verify.html needs: GET + HEAD. */
-function serveRepo() {
-  const server = createServer((req, res) => {
-    const url = new URL(req.url, 'http://localhost')
-    const rel = normalize(decodeURIComponent(url.pathname)).replace(/^([/\\])+/, '')
-    const path = join(root, rel)
-    if (rel.split(sep).includes('..') || !existsSync(path) || !statSync(path).isFile()) {
-      res.writeHead(404).end()
-      return
-    }
-    const size = statSync(path).size
-    res.writeHead(200, {
-      'content-type': MIME[extname(path)] ?? 'application/octet-stream',
-      'content-length': size,
-      'cache-control': 'no-store',
-    })
-    if (req.method === 'HEAD') return res.end()
-    createReadStream(path).pipe(res)
-  })
-  return new Promise((resolve) => {
-    server.listen(0, '127.0.0.1', () => resolve({ server, port: server.address().port }))
-  })
-}
 
 let urls
 let server = null
 if (process.argv[2]) {
   urls = [process.argv[2]]
 } else {
-  const started = await serveRepo()
-  server = started.server
-  const BASE = `http://127.0.0.1:${started.port}/examples/verify.html`
+  server = await serveRepo()
+  const BASE = `${server.base}/examples/verify.html`
   const nosgAll = process.env.NOSG === 'all'
   const only = process.env.MODELS ? new Set(process.env.MODELS.split(',').map((t) => t.trim()).filter(Boolean)) : null
   urls = []
@@ -124,11 +87,7 @@ if (process.argv[2]) {
   }
 }
 
-const browser = await chromium.launch({
-  executablePath: process.env.CHROME_BIN || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-  headless: true,
-  args: ['--enable-unsafe-webgpu', '--enable-gpu', '--use-angle=metal'],
-})
+const browser = await launchChrome()
 let allOk = true
 try {
   for (const url of urls) {

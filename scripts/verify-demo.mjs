@@ -12,14 +12,11 @@
 //     With ternary-bonsai-2-2b-gguf/Ternary-Bonsai-2-2B-mmproj-Q8_0.gguf there too, the picture
 //     checks run: attach, a reply about the picture, the encoder fetched only then, and a
 //     reloaded session that continues without it.
-import { chromium } from 'playwright-core'
-import { createServer } from 'node:http'
-import { createReadStream, existsSync, statSync } from 'node:fs'
-import { dirname, extname, join, normalize, sep } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { existsSync } from 'node:fs'
+import { join } from 'node:path'
 import { homedir } from 'node:os'
+import { REPO as root, launchChrome, serveRepo } from './lib/harness.mjs'
 
-const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 const dir = process.argv[2] || join(homedir(), 'Desktop', 'bitgpu-models')
 const LOCAL = [
   [/\/Bonsai-1\.7B-(gguf|ONNX)\/resolve\/main\/(.+)$/, 'bonsai-1.7b-gguf'],
@@ -29,19 +26,10 @@ for (const f of ['bonsai-1.7b-gguf/Bonsai-1.7B-Q1_0.gguf', 'ternary-bonsai-2-2b-
   if (!existsSync(join(dir, f))) { console.log(`missing ${join(dir, f)}`); process.exit(1) }
 if (!existsSync(join(root, 'dist', 'index.js'))) { console.log('build first: npm run build'); process.exit(1) }
 
-const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.json': 'application/json' }
-const server = createServer((req, res) => {
-  const url = new URL(req.url, 'http://x')
-  // the Hub's files, from disk (the route below redirects the page's Hub requests here)
-  const hub = url.pathname.startsWith('/__hub/') ? join(dir, normalize(decodeURIComponent(url.pathname.slice(7)))) : null
-  const path = hub ?? join(root, normalize(decodeURIComponent(url.pathname)).replace(/^([/\\])+/, ''))
-  if (path.split(sep).includes('..') || !existsSync(path) || !statSync(path).isFile()) return void res.writeHead(404).end()
-  res.writeHead(200, { 'content-type': MIME[extname(path)] ?? 'application/octet-stream', 'content-length': statSync(path).size, 'cache-control': 'no-store', 'access-control-allow-origin': '*' })
-  createReadStream(path).pipe(res)
-})
-await new Promise((r) => server.listen(0, '127.0.0.1', r))
-const base = `http://127.0.0.1:${server.address().port}`
-const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', headless: true, args: ['--enable-unsafe-webgpu', '--enable-gpu', '--use-angle=metal'] })
+// the Hub's files from disk under /__hub/ (the route below redirects the page's Hub requests there)
+const server = await serveRepo({ mounts: { '/__hub/': dir }, cors: true })
+const base = server.base
+const browser = await launchChrome()
 let fails = 0
 const check = (ok, label, detail = '') => { console.log(`  [${ok ? 'PASS' : 'FAIL'}] ${label}${detail ? `  ${detail}` : ''}`); if (!ok) fails++ }
 try {

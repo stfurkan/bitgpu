@@ -15,14 +15,11 @@
 // Binding convention (matches bitgpu shaders): 0 = Params uniform, 1..k = input storage (read),
 // k+1 = output storage (read_write). Needs system Chrome + WebGPU (a LOCAL gate, like verify:headless).
 //   python tools/gen-kernel-cases.py && node scripts/verify-kernels.mjs   (== npm run test:kernels)
-import { chromium } from 'playwright-core'
 import { readFileSync, readdirSync, existsSync } from 'node:fs'
-import { join, dirname } from 'node:path'
-import { fileURLToPath } from 'node:url'
-import { createServer } from 'node:http'
+import { join } from 'node:path'
+import { REPO, blankPage, launchChrome, serveRepo } from './lib/harness.mjs'
 import { stripTypeScriptTypes } from 'node:module'
 
-const REPO = join(dirname(fileURLToPath(import.meta.url)), '..')
 // the specializer, from its TypeScript source: as a module here and as text for the page
 const unrollJs = stripTypeScriptTypes(readFileSync(join(REPO, 'src', 'unroll.ts'), 'utf8'))
 const unrollUrl = 'data:text/javascript,' + encodeURIComponent(unrollJs)
@@ -134,14 +131,9 @@ const files = readdirSync(casesDir).filter((f) => f.endsWith('.json'))
 if (!files.length) { console.log('no cases (run tools/gen-kernel-cases.py first)'); process.exit(1) }
 
 // WebGPU needs a secure context (localhost qualifies); serve a blank page.
-const server = createServer((_req, res) => { res.setHeader('content-type', 'text/html'); res.end('<!doctype html><title>kh</title>') })
-await new Promise((r) => server.listen(0, '127.0.0.1', r))
-const port = server.address().port
-const browser = await chromium.launch({
-  executablePath: process.env.CHROME_BIN || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-  headless: true,
-  args: ['--enable-unsafe-webgpu', '--enable-gpu', '--use-angle=metal'],
-})
+const server = await serveRepo({ pages: { '/': blankPage('kh') } })
+const port = server.port
+const browser = await launchChrome()
 let fails = 0
 const outByName = new Map() // sameAs: outputs that must be bit-identical between two cases
 const sameAs = []

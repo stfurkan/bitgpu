@@ -5,14 +5,11 @@
 //
 //   node scripts/verify-hybrid.mjs --write-unfused-ref <dist>   writes UNFUSED_REF (below) from
 //                                                               the build in <dist>, then exits
-import { chromium } from 'playwright-core'
 import { readFileSync, existsSync, writeFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
-import { join, dirname, extname, resolve } from 'node:path'
-import { fileURLToPath } from 'node:url'
-import { createServer } from 'node:http'
+import { join, resolve } from 'node:path'
+import { REPO, blankPage, launchChrome, serveRepo } from './lib/harness.mjs'
 
-const REPO = join(dirname(fileURLToPath(import.meta.url)), '..')
 const MODEL = join(REPO, 'examples', 'model-synth-qwen35')
 const FX = join(REPO, 'test-fixtures', 'forward-synth-qwen35')
 // The 1-bit hybrid's projections of one input run fused (one integer dispatch for gate|up with
@@ -24,27 +21,13 @@ const UNFUSED_REF = join(FX, 'unfused-0.28.json')
 const WRITE_REF = process.argv.includes('--write-unfused-ref') ? resolve(process.argv[process.argv.indexOf('--write-unfused-ref') + 1] ?? '') : null
 if (!existsSync(join(MODEL, 'manifest.json'))) { console.log('stage the model first: python tools/gen-synth-qwen35.py'); process.exit(1) }
 if (!existsSync(join(WRITE_REF ?? join(REPO, 'dist'), 'index.js'))) { console.log(WRITE_REF ? `no build in ${WRITE_REF}` : 'build first: npm run build'); process.exit(1) }
-const CT = { '.js': 'text/javascript', '.json': 'application/json', '.bin': 'application/octet-stream', '.map': 'application/json' }
-
-const server = createServer((req, res) => {
-  try {
-    const p = decodeURIComponent(req.url.split('?')[0])
-    if (p === '/') { res.setHeader('content-type', 'text/html'); return res.end('<!doctype html><title>h</title>') }
-    const body = WRITE_REF && p.startsWith('/ref-dist/') ? readFileSync(join(WRITE_REF, p.slice('/ref-dist/'.length))) : readFileSync(join(REPO, p))
-    res.setHeader('content-type', CT[extname(p)] || 'application/octet-stream')
-    res.end(body)
-  } catch { res.statusCode = 404; res.end('nf') }
-})
-await new Promise((r) => server.listen(0, '127.0.0.1', r))
-const port = server.address().port
+const server = await serveRepo({ pages: { '/': blankPage('h') }, mounts: WRITE_REF ? { '/ref-dist/': WRITE_REF } : {} })
+const port = server.port
 const params = JSON.parse(readFileSync(join(FX, 'params.json'), 'utf8'))
 const f32 = (n) => new Float32Array(readFileSync(join(FX, n)).buffer.slice(0))
 const golden = { embed: f32('embed.bin'), layer0: f32('layer0.bin'), finalnorm: f32('finalnorm.bin'), logits: f32('logits.bin') }
 
-const browser = await chromium.launch({
-  executablePath: process.env.CHROME_BIN || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-  headless: true, args: ['--enable-unsafe-webgpu', '--enable-gpu', '--use-angle=metal'],
-})
+const browser = await launchChrome()
 // The synthetic 1-bit hybrid through every arithmetic (float f32 and f16, integer; with and
 // without subgroups): decode steps from an empty cache, prefill passes of several row counts
 // (each row-count kernel: one row, the multi-row ones, the tiled one with leftover rows) and

@@ -21,10 +21,11 @@
 //   7. errors: a vision file for another hidden size, embeds on a dense model shape
 //
 //   python3 tools/gen-synth-qwen35.py && npm run build && node scripts/verify-vision.mjs
-// Needs system Chrome + WebGPU. BROWSER=safari runs it through safaridriver.
+// Needs system Chrome + WebGPU. BROWSER=safari runs it through safaridriver, BROWSER=firefox in
+// the installed Firefox (scripts/lib/harness.mjs).
 import { existsSync, readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
-import { REPO, runInBrowser, serve } from './vision-driver.mjs'
+import { REPO, blankPage, runInBrowser, serveRepo } from './lib/harness.mjs'
 
 const FX = join(REPO, 'test-fixtures', 'vision-synth')
 const MODEL = join(REPO, 'examples', 'model-synth-qwen35')
@@ -209,8 +210,8 @@ async function inPage({ params }) {
   return out
 }
 
-const srv = await serve()
-const out = await runInBrowser(srv.base, inPage, { params })
+const srv = await serveRepo({ pages: { '/': blankPage('vision gate') }, range: true })
+const out = await runInBrowser(srv, inPage, { params })
 srv.close()
 if (!out?.ok) { console.log('ERROR:', out?.err ?? 'no result'); process.exit(1) }
 console.log(`${out.ua}: tower ${out.info.blocks} blocks x ${out.info.C}, ${out.info.heads} heads, ${(out.info.gpuBytes / 1024).toFixed(0)} KB on the GPU; shader-f16 ${out.f16 ? 'on (vit_lintq16)' : 'off (vit_lintq)'}`)

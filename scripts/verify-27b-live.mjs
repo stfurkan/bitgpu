@@ -14,29 +14,17 @@
 //      telltale is an impossibly FAST prefill). Also reports the prefill speedup.
 //   B. Typed tool calling end-to-end: schema-enforced number + enum parameter values through the
 //      real model at its model-card sampling settings, including the cache-reusing round trip.
-import { chromium } from 'playwright-core'
-import { createServer } from 'node:http'
-import { createReadStream, existsSync, statSync } from 'node:fs'
+import { existsSync } from 'node:fs'
 import { execSync } from 'node:child_process'
-import { extname, join, normalize, sep, dirname } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { join } from 'node:path'
+import { REPO as root, launchChrome, serveRepo } from './lib/harness.mjs'
 
-const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 if (!existsSync(join(root, 'dist', 'index.js'))) {
   console.log('build first: npm run build')
   process.exit(1)
 }
-const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.json': 'application/json' }
-const server = createServer((req, res) => {
-  const url = new URL(req.url, 'http://localhost')
-  const rel = normalize(decodeURIComponent(url.pathname)).replace(/^([/\\])+/, '')
-  const path = join(root, rel)
-  if (rel.split(sep).includes('..') || !existsSync(path) || !statSync(path).isFile()) return res.writeHead(404).end()
-  res.writeHead(200, { 'content-type': MIME[extname(path)] ?? 'application/octet-stream', 'content-length': statSync(path).size, 'cache-control': 'no-store', 'access-control-allow-origin': '*' })
-  createReadStream(path).pipe(res)
-})
-await new Promise((r) => server.listen(0, '127.0.0.1', r))
-const port = server.address().port
+const server = await serveRepo({ cors: true })
+const port = server.port
 
 // abort rather than fill a small disk (swap grows while the 27B runs on 8 GB machines)
 const freeGiB = () => Number(execSync("df -g / | tail -1 | awk '{print $4}'").toString().trim())
@@ -48,11 +36,7 @@ const guard = setInterval(() => {
   }
 }, 20000)
 
-const browser = await chromium.launch({
-  executablePath: process.env.CHROME_BIN || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-  headless: true,
-  args: ['--enable-unsafe-webgpu', '--enable-gpu', '--use-angle=metal', '--disk-cache-size=104857600'],
-})
+const browser = await launchChrome({ args: ['--disk-cache-size=104857600'] })
 const page = await browser.newPage()
 page.on('console', (m) => console.log(`[page] ${m.text()}`))
 page.on('pageerror', (e) => console.log(`[pageerror] ${e.message}`))

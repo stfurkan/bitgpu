@@ -20,26 +20,11 @@
 // It instruments WebGPU in the page (dispatchWorkgroups, beginComputePass, ...) and drives
 // engine.profileDecode, so it needs no engine support beyond the pipeline labels. Run it on the
 // built package: npm run build first. Numbers drift with temperature: compare builds back to back.
-import { chromium } from 'playwright-core'
-import { createServer } from 'node:http'
-import { createReadStream, existsSync, statSync, realpathSync } from 'node:fs'
-import { dirname, extname, join, normalize, sep } from 'node:path'
-import { fileURLToPath } from 'node:url'
-const root = join(dirname(fileURLToPath(import.meta.url)), '..')
+import { launchChrome, serveRepo } from './lib/harness.mjs'
 const [tag, mode = 'decode', pfArg = '256', extraArg = ''] = process.argv.slice(2)
-const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.json': 'application/json' }
-const server = createServer((req, res) => {
-  const rel = normalize(decodeURIComponent(new URL(req.url, 'http://x').pathname)).replace(/^([/\\])+/, '')
-  let path = join(root, rel)
-  if (rel.split(sep).includes('..') || !existsSync(path)) return void res.writeHead(404).end()
-  path = realpathSync(path)
-  res.writeHead(200, { 'content-type': MIME[extname(path)] ?? 'application/octet-stream', 'content-length': statSync(path).size, 'cache-control': 'no-store' })
-  createReadStream(path).pipe(res)
-})
-await new Promise((r) => server.listen(0, '127.0.0.1', r))
-const base = `http://127.0.0.1:${server.address().port}`
-const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', headless: true,
-  args: ['--enable-unsafe-webgpu', '--enable-gpu', '--use-angle=metal', '--enable-webgpu-developer-features', ...(process.env.CHROME_ARGS ? process.env.CHROME_ARGS.split(' ') : [])] })
+const server = await serveRepo()
+const base = server.base
+const browser = await launchChrome({ args: ['--enable-webgpu-developer-features'] })
 try {
   const page = await browser.newPage()
   page.on('pageerror', (e) => console.log('[pageerror]', e.message))

@@ -28,7 +28,7 @@ const SAFE = [
   /^tools\//, // offline Python oracles; a changed fixture is caught under test-fixtures/
   /^examples\/(chat|benchmark|worker)\.(html|js)$/, // demos, not the gate page
   /^src\/chat\//, // CPU-side chat layer: test:chat + the FAST gate's chat section cover it
-  /^scripts\/(verify-(sampler|pld|chat|gguf|unpack)\.ts|verify-(kernels|hybrid|safari|27b-live|t2|vision|vision-live|vision-tower)\.mjs|vision-driver\.mjs|profile\.mjs|benchmark\.mjs|gate-level\.mjs)$/,
+  /^scripts\/(verify-(sampler|pld|chat|gguf|unpack)\.ts|verify-(kernels|hybrid|safari|27b-live|t2|vision|vision-live|vision-tower)\.mjs|verify-firefox\.mjs|profile\.mjs|benchmark\.mjs|gate-level\.mjs)$/,
 ]
 
 let base = process.argv[2]
