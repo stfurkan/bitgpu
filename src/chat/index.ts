@@ -9,6 +9,7 @@
 // The two text libraries (@huggingface/tokenizers, @huggingface/jinja - pure JS, Apache-2.0)
 // are inlined into dist/chat.js at build time, the same way the engine inlines its WGSL:
 // `bitgpu` stays a zero-dependency package, and importing plain `bitgpu` never loads chat code.
+import { fetchJson } from '../fetch'
 import type { Engine, GenerateOptions, GenerateResult, KvSnapshot, PromptEmbeds, TokenLogprobs } from '../types'
 import { ChatTokenizer, type ChatImage, type ChatMessage, type DecoderStream, type ReasoningEffort } from './tokenizer'
 import { ThinkSplitter, StopScanner, ThinkBudget } from './think'
@@ -332,13 +333,7 @@ export async function createChat(engine: Engine, options: ChatOptions): Promise<
     const jsonUrl = options.tokenizerJsonUrl ?? (base ? `${base}/tokenizer.json` : null)
     const cfgUrl = options.tokenizerConfigUrl ?? (base ? `${base}/tokenizer_config.json` : null)
     if (!jsonUrl || !cfgUrl) throw new Error('bitgpu/chat: provide modelUrl, tokenizerJsonUrl+tokenizerConfigUrl, or a preloaded tokenizer')
-    const get =
-      options.fetchJson ??
-      (async (url: string): Promise<unknown> => {
-        const res = await fetch(url)
-        if (!res.ok) throw new Error(`bitgpu/chat: fetch ${url} failed: HTTP ${res.status}`)
-        return res.json()
-      })
+    const get = options.fetchJson ?? ((url: string): Promise<unknown> => fetchJson(url, 'bitgpu/chat'))
     const [json, cfg] = await Promise.all([get(jsonUrl), get(cfgUrl)])
     tk = new ChatTokenizer(json, cfg as Record<string, unknown>)
   }

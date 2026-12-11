@@ -18,6 +18,7 @@
 // embedding + lm_head in Q1_0 (ggml tensor type 41), F32 norms/conv/decay params, plain or YaRN
 // rope - the PrismML Bonsai 1-bit releases. Anything else fails loudly here, not as garbage output.
 import type { HadamardArch, Manifest, ManifestRef, ManifestSampling, ManifestTensor } from './types'
+import { fetchRange } from './fetch'
 import { OutOfData, parseHeader, type Header } from './gguf-header'
 
 export interface GgufModel {
@@ -108,35 +109,10 @@ const NORM: Record<string, string> = {
   attn_k_norm: 'attn.k_norm',
 }
 
-/** Default ranged fetch. Servers that ignore `Range` (HTTP 200) are handled by reading the
- *  stream only up to the needed length and cancelling - the weights are never downloaded. */
-async function fetchRangeHttp(url: string, off: number, len: number): Promise<ArrayBuffer> {
-  const res = await fetch(url, { headers: { Range: `bytes=${off}-${off + len - 1}` } })
-  if (!res.ok) throw new Error(`bitgpu/gguf: fetch ${url} failed: HTTP ${res.status}`)
-  if (res.status === 206) return res.arrayBuffer()
-  // Range ignored: take the first off+len bytes off the stream, then cancel the rest.
-  if (!res.body) throw new Error(`bitgpu/gguf: ${url} has no readable body`)
-  const reader = res.body.getReader()
-  const out = new Uint8Array(len)
-  let seen = 0 // bytes of the FILE consumed so far
-  let filled = 0 // bytes of `out` filled so far
-  for (;;) {
-    const { done, value } = await reader.read()
-    if (done) break
-    const start = Math.max(off - seen, 0)
-    if (value.byteLength > start) {
-      const take = Math.min(value.byteLength - start, len - filled)
-      out.set(value.subarray(start, start + take), filled)
-      filled += take
-    }
-    seen += value.byteLength
-    if (filled >= len) {
-      reader.cancel().catch(() => {})
-      break
-    }
-  }
-  return out.buffer.slice(0, filled) as ArrayBuffer
-}
+/** Default ranged fetch (src/fetch.ts): a Range request, and for a server that ignores ranges
+ *  (HTTP 200) the stream read only up to the needed length and cancelled - the weights are never
+ *  downloaded. */
+const fetchRangeHttp = (url: string, off: number, len: number): Promise<ArrayBuffer> => fetchRange(url, off, len, 'bitgpu/gguf')
 
 /** The two expansion tables the kernels use, generated from their defining property:
  *  LSB-first sign bits -> per-weight codes around the recipe midpoints (2-bit: {1,3},

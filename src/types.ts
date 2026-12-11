@@ -131,12 +131,18 @@ export interface Manifest {
 /** Progress event emitted while a model loads. The phases overlap: the weights download and the pipeline compilation run
  *  at the same time, so `'pipelines'` is reported when compilation starts, `'weights'` events
  *  (with byte counts) follow while the file streams, and `'pipelines'` is reported once more if
- *  the weights finish first. Treat the latest event as the current status. */
+ *  the weights finish first. Treat the latest event as the current status.
+ *
+ *  Order: `'manifest'`, `'weights'` (no byte counts: the weights request has gone out), `'aux'`
+ *  events while the small aux file downloads (only when it is fetched with a known length; not
+ *  with an in-memory `aux` or a `fetchArrayBuffer` override), `'pipelines'`, then `'weights'`
+ *  events with byte counts. Up to 0.28 the aux file's byte counts were reported under
+ *  `'weights'`. */
 export interface LoadProgress {
-  phase: 'manifest' | 'weights' | 'pipelines'
-  /** Bytes fetched so far (weights phase only). */
+  phase: 'manifest' | 'weights' | 'aux' | 'pipelines'
+  /** Bytes fetched so far (`'weights'`: of the weights file; `'aux'`: of the aux file). */
   loaded?: number
-  /** Total bytes to fetch (weights phase only). */
+  /** Total bytes to fetch (`'weights'`: of the weights file; `'aux'`: of the aux file). */
   total?: number
 }
 

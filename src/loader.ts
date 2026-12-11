@@ -6,6 +6,7 @@
 //   signTables          the byte -> sign-bits table and the two weight values, from luts.tgt2
 //   planWeights         every weight buffer's size, before the device exists (limits negotiation)
 //   createWeightLoader  create the weight buffers and stream the data file into them
+import { fetchStream } from './fetch'
 import type { EngineOptions, Manifest, ManifestArch, ManifestRef as Ref, ManifestTensor } from './types'
 import { splitPtq10, splitScaleFirst, ternaryPlanes, widenBf16, type Push } from './unpack'
 
@@ -291,9 +292,7 @@ export function planWeights(manifest: Manifest, headShared: boolean): { needBind
 export async function openDataStream(opts: EngineOptions, dataUrl: string): Promise<ReadableStream<Uint8Array>> {
   if (opts.fetchStream) return opts.fetchStream(dataUrl)
   if (opts.fetchArrayBuffer) return new Response(await opts.fetchArrayBuffer(dataUrl)).body as ReadableStream<Uint8Array>
-  const res = await fetch(dataUrl)
-  if (!res.ok) throw new Error(`bitgpu: fetch ${dataUrl} failed: HTTP ${res.status}`)
-  return res.body ?? (new Response(await res.arrayBuffer()).body as ReadableStream<Uint8Array>)
+  return (await fetchStream(dataUrl, 'bitgpu', { noBody: 'empty' })).stream
 }
 
 /** Create every weight buffer and wire it to its byte range of the data file. `stream()` then

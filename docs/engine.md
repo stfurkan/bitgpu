@@ -57,6 +57,23 @@ await engine.generate(promptTokenIds, { repetitionPenalty: 1.15, noRepeatNgramSi
 engine.dispose()
 ```
 
+### Load progress (`onProgress`)
+
+`onProgress` receives `{ phase, loaded?, total? }`. The phases overlap, so treat the latest
+event as the current status:
+
+| Phase | When | `loaded` / `total` |
+| --- | --- | --- |
+| `'manifest'` | the manifest is being read | - |
+| `'weights'` | first without byte counts when the weights request goes out, then with them while the weights file streams into GPU memory | bytes of the weights file |
+| `'aux'` | the small aux file (lookup tables and sign vectors, 1.5 to 30 KB for the published models) downloads; only when it is fetched with a known length, not with an in-memory `aux` (`bitgpu/gguf`) or a `fetchArrayBuffer` override | bytes of the aux file |
+| `'pipelines'` | the kernels compile (while the weights stream), and again if the weights finish first | - |
+
+A progress bar for the download should follow `'weights'` events with byte counts. Up to
+0.28 the aux file's byte counts came as `'weights'` events, so such a bar briefly showed the aux
+file filling before the weights started; since 0.29 they are `'aux'` events. A handler that
+switches over `phase` with no default branch now also sees `'aux'`.
+
 ### Rows in place of tokens (`embeds`)
 
 `generate`, `prefill` and `forward` take `embeds: [{ at, rows, grid }]`: `rows`

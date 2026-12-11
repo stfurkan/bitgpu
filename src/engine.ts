@@ -14,6 +14,7 @@
 // src/pipelines.ts, dispatch in src/runtime.ts, the kernel choice per op in src/ops.ts, and
 // the per-architecture layer runners in src/layers/.
 import { GpuOutOfMemoryError, WebGPUUnavailableError } from './errors'
+import { fetchBytes, fetchJson } from './fetch'
 import { createDenseLayer } from './layers/dense'
 import { createHybridLayer, hybridScratchPerTok as hybridScratchBytesPerTok, RECUR_FLUSH } from './layers/hybrid'
 import { checkManifest, createAuxReader, createWeightLoader, finalNormName, isHeadShared, openDataStream, planWeights, signTables, synthRope, weightFormat } from './loader'
@@ -172,48 +173,17 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   if (opts.manifest && !modelDir && !opts.dataUrl)
     throw new Error('createEngine: an in-memory manifest needs dataUrl (or modelUrl) for the weights file')
   const powerPreference = opts.powerPreference ?? 'high-performance'
-  const fetchJson =
-    opts.fetchJson ??
-    (async (url: string) => {
-      const res = await fetch(url)
-      if (!res.ok) throw new Error(`bitgpu: fetch ${url} failed: HTTP ${res.status}`)
-      if ((res.headers.get('content-type') ?? '').includes('text/html'))
-        throw new Error(`bitgpu: ${url} returned HTML, not JSON (a SPA fallback is probably serving index.html for missing model files)`)
-      return res.json()
-    })
-  const fetchBytes =
-    opts.fetchArrayBuffer ??
-    (async (url: string) => {
-      const res = await fetch(url)
-      if (!res.ok) throw new Error(`bitgpu: fetch ${url} failed: HTTP ${res.status}`)
-      const total = Number(res.headers.get('content-length') ?? 0)
-      if (!res.body || !total) return res.arrayBuffer()
-      // Stream so onProgress can report the (multi-hundred-MB) weights download.
-      const reader = res.body.getReader()
-      const chunks: Uint8Array[] = []
-      let loaded = 0
-      for (;;) {
-        const { done, value } = await reader.read()
-        if (done) break
-        chunks.push(value)
-        loaded += value.byteLength
-        opts.onProgress?.({ phase: 'weights', loaded, total })
-      }
-      const out = new Uint8Array(loaded)
-      let p = 0
-      for (const c of chunks) {
-        out.set(c, p)
-        p += c.byteLength
-      }
-      return out.buffer
-    })
+  const getJson = opts.fetchJson ?? ((url: string) => fetchJson(url, 'bitgpu', { rejectHtml: true }))
+  // The aux file is small (1.5-30 KB for the published models). Its download reports progress
+  // as its own phase, so a 'weights' event's byte counts are always the weights file's.
+  const getBytes = opts.fetchArrayBuffer ?? ((url: string) => fetchBytes(url, 'bitgpu', { onProgress: (loaded, total) => opts.onProgress?.({ phase: 'aux', loaded, total }) }))
 
   if (typeof navigator === 'undefined' || !navigator.gpu) {
     throw new WebGPUUnavailableError('WebGPU is not available (no navigator.gpu). Use a WebGPU-capable browser over a secure context.')
   }
 
   opts.onProgress?.({ phase: 'manifest' })
-  const manifest = opts.manifest ?? ((await fetchJson(opts.manifestUrl ?? `${modelDir}/manifest.json`)) as Manifest)
+  const manifest = opts.manifest ?? ((await getJson(opts.manifestUrl ?? `${modelDir}/manifest.json`)) as Manifest)
   opts.onProgress?.({ phase: 'weights' })
   const dataUrl = opts.dataUrl ?? `${modelDir}/${manifest.data_file}`
   // Cold-start overlap, part 1: the weights are the long pole of a first load, so their request
@@ -236,7 +206,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
     // to a tight ArrayBuffer so the offset math below stays identical to the fetched path.
     aux = opts.aux instanceof Uint8Array ? new Uint8Array(opts.aux).buffer : opts.aux
   } else {
-    aux = await fetchBytes(opts.auxUrl ?? `${modelDir}/${manifest.aux_file}`)
+    aux = await getBytes(opts.auxUrl ?? `${modelDir}/${manifest.aux_file}`)
   }
   const A = manifest.arch
   const T = manifest.tensors
