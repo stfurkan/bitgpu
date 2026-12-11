@@ -146,7 +146,7 @@ console.log('gen-presets --check...')
 // ── 7. no machine-local path in a tracked file (a scratch folder, a home directory) ──
 console.log('tracked files...')
 {
-  const pat = ['/private/' + 'tmp', 'claude-' + '501', '/' + 'Users/']
+  const pat = ['/private/' + 'tmp', '/' + 'Users/', '/' + 'home/']
   const r = spawnSync('git', ['grep', '-n', '-I', '-F', ...pat.flatMap((x) => ['-e', x])], { encoding: 'utf8', cwd: root })
   const hits = r.status === 0 ? r.stdout.trim().split('\n') : []
   check('no tracked file names a machine-local path (git grep)', r.status === 1 && hits.length === 0, hits.slice(0, 3).join(' | ') || (r.status !== 1 ? `git grep status ${r.status}` : ''))
