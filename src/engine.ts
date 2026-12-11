@@ -72,8 +72,6 @@ interface EngineInternal extends Engine {
   visionHost: { hidden: number; mmprojUrl: string | null; ok: boolean }
   /** Raw decode with the per-kernel profiling switch (`full`) and sync depth exposed. */
   profileDecode(ids: number[], nTokens: number, full?: Set<string> | null, syncN?: number): Promise<RawGenResult>
-  /** Differential debug: one decode step through the fast and slow paths, checkpoint by checkpoint. */
-  debugDecode(prefillIds: number[]): Promise<{ fast: Record<string, Float32Array>; slow: Record<string, Float32Array> }>
   /** Debug: GPU base + penalized logits + top-K for a prefill, to diff the sampler kernels vs CPU math. */
   debugSampler(ids: number[], genOpts: GenerateOptions): Promise<{ base: Float32Array; penalized: Float32Array; candIds: Uint32Array; candVals: Float32Array }>
   /** Debug: integer decode on or off for everything that follows (the float kernels are always compiled). */
@@ -842,7 +840,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
     // slot pool. Protected from recycling: the caller's input `h` (forward() reads the embed batch
     // back after submit) and layer 0's output (forward()'s layer0 checkpoint) - and every layer's
     // returned hidden until the NEXT layer has consumed it.
-    const useArena = !rt.pool && !rt.DBG0 && !rt.SNR // DBG0 and SNR capture buffers for post-submit readback - reuse would overwrite them
+    const useArena = !rt.pool && !rt.SNR // SNR captures buffers for post-submit readback - reuse would overwrite them
     let layer0: GPUBuffer | null = null
     let cur = h
     if (useArena) rt.arena = rt.arena ?? new Map()
@@ -1928,63 +1926,6 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
     }
   }
 
-  // Run ONE decode step at the same position through the fused path and the slow (known-good) path
-  // and return layer-0 checkpoints + final norm + logits for each, so a divergence pinpoints the
-  // first fused kernel that differs.
-  async function debugDecode(prefillIds: number[]): Promise<{ fast: Record<string, Float32Array>; slow: Record<string, Float32Array> }> {
-    // Overwrites K/V from position 0: whatever conversation the cache held is unusable after this
-    // (same rule as forward()); invalidate FIRST so no later reuse/save touches the clobbered rows.
-    fullHistory = []
-    cacheLen = 0
-    await ensureKvCapacity(prefillIds.length + 1)
-    rt.transients = []
-    const encP = device.createCommandEncoder()
-    stack(encP, embedBatch(encP, prefillIds), prefillIds.length, 0)
-    device.queue.submit([encP.finish()])
-    await device.queue.onSubmittedWorkDone()
-    const pos = prefillIds.length,
-      tok = prefillIds[prefillIds.length - 1]
-    const runStep = async (forceSlow: boolean): Promise<Record<string, Float32Array>> => {
-      rt.FORCE_SLOW = forceSlow
-      rt.DBG0 = {}
-      const enc = device.createCommandEncoder()
-      const r = stack(enc, embedBatch(enc, [tok]), 1, pos)
-      const lg = device.createBuffer({ size: W.lm_head.N! * 4, usage: S_ | CS })
-      rt.transients?.push(lg)
-      const pass = enc.beginComputePass()
-      lmHead(pass, r.fn, 1, lg)
-      pass.end()
-      device.queue.submit([enc.finish()])
-      await device.queue.onSubmittedWorkDone()
-      const ck: Record<string, Float32Array> = {}
-      for (const [name, b] of Object.entries(rt.DBG0!)) ck[name] = await readback(b, b.size / 4)
-      const off = pos * KV * Dh
-      if (!kv16 && !kv8 && kvLayers.length) {
-        // f32-mode only: readback() types the bytes as f32, which is wrong for an f16/q8 cache.
-        // kvLayers[0] is layer 0 for dense, the first full-attention layer for the hybrid.
-        const dl = kvLayers[0]
-        ck.kc = (await readback(Kc[dl], kvCapacity * KV * Dh)).slice(off, off + KV * Dh) // kvCapacity, not maxSeqLen: the cache may not have grown yet
-        ck.vc = (await readback(Vc[dl], kvCapacity * KV * Dh)).slice(off, off + KV * Dh)
-      }
-      ck.fn = await readback(r.fn, Hd)
-      ck.logits = await readback(lg, W.lm_head.N!)
-      rt.FORCE_SLOW = false
-      rt.DBG0 = null
-      return ck
-    }
-    try {
-      const fast = await runStep(false),
-        slow = await runStep(true)
-      return { fast, slow }
-    } finally {
-      // a throw inside runStep must not leave the arena disabled / layer-0 capture on for good
-      rt.FORCE_SLOW = false
-      rt.DBG0 = null
-      flushTransients()
-      rt.transients = null
-    }
-  }
-
   // Debug hook for the integer-decode quality check: one teacher-forced decode step. Feeds `tok`
   // at position `pos` (0 restarts from an empty cache; positions must then follow in order)
   // through the decode kernels and returns the logits. `pop: false` runs the float kernels on an
@@ -2066,7 +2007,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   // `base` on the CPU and diffs vs `penalized` (exact, same input), and compares its top-K vs candIds,
   // validating sampler_penalty.wgsl and the top-K kernels in isolation against the headless-checked math.
   async function debugSampler(ids: number[], genOpts: GenerateOptions): Promise<{ base: Float32Array; penalized: Float32Array; candIds: Uint32Array; candVals: Float32Array }> {
-    fullHistory = [] // clobbers K/V from position 0, like debugDecode
+    fullHistory = [] // clobbers K/V from position 0, like forward()
     cacheLen = 0
     rt.transients = []
     const vocab = W.lm_head.N!
@@ -2589,7 +2530,6 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
       rt.TS_PROFILE = hasTS // collect true GPU time this run (no-op without the feature)
       try { return await generateImpl(ids, 0, nTokens, full, syncN) } finally { rt.TS_PROFILE = false }
     }),
-    debugDecode: serialize(debugDecode),
     debugSampler: serialize(debugSampler),
     debugStep: serialize(debugStep),
     debugPrefill: serialize(debugPrefill),

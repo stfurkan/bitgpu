@@ -7,7 +7,7 @@
 //   pools       decode-loop scratch + uniform buffers + bind groups, reused across batches
 //   setup/run*  set pipeline + bind group and dispatch
 //
-// The mutable switches (FULL, SMALLM, FORCE_SLOW, DBG0, TS_PROFILE, transients, arena) are
+// The mutable switches (FULL, SMALLM, POP, FLOAT, SNR, Q8SIM, TS_PROFILE, transients, arena) are
 // accessor properties on the returned object, so the engine and the layer runners read and set
 // the same state.
 export type Field = ['f' | 'u', number]
@@ -183,9 +183,6 @@ export function createRuntime(device: GPUDevice, pipelines: Record<string, GPUCo
   // CPU used to), and skeleton-skipping it feeds NaN/garbage activations into every profiled
   // kernel - numerically meaningless and, on GPUs with slow non-finite handling, much slower.
   const isFull = (name: string): boolean => FULL === null || FULL.has(name) || name === 'embed_gather_batch'
-  // differential debug: FORCE_SLOW routes S=1 through the prefill (known-good) path; DBG0 collects
-  // layer-0 checkpoint buffers so a fused step and a slow step can be compared kernel by kernel.
-  let FORCE_SLOW = false
   let POP = true // integer decode allowed (when the engine compiled it); false = the float fallback
   let FLOAT = false // this pass runs the float kernels whatever POP says: prefill, forward(), the float side of a check
   // Small-batch routing: when set to S (2..9, subgroup path only), the matmuls of an S-row pass
@@ -193,16 +190,12 @@ export function createRuntime(device: GPUDevice, pipelines: Record<string, GPUCo
   // the speculative-decode verify pass profitable. 0 = off (scalar/tiled prefill kernels).
   // Set ONLY around the PLD verify-step encode; every shipped non-PLD path keeps its kernels.
   let SMALLM = 0
-  let DBG0: Record<string, GPUBuffer> | null = null
   // Integer-decode check: while set, every integer matmul also runs its float kernel on the same
   // (unquantized) input and both outputs are recorded here: [name, integer result, float result, length].
   let SNR: Array<[string, GPUBuffer, GPUBuffer, number]> | null = null
   // Study switch (scripts/quality-int8.mjs on a 1-bit model): round every decode matmul input to
   // int8 per 32 values, in float (quant32.wgsl), to measure what integer decode would cost there.
   let Q8SIM = false
-  const cap = (li: number, name: string, buf: GPUBuffer): void => {
-    if (li === 0 && DBG0) DBG0[name] = buf
-  }
   // set pipeline + bind group for a dispatch. When pooling (decode loop), the uniform buffer AND the
   // bind group are cached per dispatch slot, so only writeBuffer of the changed params runs per token.
   function setup(pass: GPUComputePassEncoder, name: string, fields: Field[], ins: GPUBuffer[], outs: GPUBuffer[]): void {
@@ -276,7 +269,7 @@ export function createRuntime(device: GPUDevice, pipelines: Record<string, GPUCo
   }
   return {
     upload, flushTransients, arenaFree, poolUse, poolInvalidate, actBuf, actBuf16,
-    isFull, cap, setup, grid2d, runIO, run, runN, runWG, tsQ, tsResolveBuf, tsReadBuf,
+    isFull, setup, grid2d, runIO, run, runN, runWG, tsQ, tsResolveBuf, tsReadBuf,
     get transients(): GPUBuffer[] | null { return transients },
     set transients(v: GPUBuffer[] | null) { transients = v },
     get arena(): Map<number, GPUBuffer[]> | null { return arena },
@@ -289,8 +282,6 @@ export function createRuntime(device: GPUDevice, pipelines: Record<string, GPUCo
     set FULL(v: Set<string> | null) { FULL = v },
     get TS_PROFILE(): boolean { return TS_PROFILE },
     set TS_PROFILE(v: boolean) { TS_PROFILE = v },
-    get FORCE_SLOW(): boolean { return FORCE_SLOW },
-    set FORCE_SLOW(v: boolean) { FORCE_SLOW = v },
     get Q8SIM(): boolean { return Q8SIM },
     set Q8SIM(v: boolean) { Q8SIM = v },
     get POP(): boolean { return POP },
@@ -299,8 +290,6 @@ export function createRuntime(device: GPUDevice, pipelines: Record<string, GPUCo
     set POP(v: boolean) { POP = v },
     get SMALLM(): number { return SMALLM },
     set SMALLM(v: number) { SMALLM = v },
-    get DBG0(): Record<string, GPUBuffer> | null { return DBG0 },
-    set DBG0(v: Record<string, GPUBuffer> | null) { DBG0 = v },
     get SNR(): Array<[string, GPUBuffer, GPUBuffer, number]> | null { return SNR },
     set SNR(v: Array<[string, GPUBuffer, GPUBuffer, number]> | null) { SNR = v },
   }

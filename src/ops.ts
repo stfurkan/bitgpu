@@ -108,11 +108,10 @@ export function createOps(env: OpsEnv) {
   // (several: prefill, where POP.rows says the batched kernels exist). rt.POP turns it off for
   // good (the float fallback) and rt.FLOAT for a pass - forward() is float whatever its row
   // count, and so is prefill without the batched kernels, so a one-token prompt or a one-row
-  // prefill segment is not a special case; the differential check (FORCE_SLOW) and the older
-  // rotation kernel are float too.
+  // prefill segment is not a special case; the older rotation kernel is float too.
   const POP = env.pop
   const STR = POP ? popStride(POP) : 0 // vec4 words per 128 activation elements
-  const popRow = (S: number): boolean => POP !== null && rt.POP && !rt.FLOAT && (S === 1 || POP.rows === true) && !rt.FORCE_SLOW && (globalThis as { __HADAMARD2?: boolean }).__HADAMARD2 !== true
+  const popRow = (S: number): boolean => POP !== null && rt.POP && !rt.FLOAT && (S === 1 || POP.rows === true) && (globalThis as { __HADAMARD2?: boolean }).__HADAMARD2 !== true
   const popW = (w: GpuWeight, S: number): boolean => popRow(S) && w.rot === true && w.K! % 128 === 0
   // The 1-bit models (no rotation to quantize in): one activation row to int8 bit planes with
   // quant_planes, `norm` = the gamma tensor of an RMSNorm done in the same dispatch. Their

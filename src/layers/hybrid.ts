@@ -121,7 +121,7 @@ export function createHybridLayer(env: LayerEnv) {
     // f16-activation decode (activation:'f16'): the RMSNorm outputs feeding the 1-bit projection GEMVs
     // go f16 (the matmuls read f16, accumulate + output f32); the conv1d, DeltaNet recurrence and
     // attention stay f32, and the residual stream stays f32. Pays on packed-f16 GPUs (NVIDIA/AMD).
-    const af = actF16 && S === 1 && !rt.FORCE_SLOW
+    const af = actF16 && S === 1
     const linear = hy.layer_types[li] === 'linear'
     // The projections of one input are one weight and one dispatch (see the weight loader):
     // in_qkv|z, q|k|v and gate|up.
@@ -174,8 +174,8 @@ export function createHybridLayer(env: LayerEnv) {
         pass.dispatchWorkgroups(gx, gy, 1)
       }
       // The decode step (one token) has its own forms of the gate and recurrence kernels; the
-      // general ones below serve prefill and the FORCE_SLOW differential check.
-      const one = S === 1 && !rt.FORCE_SLOW
+      // general ones below serve prefill.
+      const one = S === 1
       const recur1 = one && DKV % 32 === 0 && DKV <= 128 // deltanet_recur1's geometry: 32 columns x 4 threads per workgroup
       const gb = actBuf(2 * S * NV) // [g (S*NV) ; beta (S*NV)]
       // decay / beta inputs: 1-bit projections on the 27B, dense f32 on Ternary-Bonsai-2 (stored
@@ -277,7 +277,7 @@ export function createHybridLayer(env: LayerEnv) {
       const att = actBuf(S * H * Dh)
       const aP: Array<['u' | 'f', number]> = [['u', S], ['u', H], ['u', KV], ['u', Dh], ['f', 1 / Math.sqrt(Dh)], ['u', posBase], ['u', 0], ['u', 0]]
       const hook = globalThis as { __ATTN1?: boolean; __ATT_ROWS?: boolean }
-      if (!rt.FORCE_SLOW && hook.__ATTN1 !== false && (S === 1 || hook.__ATT_ROWS !== false)) {
+      if (hook.__ATTN1 !== false && (S === 1 || hook.__ATT_ROWS !== false)) {
         // the staged kernels (attn1_*): every cached position its own thread, so a decode step's
         // time does not grow with the context, and the S rows of a prefill segment in the same
         // dispatches, each computed as the decode step computes it. The online kernel below
@@ -326,7 +326,7 @@ export function createHybridLayer(env: LayerEnv) {
         t2swiglu(floatOf.get(n2r)!, ref)
         rt.SNR.push([`swiglu ${wg.K}->${F}`, sw, ref, F])
       }
-    } else if (wg.ternary && S === 1 && !rt.FORCE_SLOW) t2swiglu(n2r, sw)
+    } else if (wg.ternary && S === 1) t2swiglu(n2r, sw)
     else {
       const g = actBuf(S * F),
         u = actBuf(S * F)

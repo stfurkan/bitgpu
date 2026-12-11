@@ -7,7 +7,7 @@ import type { LayerEnv, LayerFn } from '../ops'
 export function createDenseLayer(env: LayerEnv): LayerFn {
   const { A, W, rt, useSG, kv8, roll, actF16, ATT, ROPE_K, ROWS_MR, rollOnes, rollZeros, dummy } = env
   const { Kc, Ksc } = env.kv
-  const { actBuf, actBuf16, setup, run, runN, runWG, isFull, cap } = rt
+  const { actBuf, actBuf16, setup, run, runN, runWG, isFull } = rt
   const { rms, fusedMM, residMM, appendKV, attIns, popRow, popMM, snrPair, quantize, attn1 } = env.ops
   // A decode step's attention: every cached position its own thread (attn1 in ops.ts). The
   // ATT kernels walk the positions in series, right for prefill rows but on one decode row
@@ -68,11 +68,9 @@ export function createDenseLayer(env: LayerEnv): LayerFn {
       if (!roll) run(pass, 'rope', [['u', 1], ['u', KV], ['u', Dh], ['u', 0]], [kn, cos, sin], kr, KV * Dh)
       appendKV(pass, roll ? kn : kr, 0, li, KV, posBase * KV)
     }
-    cap(li, 'qr', qr)
     const att = actBuf(S * H * Dh)
     if (ATTN1() && (S === 1 || ATTROWS())) attn1(pass, qr, li, posBase + 1, att, S)
     else runN(pass, ATT, [['u', S], ['u', H], ['u', KV], ['u', Dh], ['u', posBase], ['u', Ltot]], attIns(qr, li), att, S * H)
-    cap(li, 'att', att)
     const o = W[`layers.${li}.attn.o_proj`],
       h2 = actBuf(S * Hd)
     const attq = quantize(pass, att, H * Dh, undefined, S)
@@ -83,7 +81,6 @@ export function createDenseLayer(env: LayerEnv): LayerFn {
     const n2q = quantize(pass, h2, Hd, `layers.${li}.post_attention_layernorm`, S)
     popMM(pass, gu, n2q, 2, [F, 0, 0], null, [sw, dummy, env.dummy2], false, S)
     snrPair(pass, ['gate_proj', 'up_proj'], gu, n2q, [F, F, 0])
-    cap(li, 'sw', sw)
     const d = W[`layers.${li}.mlp.down_proj`],
       hn = actBuf(S * Hd)
     const swq = quantize(pass, sw, F, undefined, S)
@@ -96,13 +93,13 @@ export function createDenseLayer(env: LayerEnv): LayerFn {
     // f16-activation decode (activation:'f16'): active exactly when the fused S===1 subgroup path
     // runs. The normalized activations (n1/n2) and the SwiGLU intermediate (sw) go f16; the
     // residual stream, attention, o_proj and weights stay f32, so nothing downstream changes.
-    const af = actF16 && S === 1 && !rt.FORCE_SLOW
+    const af = actF16 && S === 1
     if (env.pop !== null && popRow(S)) return popLayer(pass, li, h, S, posBase, cos, sin)
     const n1 = af ? actBuf16(Hd) : actBuf(S * Hd)
     rms(pass, h, `layers.${li}.input_layernorm`, S, Hd, n1, af)
     const qkv = W[`layers.${li}.attn.qkv`]
 
-    if (useSG && S === 1 && !rt.FORCE_SLOW) {
+    if (useSG && S === 1) {
       // fused decode path: fold copies and elementwise ops into the matmul/norm kernels.
       // Study mode (rt.Q8SIM): each matmul input rounded to int8 per 32 values first, and with
       // rt.SNR the same matmul also run on the unrounded input, both results recorded.
@@ -144,11 +141,9 @@ export function createDenseLayer(env: LayerEnv): LayerFn {
       } else {
         runN(pass, ROPE_K, [['u', KV], ['u', Dh], ['f', A.rms_eps], ['u', posBase * KV * Dh], ['u', Dh], ['u', 0]], [k, W[`layers.${li}.attn.k_norm`].buf!, kcos, ksin], Kc[li], KV)
       }
-      cap(li, 'qr', qr)
       const att = actBuf(H * Dh)
       if (ATTN1()) attn1(pass, qr, li, Ltot, att)
       else runN(pass, ATT, [['u', 1], ['u', H], ['u', KV], ['u', Dh], ['u', posBase], ['u', Ltot]], attIns(qr, li), att, H)
-      cap(li, 'att', att)
       const o = W[`layers.${li}.attn.o_proj`],
         h2 = actBuf(Hd)
       const attq = sim(att, H * Dh)
@@ -163,7 +158,6 @@ export function createDenseLayer(env: LayerEnv): LayerFn {
         gxF = Math.min(nwgF, 65535)
       runWG(pass, af ? 'matmul_swiglu_mr_sg_af16' : 'matmul_swiglu_mr_sg', [['u', gu.K!], ['u', gu.nb!], ['u', F], ['u', gxF], ['u', 0], ['u', 0]], [n2q, gu.sign!, gu.scales!], [sw], gxF, Math.ceil(nwgF / gxF))
       pair(`swiglu ${gu.K}->${F}`, F, n2q, n2, (x, out) => runWG(pass, 'matmul_swiglu_mr_sg', [['u', gu.K!], ['u', gu.nb!], ['u', F], ['u', gxF], ['u', 0], ['u', 0]], [x, gu.sign!, gu.scales!], [out], gxF, Math.ceil(nwgF / gxF)))
-      cap(li, 'sw', sw)
       const d = W[`layers.${li}.mlp.down_proj`],
         hn = actBuf(Hd)
       const swq = sim(sw, F)
@@ -187,13 +181,11 @@ export function createDenseLayer(env: LayerEnv): LayerFn {
     if (!roll) run(pass, 'rope', [['u', S], ['u', KV], ['u', Dh], ['u', 0]], [kn, cos, sin], kr, S * KV * Dh)
     appendKV(pass, roll ? kn : kr, 0, li, S * KV, posBase * KV) // sink mode caches K unroped
     appendKV(pass, v, 1, li, S * KV, posBase * KV)
-    cap(li, 'qr', qr)
     const att = actBuf(S * H * Dh)
     const attF: Field[] = [['u', S], ['u', H], ['u', KV], ['u', Dh], ['u', posBase], ['u', Ltot]]
-    // one decode row without subgroups takes the same kernels (not the differential check's pass)
-    if (S === 1 && !rt.FORCE_SLOW && ATTN1()) attn1(pass, qr, li, Ltot, att)
+    // one decode row without subgroups takes the same kernels
+    if (S === 1 && ATTN1()) attn1(pass, qr, li, Ltot, att)
     else runN(pass, ATT, attF, attIns(qr, li), att, S * H)
-    cap(li, 'att', att)
     const o = W[`layers.${li}.attn.o_proj`],
       h2 = actBuf(S * Hd)
     residMM(pass, o, att, h, S, h2)
@@ -205,7 +197,6 @@ export function createDenseLayer(env: LayerEnv): LayerFn {
     fusedMM(pass, gu, n2, S, [g, u, dummy])
     const sw = actBuf(S * F)
     run(pass, 'swiglu', [['u', S * F], ['u', 0], ['u', 0], ['u', 0]], [g, u], sw, S * F)
-    cap(li, 'sw', sw)
     const d = W[`layers.${li}.mlp.down_proj`],
       hn = actBuf(S * Hd)
     residMM(pass, d, sw, h2, S, hn)
