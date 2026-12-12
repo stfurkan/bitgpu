@@ -114,6 +114,13 @@ interface EngineInternal extends Engine {
 // longer without trouble and gets real throughput from large ones, so it keeps the full segment.
 const WEBKIT_SEG_BUDGET_MS = 1000 // target GPU time per prefill segment (3x under the observed limit)
 const SEG_PROBE = 4 // first segment under a time budget: small, so even a slow device's probe stays far under the limit
+// The buffer wake (see wake in createEngine): after a pause this long, a call first reads one word
+// of each of the engine's buffers in submissions sized by time, each of at most WAKE_MAX bytes (a
+// larger buffer alone). M1, 8 GB, Safari 27.2 under memory pressure: 16 MB took up to 0.7 s,
+// 64 MB 2.9 to 6.6 s (one of those lost the device).
+const WAKE_IDLE_MS = 2000
+const WAKE_BUDGET_MS = 500
+const WAKE_MAX = 16 << 20
 // Magnitude bit planes of the quantized activation on the 1-bit models: 8 (values in -255..255)
 // where the rotated ternary models use 7. Their activations are not Hadamard-rotated, so a unit
 // of 32 is less evenly filled; with 7 planes the worst projection measured 37.7 dB on the 1.7B
@@ -2635,13 +2642,60 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   let queued = 0
   let resetPending = 0 // queued resets not yet run: contextTokens reads 0 meanwhile, as it did at once before
   const gone = (): Error | null => deadErr ?? (disposed ? disposedError() : null)
+  // WebKit: under memory pressure macOS compresses or swaps out an idle engine's buffers, and the
+  // next submission that uses one waits until all of it is paged back in, however little the
+  // kernels read (one word read = the whole buffer), inside WebKit's 3 s limit (see
+  // WEBKIT_SEG_BUDGET_MS): on an 8 GB M1 a 1.7B's first prefill segment after a pause took 1.4 to
+  // 5.9 s and lost the device; weights just uploaded too (an 8B's first prefill: up to 7.2 s). So
+  // the first call, a call after a pause of WAKE_IDLE_MS or more and the load-time self-check
+  // first read one word of each buffer, in waited submissions: the first of at most 4 MB, each
+  // next one sized from the time per byte of the one before (WAKE_BUDGET_MS), growing at most 2x,
+  // never above WAKE_MAX and never under one buffer. __WAKE_MS sets the pause on any browser
+  // (0: every call; negative: off).
+  const wakeMs = (globalThis as { __WAKE_MS?: number }).__WAKE_MS ?? (probe.webkit ? WAKE_IDLE_MS : -1)
+  let lastOp = -Infinity
+  let wakeP: GPUComputePipeline | undefined
+  const wake = async (): Promise<void> => {
+    const p = (wakeP ??= await device.createComputePipelineAsync({ layout: 'auto', compute: { module: device.createShaderModule({ code: '@group(0)@binding(0)var<storage>a:array<u32>;@group(0)@binding(1)var<storage,read_write>o:u32;@compute@workgroup_size(1)fn main(){o=a[0];}' }), entryPoint: 'main' } }))
+    const set = new Set<GPUBuffer | null | undefined>([embWqG, embScalesG, embZpG, tgt4G, rollCosT, rollSinT, ...Object.values(hadamardSigns), ...Kc, ...Vc, ...Ksc, ...Vsc, ...hyRS.flat(), ...hyCS.flat()])
+    for (const w of Object.values(W)) set.add(w.buf).add(w.sign).add(w.scales)
+    const all = [...set].filter((b) => b && b.size > 3) as GPUBuffer[]
+    const out = device.createBuffer({ size: 4, usage: S_ })
+    let lim = 4 << 20
+    try {
+      for (let i = 0; i < all.length; ) {
+        const t = performance.now()
+        const enc = device.createCommandEncoder()
+        const pass = enc.beginComputePass()
+        pass.setPipeline(p)
+        let bytes = 0
+        do {
+          pass.setBindGroup(0, device.createBindGroup({ layout: p.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: all[i], size: 4 } }, { binding: 1, resource: { buffer: out } }] }))
+          pass.dispatchWorkgroups(1)
+          bytes += all[i++].size
+        } while (i < all.length && bytes + all[i].size <= lim)
+        pass.end()
+        device.queue.submit([enc.finish()])
+        await device.queue.onSubmittedWorkDone()
+        lim = Math.min(WAKE_MAX, 2 * lim, (bytes * WAKE_BUDGET_MS) / Math.max(1, performance.now() - t))
+      }
+    } finally {
+      out.destroy()
+    }
+  }
   const serialize = <Args extends unknown[], R>(fn: (...args: Args) => Promise<R>): ((...args: Args) => Promise<R>) => {
     return (...args: Args) => {
       const g = gone()
       if (g) return Promise.reject(g)
-      const start = (): Promise<R> => {
+      const start = async (): Promise<R> => {
         const g2 = gone() // the engine went away while this call waited
-        return g2 ? Promise.reject(g2) : fn(...args)
+        if (g2) throw g2
+        try {
+          if (wakeMs >= 0 && performance.now() - lastOp >= wakeMs) await wake()
+          return await fn(...args)
+        } finally {
+          lastOp = performance.now()
+        }
       }
       queued++
       const run = opChain.then(start, start) // a failed predecessor must not poison the queue
@@ -2768,6 +2822,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   // tuning record, so the check runs once per adapter + browser version + model.
   if (pop && popFailed) popOff('logits that did not match the float kernels when this device was first checked')
   if (pop && !popChecked) {
+    if (wakeMs >= 0) await wake() // the weights were just uploaded (see wake)
     // Five decode steps, or as many as the cache holds: up to 0.30.0 an engine with maxSeqLen
     // under 5 ran the steps past its RoPE table and cache, failed the check with NaN logits and
     // stored the failure for the adapter + browser + model, so every later load of the model
@@ -2808,6 +2863,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
     fullHistory = []
     cacheLen = 0
     if (popStore && toks.length === 5) void tuneSet(popKey, { shapes: pop.shapes, checked: popLive(), rows: popLive() && pop.rows === true, v: 2 })
+    lastOp = performance.now()
   }
   return api
 }

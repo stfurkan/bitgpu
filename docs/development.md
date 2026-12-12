@@ -128,7 +128,9 @@ npm run test:engine                          # engine calls at their edges (also
                                              #   records replaced, a failed check stored before 0.30.2 checked again once (and
                                              #   stored as failed again where it fails), a tiny maxSeqLen storing no failed
                                              #   check, pooled buffers
-                                             #   released; with the 1.7B staged also prompt lookup and first-token stops under a
+                                             #   released, WebKit's buffer wake forced on every call (__WAKE_MS=0: the
+                                             #   same tokens, logits and snapshot bytes as without it, no buffer left
+                                             #   behind; the 1.7B too when staged); with the 1.7B staged also prompt lookup and first-token stops under a
                                              #   rolling window and integer decode's check inside prompt lookup. ENGINE_DENSE=0
                                              #   leaves out the 1.7B; DIST=<dir> runs it against another build's dist/;
                                              #   BROWSER=firefox / safari

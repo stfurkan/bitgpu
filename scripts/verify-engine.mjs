@@ -417,7 +417,69 @@ const pageRun = async ({ synthIds, denseIds, knownGood, dense }) => {
     }
   })
 
+  // ── the buffer wake (WebKit) forced on every call ──
+  // globalThis.__WAKE_MS = 0 (read at creation) makes every call, and the load-time check, first
+  // read one word of each of the engine's buffers in small waited submissions, as WebKit does
+  // after a pause: the same tokens, logits (bit for bit) and snapshot bytes as without it, more
+  // submissions, and no buffer left behind.
+  const wakeSame = async (url, label, P, D) => {
+    const subs = { n: 0 }
+    const sub0 = GPUQueue.prototype.submit
+    GPUQueue.prototype.submit = function (...a) { subs.n++; return sub0.apply(this, a) }
+    let live = 0
+    const cb0 = GPUDevice.prototype.createBuffer
+    const d0 = GPUBuffer.prototype.destroy
+    const gone = new WeakSet()
+    GPUDevice.prototype.createBuffer = function (...a) { live++; return cb0.apply(this, a) }
+    GPUBuffer.prototype.destroy = function () { if (!gone.has(this)) { gone.add(this); live-- } return d0.call(this) }
+    const bits = (f) => Array.from(new Uint32Array(f.buffer, f.byteOffset, f.length))
+    const run = async (wake) => {
+      if (wake) globalThis.__WAKE_MS = 0
+      const e = await createEngine({ modelUrl: url, tune: false })
+      delete globalThis.__WAKE_MS
+      const out = {}
+      const s0 = subs.n
+      out.greedy = (await e.generate(P, { maxTokens: 8 })).tokens
+      out.reuse = (await e.generate(D, { maxTokens: 6, reuseCache: true })).tokens
+      out.subs = subs.n - s0
+      const snap = await e.saveCache()
+      out.snap = Array.from(new Uint8Array(snap.data))
+      e.resetCache()
+      out.gpuSampled = (await e.generate(P, { maxTokens: 8, temperature: 0.7, seed: 5 })).tokens
+      out.cpuSampled = (await e.generate(P, { maxTokens: 8, temperature: 0.7, seed: 5, penaltyLastN: 8, repetitionPenalty: 1.1 })).tokens
+      await e.restoreCache(snap)
+      out.restored = (await e.generate(D, { maxTokens: 6, reuseCache: true })).tokens
+      await e.prefill(P)
+      out.afterPrefill = (await e.generate(D, { maxTokens: 6, reuseCache: true })).tokens
+      out.logits = bits((await e.forward(P.slice(0, 6))).logits)
+      const l0 = live
+      for (let i = 0; i < 3; i++) {
+        e.resetCache()
+        await e.generate(P, { maxTokens: 4 })
+        await e.saveCache()
+      }
+      out.leaked = live - l0
+      e.dispose()
+      return out
+    }
+    try {
+      const off = await run(false)
+      const on = await run(true)
+      for (const k of ['greedy', 'reuse', 'gpuSampled', 'cpuSampled', 'restored', 'afterPrefill']) check(`wake forced (${label}): ${k} tokens as without it`, same(on[k], off[k]), `[${on[k]}] vs [${off[k]}]`)
+      check(`wake forced (${label}): forward logits bit for bit as without it`, same(on.logits, off.logits), `${on.logits.length} values, first difference at ${on.logits.findIndex((v, i) => v !== off.logits[i])}`)
+      check(`wake forced (${label}): snapshot bytes as without it`, same(on.snap, off.snap), `${on.snap.length} bytes`)
+      check(`wake forced (${label}): the wake ran (more submissions)`, on.subs > off.subs, `${on.subs} submissions for two turns, ${off.subs} without it`)
+      check(`wake forced (${label}): no buffer left behind after three more calls`, on.leaked === 0 && off.leaked === 0, `${on.leaked} with the wake, ${off.leaked} without`)
+    } finally {
+      GPUQueue.prototype.submit = sub0
+      GPUDevice.prototype.createBuffer = cb0
+      GPUBuffer.prototype.destroy = d0
+    }
+  }
+  await section('wake forced', () => wakeSame(synth, 'synthetic hybrid', ids, delta))
+
   if (!dense) return rows
+  await section('1.7B: wake forced', () => wakeSame('/examples/model-1.7b-gguf', '1.7B', denseIds.concat(knownGood.slice(0, 4)), knownGood.slice(4, 10)))
 
   // ── Bonsai-1.7B ──
   const url = '/examples/model-1.7b-gguf'
