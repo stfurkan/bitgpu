@@ -159,9 +159,41 @@ function gpuSampleOk(o: GenerateOptions): boolean {
   if ((o.noRepeatNgramSize ?? 0) > 0 || (o.dryMultiplier ?? 0) > 0 || (o.topNSigma ?? 0) > 0) return false
   if (Math.floor(o.penaltyLastN ?? 0) > 0) return false
   const t = o.temperature
-  if (t != null && t > 0 && !Number.isFinite(1 / t)) return false
+  // the kernel multiplies by 1 / T in f32: a temperature whose reciprocal overflows f32 (under
+  // about 2.9e-39) takes the CPU path, which handles that limit (sampleFromCandidates)
+  if (t != null && t > 0 && !Number.isFinite(Math.fround(1 / t))) return false
   for (const v of [o.topP ?? 1, o.minP ?? 0, o.repetitionPenalty ?? 1, o.presencePenalty ?? 0]) if (!Number.isFinite(v)) return false
   return true
+}
+// The token ids a call was given: an array or typed array of numbers in [0, vocab). What 0.30.0
+// read as an id still passes: an id that is not a whole number but lies in that range (the GPU
+// reads it truncated) and a numeric string (converted). Anything else gathered a row outside
+// the embedding table (an id at or past the vocabulary, a negative one), or row 0 (NaN,
+// Infinity, null, a boolean), or failed later with a TypeError (no array).
+function checkIds(ids: unknown, vocab: number, what: string): void {
+  if (!Array.isArray(ids) && !(ArrayBuffer.isView(ids) && !(ids instanceof DataView))) throw new TypeError(`${what}: token ids must be an array`)
+  const a = ids as ArrayLike<unknown>
+  for (let i = 0; i < a.length; i++) {
+    const t = a[i]
+    const v = typeof t === 'number' ? t : typeof t === 'string' && t.trim() ? Number(t) : NaN
+    if (!(v >= 0 && v < vocab)) throw new RangeError(`${what}: token id ${t} at ${i} is not in [0, ${vocab})`)
+  }
+}
+// A generate call's options that 0.30.0 crashed on or turned into garbage, refused up front
+// (before anything is changed). Each is checked once per call.
+function checkGenerateOptions(o: GenerateOptions, roll: boolean, usesTopK: boolean): void {
+  const bad = (what: string): never => {
+    throw new RangeError(`generate: invalid ${what}`)
+  }
+  const mt = o.maxTokens == null ? 0 : Number(o.maxTokens)
+  if (Number.isNaN(mt) || (roll && mt === Infinity)) bad(`maxTokens ${o.maxTokens}${roll ? " (finite under overflow 'sinks')" : ''}`)
+  if (o.seed === Infinity) bad('seed Infinity')
+  const k = o.topK == null ? 1 : Number(o.topK)
+  if (usesTopK && (Number.isNaN(k) || (Number.isFinite(k) && !Number.isInteger(k)))) bad(`topK ${o.topK} (a whole number)`)
+  const p = o.repetitionPenalty
+  if (p !== undefined && !(p > 0)) bad(`repetitionPenalty ${p} (above 0)`)
+  const pl = o.promptLookup
+  if (typeof pl === 'object' && pl?.maxDraft !== undefined && Number.isNaN(pl.maxDraft)) bad('promptLookup.maxDraft NaN')
 }
 /** Load a 1-bit model and return an {@link Engine}. Pass a model URL string for defaults. */
 export async function createEngine(options: EngineOptions | string): Promise<Engine> {
@@ -192,6 +224,13 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
     throw new Error('createEngine: provide modelUrl, manifestUrl, or an in-memory manifest')
   if (opts.manifest && !modelDir && !opts.dataUrl)
     throw new Error('createEngine: an in-memory manifest needs dataUrl (or modelUrl) for the weights file')
+  // Options that made the first generate (syncSteps) or the load (maxSeqLen) throw a GPU error,
+  // refused up front. Values below 1 are raised to 1 as before; a fractional maxSeqLen worked as
+  // its whole part and is taken as that.
+  const SYNC_N = Math.max(1, opts.syncSteps ?? 4) // decode: chain N steps per CPU sync
+  const seqOpt = Math.max(1, opts.maxSeqLen ?? DEFAULT_MAX_SEQ)
+  if (!Number.isInteger(SYNC_N) || Number.isNaN(seqOpt)) throw new RangeError(`createEngine: invalid ${Number.isNaN(seqOpt) ? `maxSeqLen ${opts.maxSeqLen}` : `syncSteps ${opts.syncSteps} (a whole number)`}`)
+  const maxSeqLen = Math.floor(seqOpt) // KV-cache length cap (VRAM ~ maxSeqLen x layers x kv_heads x head_dim x KVB)
   const powerPreference = opts.powerPreference ?? 'high-performance'
   const getJson = opts.fetchJson ?? ((url: string) => fetchJson(url, 'bitgpu', { rejectHtml: true }))
   // The aux file is small (1.5-30 KB for the published models). Its download reports progress
@@ -206,6 +245,17 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   const manifest = opts.manifest ?? ((await getJson(opts.manifestUrl ?? `${modelDir}/manifest.json`)) as Manifest)
   opts.onProgress?.({ phase: 'weights' })
   const dataUrl = opts.dataUrl ?? `${modelDir}/${manifest.data_file}`
+  // The vision file's URL (bitgpu/vision fetches it), resolved next to the weights. Resolved
+  // here, before anything is downloaded: one that does not parse used to fail the load at its
+  // very end, after the weights had streamed in.
+  let mmprojUrl: string | null = null
+  if (manifest.vision?.mmproj) {
+    try {
+      mmprojUrl = new URL(manifest.vision.mmproj, new URL(dataUrl, globalThis.location?.href ?? 'http://localhost/')).href
+    } catch {
+      throw new Error(`bitgpu: manifest vision.mmproj ${manifest.vision.mmproj} is not a URL`)
+    }
+  }
   // Cold-start overlap, part 1: the weights are the long pole of a first load, so their request
   // goes out as soon as the manifest names the file - while the aux file is fetched, the adapter
   // and device are negotiated and the pipelines compile - instead of after all of that. Nothing
@@ -246,8 +296,6 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   // No-subgroup reduction workgroup size. Snapped to a power of two in [32, 256]: the _wg kernels'
   // tree reductions halve the stride each step, so any other size silently drops partial sums.
   const WG_NS = Math.min(256, Math.max(32, 1 << Math.round(Math.log2(opts.noSubgroupWorkgroupSize ?? 64))))
-  const SYNC_N = Math.max(1, opts.syncSteps ?? 4) // decode: chain N steps per CPU sync
-  const maxSeqLen = Math.max(1, opts.maxSeqLen ?? DEFAULT_MAX_SEQ) // KV-cache length cap (VRAM ~ maxSeqLen x layers x kv_heads x head_dim x KVB)
   // uniform 16/32/64 (16 = Arm Mali) -> head_dim/SG<=8. The subgroup attention kernel covers
   // dimension lane + t*SG for t in [0, D/SG), so head_dim must divide evenly (128 always does;
   // an exotic head_dim like 80 takes the strided _wg fallback instead of silently dropping dims).
@@ -845,6 +893,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
 
   // forward() is the reference path: float kernels for any row count (rt.FLOAT).
   async function forward(ids: number[], o?: { embeds?: PromptEmbeds[] }): Promise<ForwardResult> {
+    checkIds(ids, A.vocab, 'forward')
     const spans = toSpans(o?.embeds, ids.length, 0, 'forward')
     rt.FLOAT = true
     try {
@@ -2118,6 +2167,8 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
 
     // Validate BEFORE mutating fullHistory: a throw must leave the reuse state exactly as it was,
     // or a caller that catches and retries decodes against K/V that was never written.
+    checkIds(promptTokenIds, A.vocab, 'generate')
+    checkGenerateOptions(genOpts, roll, sampled || hasProcessors || !!genOpts.candidateFilter || (genOpts.logprobs ?? 0) > 0)
     // Sink mode: the cache slot no longer tracks fullHistory once the window has rolled, so
     // posBase comes from cacheLen; if the incoming turn does not fit, evict FIRST (the prompt
     // itself must still fit the window - prompt-side trimming stays the caller's job).
@@ -2140,7 +2191,10 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
     const room = maxSeqLen - posBase - prefillTokens.length // decode positions left in the KV window
     if (room < 1) throw new Error(`generate: prompt length ${posBase + prefillTokens.length} exceeds maxSeqLen ${maxSeqLen}; trim history or raise maxSeqLen`)
     // In sink mode the window rolls mid-turn, so maxTokens is honored as-is (no window clamp).
-    const maxTokens = roll ? (genOpts.maxTokens ?? 256) : Math.min(genOpts.maxTokens ?? 256, room) // clamp instead of throwing: fill the window, stop there
+    const maxReq = roll ? (genOpts.maxTokens ?? 256) : Math.min(genOpts.maxTokens ?? 256, room) // clamp instead of throwing: fill the window, stop there
+    // A fractional count of 1 or more is rounded up: promptLookup's loop and the CPU sampler
+    // always emitted that many, the other paths threw on the fractional buffer sizes.
+    const maxTokens = maxReq >= 1 ? Math.ceil(maxReq) : maxReq
     if (reuse) hist.push(...promptTokenIds) // the delta is now part of the conversation (last token already present)
     else fullHistory = hist
     if (spans.length) spansOf.set(hist, spans)
@@ -2290,6 +2344,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   // apply that token twice (once here, once on the re-feed) and silently diverge from a cold
   // full prefill for the rest of the conversation.
   async function prefill(ids: number[], o?: { embeds?: PromptEmbeds[] }): Promise<{ prefillMs: number }> {
+    checkIds(ids, A.vocab, 'prefill')
     if (ids.length === 0) throw new Error('prefill: no tokens to process')
     if (ids.length > maxSeqLen) throw new Error(`prefill: sequence length ${ids.length} exceeds maxSeqLen ${maxSeqLen}`)
     const spans = toSpans(o?.embeds, ids.length, 0, 'prefill')
@@ -2446,20 +2501,32 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
     if (!m || m.layers !== A.layers || m.kvHeads !== KV || m.headDim !== Dh || m.hidden !== Hd || m.vocab !== A.vocab)
       throw new Error('restoreCache: snapshot is from a different model (architecture mismatch)')
     if (!Array.isArray(snap.ids) || snap.ids.length === 0) throw new Error('restoreCache: snapshot holds no tokens')
+    checkIds(snap.ids, A.vocab, 'restoreCache')
+    // The bytes as a Uint8Array view (writeBuffer then counts offsets in bytes): an ArrayBuffer as
+    // saveCache makes it, or a view of one (a Uint8Array always worked; a wider view was read
+    // with its offsets counted in elements).
+    const raw = snap.data as unknown
+    const bytes =
+      ArrayBuffer.isView(raw) ? new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)
+      : /ArrayBuffer]$/.test(Object.prototype.toString.call(raw)) ? new Uint8Array(raw as ArrayBuffer)
+      : null
+    if (!bytes) throw new TypeError('restoreCache: snapshot data must be an ArrayBuffer')
     const snapSpans = toSpans(snap.embeds, snap.ids.length, 0, 'restoreCache')
+    if (snap.version === 2 && !(Number.isInteger(snap.roll!.cacheLen) && snap.roll!.cacheLen >= 0)) throw new Error(`restoreCache: invalid roll.cacheLen ${snap.roll!.cacheLen}`)
     const len = snap.version === 2 ? snap.roll!.cacheLen : snap.ids.length - 1
     // DELTA restore: `data` holds only positions [base, len); [0, base) must already be present
     // (a fresh prewarm of the same prefix). Splice the delta on top of it. base=0 = full restore.
     const base = Math.max(0, Math.floor(snap.base ?? 0))
     if (base > 0 && A.hybrid) throw new Error('restoreCache: delta snapshots are not supported for the qwen3_5 hybrid backbone')
+    if (base > 0 && snap.version === 2) throw new Error("restoreCache: delta snapshots are not supported under overflow 'sinks'")
     const count = len - base
     // v1 needs one spare slot for the reuse turn's re-fed last token; v2 (sink mode) does not -
     // a reuse turn there evicts to make its own room first, and a rolled cache legitimately ends
     // a turn exactly full (cacheLen == maxSeqLen), which must stay restorable.
     if (len + (snap.version === 2 ? 0 : 1) > maxSeqLen)
       throw new Error(`restoreCache: snapshot needs ${len + (snap.version === 2 ? 0 : 1)} cache slots but maxSeqLen is ${maxSeqLen}`)
-    if (snap.data.byteLength !== snapshotBytes(count))
-      throw new Error(`restoreCache: snapshot data is ${snap.data.byteLength} bytes, expected ${snapshotBytes(count)}`)
+    if (bytes.byteLength !== snapshotBytes(count))
+      throw new Error(`restoreCache: snapshot data is ${bytes.byteLength} bytes, expected ${snapshotBytes(count)}`)
     if (base > 0) {
       // the cache must be exactly at the delta boundary with a matching token prefix (i.e. freshly
       // prewarmed with the same shared prefix). Otherwise the spliced positions would not align.
@@ -2473,23 +2540,23 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
     let off = 0
     if (count > 0)
       for (const li of kvLayers) {
-        device.queue.writeBuffer(Kc[li], base * kvRowBytes, snap.data, off, count * kvRowBytes)
+        device.queue.writeBuffer(Kc[li], base * kvRowBytes, bytes, off, count * kvRowBytes)
         off += count * kvRowBytes
-        device.queue.writeBuffer(Vc[li], base * kvRowBytes, snap.data, off, count * kvRowBytes)
+        device.queue.writeBuffer(Vc[li], base * kvRowBytes, bytes, off, count * kvRowBytes)
         off += count * kvRowBytes
         if (kv8) {
-          device.queue.writeBuffer(Ksc[li], base * scRowBytes, snap.data, off, count * scRowBytes)
+          device.queue.writeBuffer(Ksc[li], base * scRowBytes, bytes, off, count * scRowBytes)
           off += count * scRowBytes
-          device.queue.writeBuffer(Vsc[li], base * scRowBytes, snap.data, off, count * scRowBytes)
+          device.queue.writeBuffer(Vsc[li], base * scRowBytes, bytes, off, count * scRowBytes)
           off += count * scRowBytes
         }
       }
     // hybrid: restore each linear layer's DeltaNet recurrent + conv state into ping-pong half 0 and
     // point hyPar there, so the next stack() reads the restored state (and writes the other half).
     for (const li of linearLayers) {
-      device.queue.writeBuffer(hyRS[li][0], 0, snap.data, off, rsSz)
+      device.queue.writeBuffer(hyRS[li][0], 0, bytes, off, rsSz)
       off += rsSz
-      device.queue.writeBuffer(hyCS[li][0], 0, snap.data, off, csSz)
+      device.queue.writeBuffer(hyCS[li][0], 0, bytes, off, csSz)
       off += csSz
     }
     if (hybrid) hybrid.st.par = 0
@@ -2591,7 +2658,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
       guard,
       hidden: Hd,
       ok: !!A.hybrid && !roll,
-      mmprojUrl: manifest.vision?.mmproj ? new URL(manifest.vision.mmproj, new URL(dataUrl, globalThis.location?.href ?? 'http://localhost/')).href : null,
+      mmprojUrl,
     },
     // The debug/profile trio overwrites K/V from position 0 and shares every flag and buffer the
     // main ops use - serialized like them so a queued generate can never interleave, and each one
