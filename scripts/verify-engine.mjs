@@ -178,10 +178,6 @@ const pageRun = async ({ synthIds, denseIds, knownGood, dense }) => {
     await eq('maxTokens 10.5 = 11 (sampled on the CPU; 0.30.0 gave garbage)', toks({ maxTokens: 10.5, temperature: 0.7, seed: 3, penaltyLastN: 8, repetitionPenalty: 1.1 }), toks({ maxTokens: 11, temperature: 0.7, seed: 3, penaltyLastN: 8, repetitionPenalty: 1.1 }))
     await eq('maxTokens 0.5 prefills only (as 0)', toks({ maxTokens: 0.5 }), Promise.resolve([]))
     await eq('maxTokens -3 prefills only', toks({ maxTokens: -3 }), Promise.resolve([]))
-    {
-      const r = await toks({ maxTokens: Infinity })
-      check('accepted: maxTokens Infinity fills the window', r.length > 100, `${r.length} tokens`)
-    }
     await eq('topK 10.5 when greedy (unused)', toks({ maxTokens: 6, topK: 10.5 }), Promise.resolve(base))
     await eq('topK Infinity when sampling = any topK past the vocabulary', toks({ maxTokens: 6, temperature: 0.7, seed: 3, topK: Infinity }), toks({ maxTokens: 6, temperature: 0.7, seed: 3, topK: 1e6 }))
     await eq('seed NaN = seed 0', toks({ maxTokens: 6, temperature: 0.7, seed: NaN }), toks({ maxTokens: 6, temperature: 0.7, seed: 0 }))
@@ -221,8 +217,8 @@ const pageRun = async ({ synthIds, denseIds, knownGood, dense }) => {
     }
     {
       const e2 = await createEngine({ modelUrl: synth, tune: false, maxSeqLen: 100.5, syncSteps: 0 })
-      const g = await e2.generate(ids, { maxTokens: 200 })
-      check('createEngine: maxSeqLen 100.5 is a window of 100; syncSteps 0 runs as 1', e2.capabilities.maxSeqLen === 100 && g.tokens.length === 100 - ids.length, `maxSeqLen ${e2.capabilities.maxSeqLen}, ${g.tokens.length} tokens`)
+      const g = await e2.generate(ids, { maxTokens: Infinity })
+      check('createEngine: maxSeqLen 100.5 is a window of 100, syncSteps 0 runs as 1, and maxTokens Infinity fills the window', e2.capabilities.maxSeqLen === 100 && g.tokens.length === 100 - ids.length, `maxSeqLen ${e2.capabilities.maxSeqLen}, ${g.tokens.length} tokens`)
       e2.dispose()
     }
   })
