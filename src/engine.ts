@@ -2492,7 +2492,9 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
     },
     capabilities,
     get contextTokens(): number {
-      return fullHistory.length === 0 ? 0 : roll ? Math.min(cacheLen + 1, maxSeqLen) : fullHistory.length
+      // (a rolled window never holds more than the history; a turn that stopped on its first
+      // token leaves cacheLen one past the usual last-token slot)
+      return fullHistory.length === 0 ? 0 : roll ? Math.min(cacheLen + 1, maxSeqLen, fullHistory.length) : fullHistory.length
     },
     lost,
     dispose: () => {

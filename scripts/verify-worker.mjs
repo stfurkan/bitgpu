@@ -680,6 +680,11 @@ async function pageRun(a) {
         }
         const ok = seen.every(([c, h]) => c === h && c <= 128) && seen.some(([c, , a]) => a > 128 && c < a) && seen.every(([c, , a]) => a > 128 || c === a)
         check("1.7B overflow 'sinks' (maxSeqLen 128): contextTokens = the rolled window's count (at most 128) after eviction, the plain sum before", ok, JSON.stringify(seen))
+        // a turn that stops on its first token (the engine leaves its slot count one further there)
+        const q = [{ role: 'user', content: 'Say yes.' }]
+        const probe = await ch.send(q, { maxTokens: 1, reuseCache: false })
+        const none = await ch.send(q, { maxTokens: 8, reuseCache: false, stopTokens: [probe.tokens[0]] })
+        check("1.7B overflow 'sinks': a turn that stops on its first token counts its prompt only", none.tokens.length === 0 && none.contextTokens === none.inputTokenIds.length, `${none.contextTokens} for a ${none.inputTokenIds.length}-token prompt`)
         en.dispose()
       }
     }
