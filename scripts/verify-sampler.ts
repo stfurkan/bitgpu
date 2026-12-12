@@ -209,5 +209,71 @@ console.log('\n(E) top-p / min-p warpers')
   check('DRY multiplier=0 is the identity', JSON.stringify(r) === JSON.stringify({ ids: [30, 99], vals: [5, 4.9] }))
 }
 
+// ---- (G) inputs at the edges (0.30.1): each was a hang, a garbage pick or a garbage ban list ----
+console.log('\n(G) inputs at the edges')
+{
+  // seed +Infinity split into key words forever; NaN, -Infinity and negative seeds keep seeding as 0
+  let threw: unknown = null
+  try { new MT19937(Infinity) } catch (e) { threw = e }
+  check('seed Infinity throws a RangeError at once (it used to grow a key array to the length limit first: 1.6 s and 2 GB in Node)', threw instanceof RangeError)
+  const zero = new MT19937(0).random()
+  check('seeds NaN, -Infinity and -5 still seed as 0', [NaN, -Infinity, -5].every((n) => new MT19937(n).random() === zero))
+
+  // slots the top-K kernels fill with (id 0, sentinel) are never drawn, even when the walk falls
+  // through to its floating-point guard (the draw x = 1 - 2^-53 of the sum)
+  const SENT = Math.fround(-3.4e38)
+  const nearOne = { random: () => 1 - 2 ** -53 } as unknown as MT19937
+  const ids = [7, 8, 9, 0, 0]
+  const vals = Float32Array.from([1.25, 0.5, 0.25, SENT, SENT])
+  let sentinelPicked = 0
+  for (const T of [0.3, 0.7, 1, 1.5, 3]) for (const [tp, mp] of [[1, 0], [0.9, 0], [1, 0.05]]) if (sampleFromCandidates(ids, vals, T, nearOne, tp, mp) === 0) sentinelPicked++
+  check('sentinel slots are never drawn', sentinelPicked === 0, `${sentinelPicked} of 15 draws picked a sentinel slot`)
+  // with every slot finite the draw is the one test (B) checks: the sentinel trim changes nothing
+  {
+    let same = true
+    const g = new MT19937(7)
+    for (let trial = 0; trial < 200 && same; trial++) {
+      const v = Float32Array.from({ length: 20 }, () => g.random() * 20 - 10).sort((a, b) => b - a)
+      const id = Array.from({ length: 20 }, (_, i) => 100 + i)
+      const r1 = new MT19937(trial), r2 = new MT19937(trial)
+      const x = sampleFromCandidates(id, v, 0.8, r1)
+      // the reference: a plain transformers.js-style draw over all 20 (no trim)
+      const tv = Float32Array.from(v, (y) => y / 0.8)
+      const m = Math.max(...tv)
+      const e = Array.from(tv, (y) => Math.exp(y - m))
+      const sum = e.reduce((a, b) => a + b, 0)
+      const pr = e.map((y) => y / sum)
+      let ps = 0
+      for (const q of pr) ps += q
+      let u = r2.random() * ps, pick = id[19]
+      for (let i = 0; i < 20; i++) { u -= pr[i]; if (u < 0) { pick = id[i]; break } }
+      same = x === pick
+    }
+    check('all-finite candidates: the same draws as before', same)
+  }
+  // a temperature so small that the largest logit over it leaves f32: the first candidate (the
+  // T -> 0 limit), one draw taken (it used to be the LAST candidate: NaN probabilities)
+  {
+    const r = new MT19937(5), ref = new MT19937(5)
+    const t = sampleFromCandidates([3, 4, 5], Float32Array.from([2, 1, 0.5]), 1e-39, r)
+    ref.random()
+    check('temperature 1e-39: the first candidate', t === 3, `picked ${t}`)
+    check('temperature 1e-39: one draw taken', r.random() === ref.random())
+  }
+  // no-repeat n-gram sizes that are not whole numbers ban nothing (0.5 banned token 0 once per position)
+  const hist = [5, 6, 7, 5, 6, 7, 5, 6]
+  check('ngramBans(0.5) bans nothing', ngramBans(hist, 0.5).length === 0, JSON.stringify(ngramBans(hist, 0.5)))
+  check('ngramBans(2.5) bans nothing', ngramBans(hist, 2.5).length === 0)
+  check('ngramBans(3) still bans', JSON.stringify(ngramBans(hist, 3)) === '[7,7]', JSON.stringify(ngramBans(hist, 3)))
+  // DRY with allowedLength 0: only candidates that occur in the range are penalized (a candidate
+  // that never occurred used to lose `multiplier`); a negative length reads as 0
+  const o0 = { multiplier: 2, base: 1.75, allowedLength: 0, range: 0, breakers: new Set<number>() }
+  let r = applyDry([42, 12], [5, 4], [10, 11, 12, 20, 11, 12], o0)
+  check('DRY allowedLength 0: an absent candidate keeps its logit', r.vals[r.ids.indexOf(42)] === 5, JSON.stringify(r))
+  check('DRY allowedLength 0: a present candidate is penalized', r.vals[r.ids.indexOf(12)] < 4, JSON.stringify(r))
+  const rn = applyDry([42, 12], [5, 4], [10, 11, 12, 20, 11, 12], { ...o0, allowedLength: -40 })
+  check('DRY negative allowedLength reads as 0', JSON.stringify(rn) === JSON.stringify(r), JSON.stringify(rn))
+}
+
 console.log(`\n${failures === 0 ? 'ALL SAMPLER CHECKS PASSED' : failures + ' CHECK(S) FAILED'}`)
 process.exit(failures === 0 ? 0 : 1)

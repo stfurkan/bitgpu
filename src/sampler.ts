@@ -6,6 +6,10 @@
 //   chain: repetition_penalty -> no_repeat_ngram -> temperature -> top_k -> softmax -> multinomial
 //   (top_p, top_k warper, bad_words, min_length are not applied in that version).
 
+// The value the top-K kernels (topk_merge.wgsl) write into candidate slots that have no finite
+// logit, as f32.
+const SENTINEL = Math.fround(-3.4e38)
+
 /** Mersenne Twister 19937, matching transformers.js utils/random.js (= Python's random.Random). */
 export class MT19937 {
   private mt = new Uint32Array(624)
@@ -21,6 +25,10 @@ export class MT19937 {
       crypto.getRandomValues(buf)
       n = buf[0]
     }
+    // +Infinity would split into 32-bit key words forever (Infinity / 2^32 is Infinity): the key
+    // array grew to the length limit before a RangeError (1.6 s and 2 GB in Node). NaN,
+    // -Infinity and negative values seed as 0, as they always have here.
+    if (n === Infinity) throw new RangeError('bitgpu: seed must be a finite number')
     const mt = this.mt
     const u = (a: number, b: number): number => Math.imul(a, b) >>> 0
     const key: number[] = []
@@ -81,7 +89,9 @@ export function affectedIds(history: number[], lastN = 0): Uint32Array {
 /** no_repeat_ngram banned next-tokens for the current step. Faithful port of
  *  NoRepeatNGramLogitsProcessor.calcBannedNgramTokens (transformers.js v4.2.0). */
 export function ngramBans(history: number[], n: number): number[] {
-  if (history.length + 1 < n) return []
+  // A size that is not a whole number matches nothing above 1, and between 0 and 1 it read past
+  // the n-grams and banned token 0: no bans for it (the engine treats it as off).
+  if (!Number.isInteger(n) || history.length + 1 < n) return []
   const generated = new Map<string, number[]>()
   for (let j = 0; j < history.length + 1 - n; ++j) {
     const ngram: number[] = []
@@ -115,7 +125,11 @@ export interface DryOpts {
 export function applyDry(candIds: Uint32Array | number[], candVals: Float32Array | number[], history: number[], o: DryOpts): { ids: number[]; vals: number[] } {
   const n = history.length
   const lo = o.range > 0 ? Math.max(0, n - o.range) : 0
-  const MAXL = o.allowedLength + 32 // bound the exponent; base^32 already dwarfs any logit
+  // A negative allowed length is read as 0: penalize every candidate that occurs in the range,
+  // by its repeat length (with a negative one the exponent grew by |allowedLength| for every
+  // candidate and the bound below no longer held).
+  const allowed = o.allowedLength < 0 ? 0 : o.allowedLength
+  const MAXL = allowed + 32 // bound the exponent; base^32 already dwarfs any logit
   const vals = Array.from(candVals) as number[]
   const ids = Array.from(candIds) as number[]
   if (n > lo && o.multiplier > 0) {
@@ -123,14 +137,18 @@ export function applyDry(candIds: Uint32Array | number[], candVals: Float32Array
       const c = ids[ci]
       if (o.breakers.has(c)) continue
       let maxL = 0
+      let seen = false // c occurs in the range: only then can picking it extend a repeat
       for (let i = lo; i < n; i++) {
         if (history[i] !== c) continue
+        seen = true
         let l = 0 // hist[i-1-j] must equal hist[n-1-j], no breakers on either side
         while (l < MAXL && i - 1 - l >= lo && !o.breakers.has(history[i - 1 - l]) && !o.breakers.has(history[n - 1 - l]) && history[i - 1 - l] === history[n - 1 - l]) l++
         if (l > maxL) maxL = l
         if (maxL >= MAXL) break
       }
-      if (maxL >= o.allowedLength) vals[ci] -= o.multiplier * Math.pow(o.base, maxL - o.allowedLength)
+      // (with allowedLength >= 1, maxL >= allowedLength implies `seen`; at 0 a candidate that
+      // never occurred used to be penalized as a repeat of length 0)
+      if (seen && maxL >= allowed) vals[ci] -= o.multiplier * Math.pow(o.base, maxL - allowed)
     }
   }
   const order = Array.from(ids.keys()).sort((a, b) => vals[b] - vals[a] || a - b)
@@ -156,9 +174,20 @@ function softmax(arr: Float32Array | number[]): number[] {
  *  the kept set is their shorter prefix. With both off the draw is bit-identical to the plain path
  *  (m == k, sum over all K). Returns a token id. */
 export function sampleFromCandidates(candIds: Uint32Array | number[], candVals: Float32Array | number[], temperature: number, rng: MT19937, topP = 1, minP = 0): number {
-  const k = candVals.length
+  // The top-K kernels fill the slots past the last finite logit with (id 0, SENTINEL) when fewer
+  // than K logits are finite; those slots are never drawn (as in sampler_draw.wgsl). Without
+  // them every candidate counts, as before.
+  let k = candVals.length
+  while (k > 1 && candVals[k - 1] <= SENTINEL) k--
   const tv = new Float32Array(k)
   for (let i = 0; i < k; ++i) tv[i] = candVals[i] / temperature // divide (exact for any T), matches TemperatureLogitsWarper
+  if (k > 0 && !Number.isFinite(tv[0])) {
+    // A temperature so small that the largest logit over it leaves the f32 range: the softmax
+    // would be NaN. Its limit is the first candidate; the draw is still taken, so the stream
+    // stays one number per emitted token.
+    rng.random()
+    return candIds[0]
+  }
   const probs = softmax(tv)
   let m = k
   if (minP > 0) {

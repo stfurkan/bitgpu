@@ -7,8 +7,11 @@
  *  of the trailing g-gram, trying g = ngramSize down to 2 (1-grams draft too noisily to pay off).
  *  Empty when nothing matches. */
 export function draftNgram(seq: readonly number[], ngramSize: number, maxDraft: number): number[] {
-  if (maxDraft <= 0) return []
-  for (let g = Math.min(ngramSize, seq.length - 1); g >= 2; g--) {
+  // whole numbers only: a fractional size or count indexed between the tokens (the drafts were
+  // the last token over and over, and a fractional count reached the verify buffers)
+  maxDraft = Math.floor(maxDraft)
+  if (!(maxDraft > 0)) return []
+  for (let g = Math.min(Math.floor(ngramSize), seq.length - 1); g >= 2; g--) {
     const start = seq.length - g // the trailing g-gram lives at [start, seq.length)
     outer: for (let i = start - 1; i >= 0; i--) {
       for (let j = 0; j < g; j++) if (seq[i + j] !== seq[start + j]) continue outer

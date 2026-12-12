@@ -21,6 +21,12 @@ check('no match', draftNgram([1, 2, 3, 4, 5], 3, 8), [])
 check('maxDraft 0', draftNgram([1, 2, 1, 2], 2, 0), [])
 check('tiny sequence', draftNgram([7], 3, 8), [])
 check('maxDraft caps the draft', draftNgram([1, 2, 3, 4, 5, 6, 2, 3], 3, 2), [4, 5])
+// sizes that are not whole numbers are taken as their whole part (2.5 used to index between the
+// tokens: every lookup matched at once and drafted the last token)
+check('fractional ngramSize = its whole part', draftNgram([1, 2, 3, 9, 4, 5, 6, 1, 2, 3], 3.7, 8), draftNgram([1, 2, 3, 9, 4, 5, 6, 1, 2, 3], 3, 8))
+check('ngramSize 2.5 finds no match where 2 finds none', draftNgram([1, 2, 3, 4, 5], 2.5, 8), [])
+check('fractional maxDraft = its whole part', draftNgram([1, 2, 3, 4, 5, 6, 2, 3], 3, 2.9), [4, 5])
+check('maxDraft NaN drafts nothing', draftNgram([1, 2, 1, 2], 2, Number.NaN), [])
 
 // promptLookup:'auto' bail decision (pldWorthIt): mode-aware break-even in tokens-per-step
 function checkB(name: string, got: boolean, want: boolean): void {
