@@ -4,8 +4,8 @@
 // openModelCache are passed in because the page offers pictures and keeps the model files.
 // The package is pinned to the same release as the page's imports: the two sides must be the
 // same bitgpu version (the client refuses a worker that speaks another protocol).
-import { serveWorker } from 'https://esm.sh/bitgpu@0.30.1/worker/host'
-import { createVision } from 'https://esm.sh/bitgpu@0.30.1/vision'
-import { openModelCache } from 'https://esm.sh/bitgpu@0.30.1/cache'
+import { serveWorker } from 'https://esm.sh/bitgpu@0.30.2/worker/host'
+import { createVision } from 'https://esm.sh/bitgpu@0.30.2/vision'
+import { openModelCache } from 'https://esm.sh/bitgpu@0.30.2/cache'
 
 serveWorker({ vision: createVision, cache: openModelCache })
