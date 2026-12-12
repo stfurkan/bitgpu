@@ -339,6 +339,18 @@ give the float kernels' logits up to the rounding; and every decoded token's log
 with the token and must be a finite, plausible number - if not, that step is redone in float
 and nothing of it is kept.
 
+The outcome of the load-time check is stored with the tuning record, so it runs once per
+device, browser version and model. Up to 0.30.0 an engine with `maxSeqLen` under 5 ran that
+check past its cache, failed it and stored the failure, which kept every later load of the
+model in that browser on the float kernels; 0.30.1 stopped storing it. Since 0.30.2 records
+carry a format number (`v: 2`), and a failed check in a record without it is checked once
+more, with the stored layouts (no timing again), and stored again with the outcome: a device
+whose check really fails is stored as failed, as before, and keeps the float kernels. That
+recheck costs one load once, only where such a record exists: in Chrome on an M1, 1.7B loads
+from disk in 0.72-0.75 s instead of 0.46-0.49 s, the 2B in 2.08-2.12 s instead of 1.69-1.78 s
+(a load with no record at all: 0.84-0.87 s and 2.21-2.25 s). Records that passed are read as
+before.
+
 What to know:
 
 - Within the mode decoding is exact and deterministic (same seed, same tokens). A token that

@@ -76,12 +76,20 @@ export interface TuneRecord {
   checked: boolean
   /** integer prefill passed its check too (absent in records written before it existed: treated as failed, so the check runs again only when the record is rewritten) */
   rows?: boolean
+  /** 2 in records written from 0.30.2 on (see staleFail) */
+  v?: number
 }
+/** A failed check in a record written before 0.30.2 (no `v`). Up to 0.30.0 an engine with
+ *  maxSeqLen under 5 ran the check past its cache, failed it with NaN logits and stored that, so
+ *  every later load of the model on that adapter + browser ran the float kernels. Such a record
+ *  is not trusted: the engine keeps its shapes (no timing again), runs the check once more, and
+ *  stores the outcome with `v`, so a device whose check really fails is stored as failed again. */
+export const staleFail = (r: TuneRecord): boolean => !r.checked && r.v === undefined
 const SHAPE_KEY = /^(head|[012]:[1-9][0-9]*)$/
 // `v` as a tuning record, or null when it is not exactly one: an object with `checked` (and
 // `rows`, when present) a boolean and `shapes` an object whose keys are `head` or
 // `<mode 0-2>:<width>` and whose values are [outputs per group 1..8, threads per group 1..16]
-// as whole numbers. Other fields are dropped. Up to 0.30.0 any object with a `shapes` object
+// as whole numbers, and `v`, when present, a whole number. Other fields are dropped. Up to 0.30.0 any object with a `shapes` object
 // was taken: a shape that was not two numbers named a kernel with NaN constants, the pipeline
 // failed to compile and createEngine threw on every load, the bad record never replaced. A
 // record refused here is read as none, so the engine tunes (or checks) again and stores a
@@ -89,7 +97,7 @@ const SHAPE_KEY = /^(head|[012]:[1-9][0-9]*)$/
 export function tuneRecord(v: unknown): TuneRecord | null {
   if (!v || typeof v !== 'object' || Array.isArray(v)) return null
   const r = v as Record<string, unknown>
-  if (typeof r.checked !== 'boolean' || (r.rows !== undefined && typeof r.rows !== 'boolean')) return null
+  if (typeof r.checked !== 'boolean' || (r.rows !== undefined && typeof r.rows !== 'boolean') || (r.v !== undefined && !Number.isInteger(r.v))) return null
   const sh = r.shapes
   if (!sh || typeof sh !== 'object' || Array.isArray(sh)) return null
   const shapes: Record<string, [number, number]> = {}
@@ -98,7 +106,7 @@ export function tuneRecord(v: unknown): TuneRecord | null {
     if (!SHAPE_KEY.test(k) || !(Number.isInteger(a) && a >= 1 && a <= 8 && Number.isInteger(b) && b >= 1 && b <= 16)) return null
     shapes[k] = [a, b]
   }
-  return { shapes, checked: r.checked, ...(r.rows !== undefined ? { rows: r.rows as boolean } : {}) }
+  return { shapes, checked: r.checked, ...(r.rows !== undefined ? { rows: r.rows as boolean } : {}), ...(r.v !== undefined ? { v: r.v as number } : {}) }
 }
 /** A stored tuning record, or null. Never throws. */
 export async function tuneGet(key: string): Promise<TuneRecord | null> {

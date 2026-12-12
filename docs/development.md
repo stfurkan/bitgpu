@@ -26,7 +26,8 @@ npm run test:client   # bitgpu/worker's page side against a fake worker: leaving
                       # signals lose their listeners when a call settles, ImageBitmaps made for a message that is
                       # not posted are closed, contextTokens from a 0.30.0 and a newer worker
 npm run test:tune     # the integer-decode tuner's records and timing buffers against a mocked IndexedDB and GPUDevice:
-                      # which stored records are taken (bad ones read as none and are replaced), connections
+                      # which stored records are taken (bad ones read as none and are replaced), which failed
+                      # checks are trusted (v) and which are checked again once (none before 0.30.2), connections
                       # closed after a blocked open or an aborted transaction, q|k|v timed with all its rows
 npm run test:vision:cpu # bitgpu/vision's CPU side against a mocked GPUDevice and a vision file built in the test: the
                       # size rule against 0.30.0's (llama.cpp's) on a grid of sizes, raw pixels of wider element types,
@@ -121,7 +122,9 @@ npm run test:engine                          # engine calls at their edges (also
                                              #   conversation untouched, the call rejecting at once, as a throwing onToken or
                                              #   candidateFilter does, while a GPU-side error still waits for a device loss)
                                              #   and those it ran (the same tokens), bad stored tuning
-                                             #   records replaced, a tiny maxSeqLen storing no failed check, pooled buffers
+                                             #   records replaced, a failed check stored before 0.30.2 checked again once (and
+                                             #   stored as failed again where it fails), a tiny maxSeqLen storing no failed
+                                             #   check, pooled buffers
                                              #   released; with the 1.7B staged also prompt lookup and first-token stops under a
                                              #   rolling window and integer decode's check inside prompt lookup. ENGINE_DENSE=0
                                              #   leaves out the 1.7B; DIST=<dir> runs it against another build's dist/;

@@ -3,7 +3,9 @@
 //
 //  1. Records: what tuneRecord accepts as a stored tuning record (the shapes the tuner writes,
 //     records from before integer prefill without `rows`) and what it refuses (wrong types, NaN,
-//     shapes out of range, unknown shape keys, missing fields). A refused record reads as none,
+//     shapes out of range, unknown shape keys, missing fields, a `v` that is not a whole number);
+//     which failed checks are trusted (those with `v`, written from 0.30.2 on) and which are
+//     checked again once (those without, which 0.30.0 could store after a cut-short check). A refused record reads as none,
 //     so the engine tunes or checks again and stores a new one over it (the browser side of
 //     that is in test:engine).
 //  2. tuneGet: a stored record comes back normalized, a bad one as null; an open that was
@@ -14,7 +16,7 @@
 //
 // Run: npx tsx scripts/verify-tune.ts
 /// <reference types="@webgpu/types" />
-import { POP_CANDIDATES, tuneGet, tunePop, tuneRecord, type PopUse } from '../src/tune'
+import { POP_CANDIDATES, staleFail, tuneGet, tunePop, tuneRecord, type PopUse } from '../src/tune'
 import { popKernel, popNorm, type PopCfg } from '../src/pipelines'
 
 let failures = 0
@@ -26,12 +28,20 @@ const check = (name: string, ok: boolean, detail = ''): void => {
 // ── 1. records ──
 console.log('records')
 {
-  const good = { shapes: { head: [1, 4], '0:2048': [2, 4], '1:6144': [1, 8], '2:2048': [4, 4] }, checked: true, rows: true }
+  const good = { shapes: { head: [1, 4], '0:2048': [2, 4], '1:6144': [1, 8], '2:2048': [4, 4] }, checked: true, rows: true, v: 2 }
   const r = tuneRecord(good)
   check('a record as the engine writes it', JSON.stringify(r) === JSON.stringify(good), JSON.stringify(r))
+  const { v: _v, ...old } = good
+  check('a record as 0.30.1 wrote it (no v)', JSON.stringify(tuneRecord(old)) === JSON.stringify(old))
+  // failed checks: trusted with v, checked again once without it
+  const failed = (o: object) => staleFail(tuneRecord({ shapes: old.shapes, ...o })!)
+  check('a failed check without v (up to 0.30.1) is checked again', failed({ checked: false, rows: false }) && failed({ checked: false }))
+  check('a failed check with v (0.30.2 on) is trusted', !failed({ checked: false, rows: false, v: 2 }))
+  check('a passed check is never checked again for this, with or without v', !failed({ checked: true, rows: true }) && !failed({ checked: true, rows: false }) && !failed({ checked: true, rows: true, v: 2 }))
   check('a record from before integer prefill (no rows)', JSON.stringify(tuneRecord({ shapes: { head: [1, 4] }, checked: true })) === '{"shapes":{"head":[1,4]},"checked":true}')
   check('a failed check (checked false) is a record too', tuneRecord({ shapes: {}, checked: false })?.checked === false)
   check('extra top-level fields are dropped', JSON.stringify(tuneRecord({ ...good, when: 123, note: 'x' })) === JSON.stringify(good))
+  check('fields are read whatever their order (v first)', JSON.stringify(tuneRecord({ v: 2, rows: true, checked: true, shapes: good.shapes })) === JSON.stringify(good))
   for (const c of POP_CANDIDATES) check(`candidate ${c} for every mode`, [0, 1, 2].every((m) => tuneRecord({ shapes: { [`${m}:128`]: popNorm(m, c) }, checked: true }) !== null))
   const bad: Array<[string, unknown]> = [
     ['null', null],
@@ -41,6 +51,9 @@ console.log('records')
     ['no checked', { shapes: {} }],
     ['checked as a string', { shapes: {}, checked: 'true' }],
     ['rows as a number', { shapes: {}, checked: true, rows: 1 }],
+    ['v as a string', { shapes: {}, checked: false, v: '2' }],
+    ['v NaN', { shapes: {}, checked: false, v: Number.NaN }],
+    ['v as a fraction', { shapes: {}, checked: false, v: 2.5 }],
     ['shapes as an array', { shapes: [[1, 4]], checked: true }],
     ['a shape as a string', { shapes: { head: 'ab' }, checked: true }],
     ['a shape of three numbers', { shapes: { head: [1, 4, 2] }, checked: true }],

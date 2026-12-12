@@ -21,7 +21,7 @@ import { createHybridLayer, hybridScratchPerTok as hybridScratchBytesPerTok, REC
 import { checkManifest, createAuxReader, createWeightLoader, DEFAULT_MAX_SEQ, finalNormName, isHeadShared, kvLayerIndices, largestBinding, openDataStream, planWeights, PREFILL_SEG, signTables, synthRope, weightFormat } from './loader'
 import { createOps, type KvCache, type LayerEnv } from './ops'
 import { attFlash, attScoresSG, compilePipelines, planKernels, probeSubgroupSplit, WEBKIT_UNROLL, type PopCfg } from './pipelines'
-import { POP_CANDIDATES, POP_WEBKIT, tuneGet, tuneKey, tunePop, tuneSet, type PopUse } from './tune'
+import { POP_CANDIDATES, POP_WEBKIT, staleFail, tuneGet, tuneKey, tunePop, tuneSet, type PopUse } from './tune'
 import { draftNgram, pldWorthIt, PLD_PROBATION } from './pld'
 import { createRuntime, isWebKit } from './runtime'
 import { MT19937, affectedIds, applyDry, ngramBans, sampleFromCandidates } from './sampler'
@@ -436,9 +436,10 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
     const stored = await tuneGet(popKey)
     if (stored) {
       if (!popFixed) pop.shapes = stored.shapes
-      popChecked = stored.rows !== undefined || !pop.rows // a record from before integer prefill: check again
-      popFailed = stored.checked === false
-      if (stored.rows === false) pop.rows = false
+      const stale = staleFail(stored) // a failed check from before 0.30.2: check again (once)
+      popChecked = !stale && (stored.rows !== undefined || !pop.rows) // a record from before integer prefill: check again
+      popFailed = !stale && !stored.checked
+      if (stored.rows === false && !stale) pop.rows = false
     } else if (!popFixed) {
       pop.tune = POP_CANDIDATES
       popTune = true
@@ -2803,7 +2804,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
     }
     fullHistory = []
     cacheLen = 0
-    if (popStore && toks.length === 5) void tuneSet(popKey, { shapes: pop.shapes, checked: popLive(), rows: popLive() && pop.rows === true })
+    if (popStore && toks.length === 5) void tuneSet(popKey, { shapes: pop.shapes, checked: popLive(), rows: popLive() && pop.rows === true, v: 2 })
   }
   return api
 }

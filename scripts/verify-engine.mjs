@@ -295,6 +295,34 @@ const pageRun = async ({ synthIds, denseIds, knownGood, dense }) => {
       e = await createEngine({ modelUrl: synth })
       check('tuning: a record with an extra field is read (integer decode, the same tokens)', e.capabilities.activation === 'int8' && same((await e.generate(ids, { maxTokens: 8 })).tokens, want))
       e.dispose()
+      // a failed check stored before 0.30.2 (no v: 0.30.0 stored one after a check cut short by
+      // maxSeqLen under 5) is checked again once, with its shapes kept (no timing); a failed check
+      // stored from 0.30.2 on (v) is trusted; a device whose check really fails is stored as
+      // failed again after the one recheck, and stays on the float kernels
+      {
+        const mine = Object.fromEntries(Object.keys(good.shapes).map((k) => [k, [1, 2]]))
+        const load = async (rec, hook) => {
+          if (rec) await op('readwrite', (s) => s.put(rec, key))
+          if (hook) globalThis.__POP_FAULT_LOAD = true
+          const r = await settle(createEngine({ modelUrl: synth }), 30000)
+          delete globalThis.__POP_FAULT_LOAD
+          const g = r.value ? (await r.value.generate(ids, { maxTokens: 8 })).tokens : []
+          const act = r.value?.capabilities.activation
+          r.value?.dispose()
+          await new Promise((res) => setTimeout(res, 200))
+          return { act, g, now: await op('readonly', (s) => s.get(key)), r }
+        }
+        const sameShapes = (a, b) => JSON.stringify(a) === JSON.stringify(b)
+        let x = await load({ shapes: mine, checked: false, rows: false })
+        check('tuning: a failed check stored without v (0.30.1 and earlier) is checked again: integer decode, the same tokens', x.act === 'int8' && same(x.g, want), `${x.act}; [${x.g}]`)
+        check('tuning: ... its shapes are kept (no timing) and the record now says passed, with v', x.now?.checked === true && x.now?.rows === true && x.now?.v === 2 && sameShapes(x.now?.shapes, mine), JSON.stringify(x.now))
+        x = await load({ shapes: mine, checked: false, rows: false, v: 2 })
+        check('tuning: a failed check stored with v is trusted: the float kernels, the record kept', x.act === 'f32' && x.now?.checked === false && x.now?.v === 2, `${x.act}; ${JSON.stringify(x.now)}`)
+        x = await load({ shapes: mine, checked: false, rows: false }, true)
+        check('tuning: a failed check without v on a device that fails it again: the float kernels, stored as failed with v', x.act === 'f32' && x.now?.checked === false && x.now?.v === 2 && sameShapes(x.now?.shapes, mine), `${x.act}; ${JSON.stringify(x.now)}`)
+        x = await load(null)
+        check('tuning: ... and the next load trusts it (the float kernels, no check)', x.act === 'f32' && x.now?.checked === false, `${x.act}; ${JSON.stringify(x.now)}`)
+      }
       // maxSeqLen under the self-check's 5 tokens: no failed check stored for the model
       await op('readwrite', (s) => s.delete(key))
       e = await createEngine({ modelUrl: synth, maxSeqLen: 2 })
