@@ -37,8 +37,10 @@ npm run check:publish # publint + are-the-types-wrong
 npm run check:bundle  # what each built entry may contain and import (no engine code in bitgpu/cache, no
                       # cache or preset code in bitgpu, ...): scripts/check-bundle.mjs, a table per dist file
 npm run test:demo     # drives examples/chat.html and examples/worker.html in Chrome against the local build, under the
-                      # Content-Security-Policy they are meant to run under (no 'unsafe-eval'), and checks the chat
-                      # page's calculator against the old eval-based one (needs two models' weights on disk)
+                      # Content-Security-Policy they are meant to run under (no 'unsafe-eval'), the chat page's model
+                      # list (every preset, and the ternary 2B, 4B and 9B a second time as PQ2_0, the 2B's loaded
+                      # when its file is on disk), and checks the chat page's calculator against the old eval-based
+                      # one (needs two models' weights on disk)
 npm run test:firefox  # the installed Firefox (below); exits 77 (skipped) when there is none
 npm run test:webgpu:browser  # checkWebGPU / checkModelFit on the real adapter, in a page and a worker, and the engine's
                       # verdict on every committed manifest against checkModelFit's (no weights read); BROWSER=firefox|safari

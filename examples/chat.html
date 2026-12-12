@@ -269,20 +269,29 @@
 
     // ── the model list: every preset in its default packing (PTQ1_0 for the ternary 2B, 4B and
     // 9B: 17% fewer bytes to download than PQ2_0 for the same weights, at about 1 s (2B) to 2 s
-    // (4B) more load time each visit). Its size and memory guide come from the preset, and the
-    // adapter's buffer limits are checked against it before anything is downloaded.
+    // (4B) more load time each visit), and right after each of those three the same model as
+    // PQ2_0 (the same tokens; the larger download that loads faster). An entry's value is the
+    // preset id, with ':PQ2_0' for the second packing. Its size and memory guide come from the
+    // preset, and the adapter's buffer limits are checked against it before anything is downloaded.
     // Pictures: the Ternary Bonsai 2 models and Bonsai 27B have a vision file. Checked against
     // llama.cpp on the 2B, and for a picture and a question each on the 9B, Ternary Bonsai 2 27B
     // and Bonsai 27B (NVIDIA L4); the 4B shares the 2B's tower and is checked against a numpy
     // reference only, the 2.5 27B has not been run with pictures. The 27B ternary models ran on
     // an NVIDIA T4 and an L4 (greedy decode == llama.cpp), not yet on Apple silicon. ──
     const MODELS = models.MODELS;
+    const presetOf = (key) => { const [id, packing] = key.split(':'); return packing ? models.preset(id, { packing }) : MODELS[id]; };
     const size = (b) => (b >= 1e9 ? `~${(b / 1e9).toFixed(1)} GB` : `~${Math.round(b / 1e7) * 10} MB`);
     const fitOf = (p) => core.checkModelFit(gpu, p);
-    for (const p of Object.values(MODELS)) {
+    const addModel = (p, key, note) => {
       const fit = fitOf(p).fits;
-      const label = [p.name, p.family === 'hybrid' && p.weights === '1-bit' ? 'hybrid' : null, size(p.downloadBytes), p.memoryGuide, fit === 'no' ? 'too large for this GPU' : null];
-      $('model').add(new Option(label.filter(Boolean).join(' · '), p.id));
+      const label = [p.name, p.family === 'hybrid' && p.weights === '1-bit' ? 'hybrid' : null, note, size(p.downloadBytes), p.memoryGuide, fit === 'no' ? 'too large for this GPU' : null];
+      $('model').add(new Option(label.filter(Boolean).join(' · '), key));
+    };
+    for (const p of Object.values(MODELS)) {
+      addModel(p, p.id, null);
+      let alt = null;
+      try { alt = p.packing === 'PTQ1_0' ? models.preset(p.id, { packing: 'PQ2_0' }) : null; } catch { /* published in one packing only */ }
+      if (alt) addModel(alt, `${p.id}:PQ2_0`, 'PQ2_0, faster load');
     }
     if (!gpu.available) {
       status(['err', gpu.reason === 'insecure-context'
@@ -402,7 +411,7 @@
 
     async function markCached() {
       for (const opt of $('model').options) {
-        const hit = await cache.has(MODELS[opt.value].urls.data).catch(() => false);
+        const hit = await cache.has(presetOf(opt.value).urls.data).catch(() => false);
         const base = opt.textContent.replace(/ · downloaded$/, '');
         opt.textContent = hit ? `${base} · downloaded` : base;
       }
@@ -411,7 +420,7 @@
     syncLoad();
 
     $('load').onclick = async () => {
-      const key = $('model').value, p = MODELS[key];
+      const key = $('model').value, p = presetOf(key);
       if (loading || deviceLost || key === loadedKey) return;
       const fit = fitOf(p);
       if (fit.fits === 'no') { status(['err', `${p.name} does not fit this GPU: ${fit.reason}`]); return; }
@@ -714,7 +723,7 @@
       try {
         own.vision = await createVision(own.engine, {
           maxTokens: PIC_TOKENS,
-          mmprojUrl: models.visionOptions(MODELS[loadedKey]).mmprojUrl,
+          mmprojUrl: models.visionOptions(presetOf(loadedKey)).mmprojUrl,
           fetchStream: cache.fetchStream,
           onProgress: (loaded, total) => { if (total) $('prog').value = loaded / total; },
         });
@@ -820,7 +829,7 @@
         // keep this page's set. Its minP prunes candidates below 5% of the top token's probability -
         // without it, a bare "hello" (no language anchor) can sample a Spanish/Russian opening from
         // the top-K tail, and the first token locks the reply's language.
-        const model = MODELS[loadedKey]; // the model in memory, not the selection (which may be the next one)
+        const model = loadedKey && presetOf(loadedKey); // the model in memory, not the selection (which may be the next one)
         // Thinking (Ternary Bonsai 2): off for JSON mode (a think block cannot be valid JSON)
         const think = model?.weights === 'ternary' && $('thinkMode').checked && !json;
         const gen = (think ? model.sampling.thinking : model?.sampling.nonThinking) ?? { temperature: 0.5, topK: 20, minP: 0.05, repetitionPenalty: 1.1 };

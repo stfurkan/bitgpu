@@ -48,7 +48,8 @@ the same weights and produce the same logits:
 
 So `PTQ1_0` wins a first visit on any ordinary connection (at 100 Mbit/s the 2B is ready in
 35 s instead of 42 s, the 4B in 75 s instead of 90 s) and costs about a second per later load
-(1.8 s on the 4B); the [demo](https://stfurkan.github.io/bitgpu/examples/chat.html) uses it.
+(1.8 s on the 4B); the [demo](https://stfurkan.github.io/bitgpu/examples/chat.html) uses it, and lists
+the 2B, 4B and 9B a second time as `PQ2_0` ("PQ2_0, faster load").
 The GGUF repos ship no tokenizer: point `createChat` at
 [prism-ml/Ternary-Bonsai-2-4B-mlx-2bit](https://huggingface.co/prism-ml/Ternary-Bonsai-2-4B-mlx-2bit)
 for `tokenizer.json` + `tokenizer_config.json` (one tokenizer for the 2B, 4B and 9B). The

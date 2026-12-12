@@ -13,7 +13,8 @@
 //     Hugging Face Hub are answered from there, so nothing is downloaded.
 //     With ternary-bonsai-2-2b-gguf/Ternary-Bonsai-2-2B-mmproj-Q8_0.gguf there too, the picture
 //     checks run: attach, a reply about the picture, the encoder fetched only then, and a
-//     reloaded session that continues without it.
+//     reloaded session that continues without it. With Ternary-Bonsai-2-2B-PQ2_0.gguf there too,
+//     the 2B's second entry (PQ2_0) is loaded and talked to as well.
 //
 // The pages run as published: their imports name the package on esm.sh at package.json's
 // version and their presets name the manifests on jsDelivr at that release tag. The browser's
@@ -228,6 +229,7 @@ try {
     metas: [...document.querySelectorAll('#log .msg .meta')].map((m) => m.textContent),
     bubbles: [...document.querySelectorAll('#log .msg')].map((b) => [b.className.replace('msg ', ''), b.textContent.slice(0, 160)]),
     options: [...document.getElementById('model').options].map((o) => o.textContent),
+    values: [...document.getElementById('model').options].map((o) => o.value),
   }))
   const waitReady = async () => {
     // done when the chat is usable, or when the page reports a failure (which the next check prints)
@@ -246,8 +248,21 @@ try {
   await page.waitForFunction(() => document.getElementById('model').options.length > 0 && !/loading bitgpu/.test(document.getElementById('status').textContent), null, { timeout: 60000 })
   let s = await state()
   check(/^idle/.test(s.status), 'bitgpu, bitgpu/models and bitgpu/cache load; WebGPU is found', s.status.slice(0, 90))
-  check(s.options.length === 9 && s.options.filter((o) => /· 24 GB\+/.test(o)).length === 2 && s.options.some((o) => /^Ternary Bonsai 2 27B · ~5\.9 GB · 24 GB\+/.test(o)) && s.options.some((o) => /^Bonsai 27B · hybrid · ~3\.8 GB · 16 GB\+/.test(o)),
-    'the model list comes from the presets (the 27B ternary models say 24 GB+)', s.options.join(' | ').slice(0, 220))
+  {
+    // every preset in its default packing, in the presets' order and with the labels 0.30.1 gave
+    // them, and after each ternary model published as PQ2_0 too (2B, 4B, 9B) a second entry for it
+    const alt = s.values.map((v, i) => [v, i]).filter(([v]) => v.endsWith(':PQ2_0'))
+    const plain = s.values.filter((v) => !v.includes(':'))
+    const plainOpts = s.options.filter((_, i) => !s.values[i].includes(':'))
+    check(plain.length === 9 && plainOpts.filter((o) => /· 24 GB\+/.test(o)).length === 2 && plainOpts.some((o) => /^Ternary Bonsai 2 27B · ~5\.9 GB · 24 GB\+/.test(o)) && plainOpts.some((o) => /^Bonsai 27B · hybrid · ~3\.8 GB · 16 GB\+/.test(o)) && plainOpts.every((o) => !/PQ2_0/.test(o)),
+      'the model list comes from the presets (the 27B ternary models say 24 GB+)', plainOpts.join(' | ').slice(0, 220))
+    const sizes = { '2b': '~520 MB', '4b': '~1.1 GB', '9b': '~2.4 GB' }
+    check(s.values.length === 12 && alt.length === 3 && alt.every(([v, i], k) => {
+      const id = ['ternary-bonsai-2-2b', 'ternary-bonsai-2-4b', 'ternary-bonsai-2-9b'][k]
+      const n = id.split('-').at(-1)
+      return v === `${id}:PQ2_0` && s.values[i - 1] === id && s.options[i].startsWith(`Ternary Bonsai 2 ${n.toUpperCase()} · PQ2_0, faster load · ${sizes[n]} · `) && !/PQ2_0/.test(s.options[i - 1])
+    }), 'the ternary 2B, 4B and 9B are offered in PQ2_0 too, each right after its default entry, labelled apart', alt.map(([, i]) => s.options[i]).join(' | ').slice(0, 240))
+  }
 
   console.log('1.7B (1-bit, JSON tool protocol)')
   await page.selectOption('#model', 'bonsai-1.7b')
@@ -326,6 +341,24 @@ try {
     await page.click('#clear')
     await page.waitForFunction(() => /chat cleared/.test(document.getElementById('status').textContent), null, { timeout: 30000 })
   } else console.log('  [skip] pictures: no Ternary-Bonsai-2-2B-mmproj-Q8_0.gguf in the models directory')
+
+  if (!LIVE && existsSync(join(dir, 'ternary-bonsai-2-2b-gguf', 'Ternary-Bonsai-2-2B-PQ2_0.gguf'))) {
+    console.log('Ternary Bonsai 2 2B as PQ2_0 (the second entry)')
+    const pq = () => count(/^\/__hub\/ternary-bonsai-2-2b-gguf\/Ternary-Bonsai-2-2B-PQ2_0\.gguf$/)
+    const ptq = () => count(/^\/__hub\/ternary-bonsai-2-2b-gguf\/Ternary-Bonsai-2-2B-PTQ1_0\.gguf$/)
+    const pq0 = pq(), ptq0 = ptq()
+    await page.selectOption('#model', 'ternary-bonsai-2-2b:PQ2_0')
+    s = await state()
+    check(s.load === 'Switch model' && !s.loadOff, 'the PQ2_0 entry is another model to the page: "Switch model"')
+    await page.click('#load')
+    await waitReady()
+    s = await state()
+    check(/ready/.test(s.status) && /Ternary Bonsai 2 2B/.test(s.status) && /int8 decode/.test(s.status) && !s.thinkOff, 'it loads, with Thinking available', s.status.slice(0, 110))
+    check(pq() === pq0 + 1 && ptq() === ptq0, 'it downloads the PQ2_0 weights file (and not the PTQ1_0 one)', `PQ2_0 ${pq() - pq0}, PTQ1_0 ${ptq() - ptq0}`)
+    check(s.bubbles.length === 0, 'its conversation is its own (it starts empty)', `${s.bubbles.length} bubbles`)
+    s = await ask('Reply with the single word: hello')
+    check(noError(s) && s.bubbles.length === 2 && s.bubbles[1][1].length > 0, 'a turn works', JSON.stringify(s.bubbles.at(-1)).slice(0, 120))
+  } else console.log('  [skip] the PQ2_0 entry: ' + (LIVE ? 'DEMO_URL (a 517 MB download)' : 'no Ternary-Bonsai-2-2B-PQ2_0.gguf in the models directory'))
 
   console.log('remove the downloads, switch back')
   s = await state()
