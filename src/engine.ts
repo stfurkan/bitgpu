@@ -70,6 +70,10 @@ interface EngineInternal extends Engine {
   device: GPUDevice
   /** Throws the engine's DeviceLostError once its device is lost (bitgpu/chat checks it first). */
   alive(): void
+  /** The conversation's tokens in the KV window (bitgpu/chat's ChatResult.contextTokens): the
+   *  history (its last token's K/V is written by the next turn); under overflow 'sinks' the
+   *  filled slots plus that token, at most maxSeqLen. 0 with no conversation. */
+  readonly contextTokens: number
   adapter: GPUAdapter
   /** What bitgpu/vision needs from the engine: the width of an embedding row, and the URL of
    *  the model's vision file when the manifest names one (resolved next to the weights). */
@@ -2487,6 +2491,9 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
       resetCache()
     },
     capabilities,
+    get contextTokens(): number {
+      return fullHistory.length === 0 ? 0 : roll ? Math.min(cacheLen + 1, maxSeqLen) : fullHistory.length
+    },
     lost,
     dispose: () => {
       disposed = !deadErr // a dispose after a loss changes nothing; before one, the loss it causes is not reported

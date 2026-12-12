@@ -23,12 +23,36 @@ const it = chat.stream(messages, { temperature: 0.5, topK: 20 })
 for (let n = await it.next(); !n.done; n = await it.next()) ui.append(n.value)
 ```
 
+Leaving a `stream()` loop early (`break`, `return`, a throw in the loop) aborts the turn as its
+`signal` would: the engine stops at its next step, the turn is not kept in the KV cache, and the
+next call runs at once (up to 0.30.0 the turn ran on to `maxTokens` and the next call waited).
+
+**How full is the context?** `result.contextTokens` is the conversation's length in tokens when
+the turn's generation ended: everything the engine's KV window held then (earlier turns kept in
+the cache, a prewarm or a restored snapshot, this turn's input and its reply). Compare it with
+`engine.capabilities.maxSeqLen` for a meter or to decide when to compact the history; it costs no
+tokenization. It is that length also after a turn the chat does not keep in the cache (thinking,
+a stop string, an abort, an empty reply, a tool call cut short; the next turn prefills the
+conversation afresh, which can be shorter, e.g. without the reasoning), and after an `onOverflow`
+retry it is the retried turn's. Under `overflow: 'sinks'` it counts what the rolling window
+holds, at most `maxSeqLen`. An abort during the prompt's prefill leaves 0. `onOverflow` receives
+the whole prompt's count as `promptTokenCount`: the tokens in the cache plus this turn's input
+(before 0.30.1 a turn that extended the cache gave only its delta).
+
 It owns the whole pipeline the engine leaves to the caller: the model's own Jinja chat template,
 tokenization, UTF-8-safe incremental decode streaming, `<think>` block routing (`think: true`
 streams reasoning to `onThink`, never into the reply), EOS handling, and cross-turn KV-cache
 reuse with exact token bookkeeping (a clean follow-up turn prefills only the delta;
 `chat.prewarm(messages)` warms a static system prompt at load). `chat.reset()` forgets the
 conversation.
+
+A turn extends the cache when its messages are the kept conversation plus a new user turn (or
+the tool results of the last turn's calls), compared message by message: role, content, tool
+calls, `reasoning_content` (absent and `''` alike) and pictures (grid and rows). The chat keeps
+its own copy of each message, so editing a message object in place after its turn makes it a
+different conversation (a full prefill), never a silently reused one. A turn whose
+`preserveThinking` or `reasoningEffort` renders the kept history differently from the turn that
+built the cache prefills afresh too.
 
 `thinkBudget: N` caps the reasoning phase: after N generated think tokens only `</think>` may be
 emitted, so the model wraps up and answers - "budget forcing", the practical way to run thinking
@@ -199,7 +223,8 @@ if (r.finishReason === 'tool_calls') {
 enforced end to end, and the reliable way to use tools with small models. `toolChoice:
 'required'` makes the reply open with a call to one of the tools, the model choosing which;
 after that call it may make more calls, write text or end, as in `'auto'`. Both imply
-`think: false`. `'auto'` (the default) lets the model decide, which is where model judgment
+`think: false`, and both need `tools`: without any the turn throws (up to 0.30.0 it ran as a
+plain turn and returned prose). `'auto'` (the default) lets the model decide, which is where model judgment
 comes in: a 1-bit model can call when it should answer, or answer when it should call. Enforcement guarantees the call's *shape*, never
 its *judgment* - keep tool sets small (2-3 tools), prefer forced calls when the UI knows one is
 needed, and validate argument *values* in your executor. The engine never executes anything,
@@ -253,7 +278,9 @@ await chat.send([...savedMessages, { role: 'user', content: 'as I was saying...'
 
 Use it for instant conversation switching (save several, restore the active one) and for
 resuming after a reload without re-prefilling a long history. Restore validates the model
-architecture and `kvCache` mode and throws on mismatch; restoring is bit-identical to having
+architecture and `kvCache` mode and throws on mismatch; the snapshot's transcript and pictures are
+checked and copied before the engine is touched, so a snapshot refused for those leaves the current
+conversation as it was; restoring is bit-identical to having
 kept the conversation alive (gated on real hardware). Snapshot size scales with the KV mode
 (~224 / 112 / 63 KB per cached token on Bonsai-1.7B at f32 / f16 / q8), which makes
 `kvCache: 'q8'` the natural companion. The engine-level `engine.saveCache()` /

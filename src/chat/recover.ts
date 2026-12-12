@@ -21,6 +21,7 @@ import type { DeviceLostInfo, Engine } from '../types'
 import type { Chat, ChatResult, ChatSendOptions, ChatSnapshot } from './index'
 import type { ChatMessage, ReasoningEffort } from './tokenizer'
 import type { ChatTool } from './tools'
+import { streamOf } from './pump'
 
 /** What {@link RecoverableChatOptions.create} returns: the engine and the chat on it, and
  *  optionally what else holds the device (a `bitgpu/vision` encoder) and how to release it all. */
@@ -267,50 +268,8 @@ export async function createRecoverableChat(o: RecoverableChatOptions): Promise<
 
   return {
     send,
-    stream(messages: ChatMessage[], options: ChatSendOptions = {}): AsyncGenerator<string, ChatResult> {
-      // the same pump as Chat.stream, over this wrapper's send (which retries before output)
-      const queue: string[] = []
-      let notify: (() => void) | null = null
-      const wake = (): void => {
-        notify?.()
-        notify = null
-      }
-      let done = false
-      let result: ChatResult | null = null
-      let error: unknown = null
-      const run = send(messages, {
-        ...options,
-        onText: (d) => {
-          options.onText?.(d)
-          queue.push(d)
-          wake()
-        },
-      })
-        .then((r) => {
-          result = r
-        })
-        .catch((e) => {
-          error = e
-        })
-        .finally(() => {
-          done = true
-          wake()
-        })
-      async function* gen(): AsyncGenerator<string, ChatResult> {
-        for (;;) {
-          if (queue.length > 0) {
-            yield queue.shift() as string
-            continue
-          }
-          if (done) break
-          await new Promise<void>((r) => (notify = r))
-        }
-        await run
-        if (error) throw error
-        return result as ChatResult
-      }
-      return gen()
-    },
+    // the same pump as Chat.stream, over this wrapper's send (which retries before output)
+    stream: (messages: ChatMessage[], options: ChatSendOptions = {}): AsyncGenerator<string, ChatResult> => streamOf(send, messages, options),
     prewarm: (messages: ChatMessage[], opts?: { tools?: ChatTool[] }) => call((c) => c.prewarm(messages, opts), () => false),
     countTokens: (messages: ChatMessage[], opts?: { addGenerationPrompt?: boolean; think?: boolean; tools?: ChatTool[]; reasoningEffort?: ReasoningEffort; preserveThinking?: boolean }) => {
       if (disposed) throw disposedError()

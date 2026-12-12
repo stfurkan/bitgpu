@@ -2584,5 +2584,233 @@ await (async () => {
   }
 })()
 
+// (S3) the chat's turn bookkeeping: contextTokens, stop-string flush, a failed prewarm, restore
+// order, stream early exit, toolChoice without tools, the overflow count, reuse checks
+await (async () => {
+  const U = (content: string): ChatMessage => ({ role: 'user', content })
+  const A = (content: string, extra: Partial<ChatMessage> = {}): ChatMessage => ({ role: 'assistant', content, ...extra })
+  const errOf = async (f: () => Promise<unknown>): Promise<string> => { try { await f(); return '' } catch (e) { return (e as Error).message } }
+  const { json, config } = miniTokenizer()
+  const tk = new ChatTokenizer(json, config)
+  const fresh = async (): Promise<{ engine: ReturnType<typeof mockEngine>; chat: Awaited<ReturnType<typeof createChat>> }> => {
+    const engine = mockEngine(tk)
+    return { engine, chat: await createChat(engine, { tokenizer: { json, config } }) }
+  }
+
+  // contextTokens (an engine without the count: the chat's own arithmetic)
+  {
+    const { engine, chat } = await fresh()
+    engine.script(['one two', 'three', 'four five six', 'x', 'y'])
+    const r1 = await chat.send([U('hi')])
+    const c2 = [U('hi'), A(r1.text), U('more')]
+    const r2 = await chat.send(c2)
+    check('contextTokens: a cold turn counts its prompt and reply', r1.contextTokens === r1.inputTokenIds.length + r1.tokens.length, `${r1.contextTokens}`)
+    check('contextTokens: a reuse turn adds its delta and reply to what the cache held', r2.reusedCache && r2.contextTokens === r1.contextTokens + r2.inputTokenIds.length + r2.tokens.length, `${r2.contextTokens}`)
+    const r3 = await chat.send([...c2, A(r2.text), U('again')], { reuseCache: false })
+    check('contextTokens: reuseCache false counts the whole prompt again', !r3.reusedCache && r3.contextTokens === r3.inputTokenIds.length + r3.tokens.length)
+    await chat.prewarm([{ role: 'system', content: 'S' }])
+    const r4 = await chat.send([{ role: 'system', content: 'S' }, U('q')])
+    check('contextTokens: after a prewarm, the prewarmed tokens count', r4.reusedCache && r4.contextTokens === engine.prefills.at(-1)!.length + r4.inputTokenIds.length + r4.tokens.length)
+    // an engine that reports its own count wins (e.g. a rolled window)
+    const counted = mockEngine(tk) as ReturnType<typeof mockEngine> & { contextTokens: number }
+    counted.contextTokens = 77
+    counted.script(['z'])
+    const rc = await (await createChat(counted, { tokenizer: { json, config } })).send([U('hi')])
+    check("contextTokens: the engine's own count is taken when it has one", rc.contextTokens === 77)
+  }
+
+  // a stop string's held-back prefix at the end of the reply is reply text
+  {
+    const { engine, chat } = await fresh()
+    engine.script(['Hello ST', 'next', 'Hello ST', 'n2'])
+    let streamed = ''
+    const r = await chat.send([U('x')], { stopSequences: ['STOP'], onText: (d) => (streamed += d) })
+    check('a reply that ends on a prefix of a stop string keeps it (text, onText)', r.text === 'Hello ST' && streamed === r.text && r.finishReason === 'stop', JSON.stringify([r.text, streamed]))
+    const r2 = await chat.send([U('x'), A(r.text), U('y')])
+    const { engine: e2, chat: c2 } = await fresh()
+    e2.script(['Hello ST', 'next'])
+    const p = await c2.send([U('x')])
+    const q = await c2.send([U('x'), A(p.text), U('y')])
+    check('... and the next turn extends the cache with the delta a turn without stop strings gets', r2.reusedCache && JSON.stringify(r2.inputTokenIds) === JSON.stringify(q.inputTokenIds))
+    const rs = await (async () => { const f = await fresh(); f.engine.script(['ab STOP cd']); return f.chat.send([U('x')], { stopSequences: ['STOP'] }) })()
+    check('a completed stop string still cuts there (nothing flushed after it)', rs.text === 'ab ' && rs.finishReason === 'stop')
+  }
+
+  // a prewarm whose prefill fails leaves no committed conversation behind
+  {
+    const { engine, chat } = await fresh()
+    engine.script(['first', 'second'])
+    const r1 = await chat.send([U('a')])
+    const pf = engine.prefill.bind(engine)
+    engine.prefill = (async () => { throw new Error('scratch out of memory') }) as never
+    const e = await errOf(() => chat.prewarm([{ role: 'system', content: 'S' }]))
+    engine.prefill = pf
+    const r2 = await chat.send([U('a'), A(r1.text), U('b')])
+    check('a failed prewarm: its error surfaces and the next turn is a full prefill (0.30.0 sent a delta onto an emptied engine)', /scratch out of memory/.test(e) && !r2.reusedCache && !engine.calls.at(-1)!.reuse)
+  }
+
+  // restore checks the snapshot before the engine is touched
+  {
+    const { engine, chat } = await fresh()
+    engine.script(['old reply', 'snap reply', 'next'])
+    const r0 = await chat.send([U('old')])
+    const snap = (await chat.save())!
+    let restores = 0
+    engine.restoreCache = (async () => void restores++) as never
+    const bad1 = await errOf(() => chat.restore({ ...snap, images: 'nope' as never }))
+    const bad2 = await errOf(() => chat.restore({ ...snap, images: [[{ rows: [1, 2], grid: [1, 1] }]] as never }))
+    const bad3 = await errOf(() => chat.restore({ ...snap, committed: [{ role: 'user', content: 'x', n: 1n }] as never }))
+    check('restore refuses malformed images / a transcript that cannot be copied before the engine is touched', /images must be/.test(bad1) && /images must be/.test(bad2) && /BigInt/.test(bad3) && restores === 0, `${bad1} | ${bad2} | ${bad3}`)
+    const r1 = await chat.send([U('old'), A(r0.text), U('more')])
+    check('... and the current conversation stays as it was (the next turn extends it)', r1.reusedCache)
+    // the restored transcript is the chat's own copy
+    const snap2 = (await chat.save())!
+    await chat.restore(snap2)
+    ;(snap2.committed[0] as ChatMessage).content = 'edited after restore'
+    const r2 = await chat.send([...snap.committed.slice(0, 0), U('old'), A(r0.text), U('more'), A(r1.text), U('again')])
+    check('a snapshot edited after restore does not change the restored transcript', r2.reusedCache && restores === 1)
+  }
+
+  // stream(): leaving early aborts the turn; a falsy error is still an error
+  {
+    // an engine that takes a little time per token and honours the signal
+    const slow = (tk2: ChatTokenizer) => {
+      const e = mockEngine(tk2)
+      const seen: { aborted: boolean; emitted: number }[] = []
+      e.generate = async (ids: number[], o: GenerateOptions = {}) => {
+        e.calls.push({ ids: [...ids], reuse: o.reuseCache ?? false })
+        const out: number[] = []
+        const rec = { aborted: false, emitted: 0 }
+        seen.push(rec)
+        for (const t of tk2.encode('word '.repeat(60), false)) {
+          await new Promise((r) => setTimeout(r, 1))
+          if (o.signal?.aborted) { rec.aborted = true; break }
+          out.push(t)
+          rec.emitted++
+          o.onToken?.(t)
+        }
+        return { tokens: out, prefillMs: 1, decodeMs: 1, tokensPerSecond: 1, timing: { recordMs: 0, gpuMs: 0, readbackMs: 0 } }
+      }
+      return { e, seen }
+    }
+    const { e, seen } = slow(tk)
+    const chat = await createChat(e, { tokenizer: { json, config } })
+    const cold = await chat.send([U('s')])
+    const full = seen[0].emitted
+    let got = ''
+    for await (const d of chat.stream([U('s')])) { got += d; break }
+    const t0 = performance.now()
+    const next = await chat.send([U('s'), A(cold.text), U('t')])
+    const ms = performance.now() - t0
+    check('stream(): a break aborts the turn at once (the engine saw the abort, a few tokens in)', seen[1].aborted && seen[1].emitted < 10 && got.length > 0, `${seen[1].emitted} of ${full} tokens`)
+    check('... the next send runs after it, as a full prefill (the aborted turn kept no cache)', !next.reusedCache && seen.length === 3 && seen[2].emitted === full && ms < 1000, `${ms.toFixed(0)} ms`)
+    const it = chat.stream([U('s')])
+    await it.return(undefined as never)
+    await new Promise((r) => setTimeout(r, 20))
+    check('stream(): return() before the first next() aborts the turn too', seen[3]?.aborted === true, JSON.stringify(seen[3]))
+    const user = new AbortController()
+    let n = 0
+    const fin = await (async () => { const g = chat.stream([U('s')], { signal: user.signal }); for (;;) { const x = await g.next(); if (x.done) return x.value; if (++n === 2) user.abort() } })()
+    check("stream(): the caller's own signal still aborts (finishReason abort)", fin.finishReason === 'abort')
+    // a send that rejects with a falsy value: the stream throws it (0.30.0 returned null as the result)
+    const { createRecoverableChat } = await import('../src/chat/index')
+    const falsy = await createRecoverableChat({ create: async () => ({ engine: { lost: new Promise(() => {}), alive() {} } as never, chat: { send: () => Promise.reject(0) } as never }) })
+    let caught: unknown = 'nothing'
+    try { for await (const _ of falsy.stream([U('s')])) void _ } catch (x) { caught = x }
+    check('stream(): a rejection with a falsy value is thrown, not returned as a null result', caught === 0, String(caught))
+    const { e: e2, seen: seen2 } = slow(tk)
+    const rec = await createRecoverableChat({ create: async () => ({ engine: e2, chat: await createChat(e2, { tokenizer: { json, config } }) }) })
+    for await (const _ of rec.stream([U('s')])) break
+    await new Promise((r) => setTimeout(r, 20))
+    check('createRecoverableChat stream(): a break aborts the turn too', seen2[0].aborted && seen2[0].emitted < 10)
+  }
+
+  // toolChoice that needs tools, without tools
+  {
+    const { engine, chat } = await fresh()
+    engine.script(['prose'])
+    const e1 = await errOf(() => chat.send([U('x')], { toolChoice: 'required' }))
+    const e2 = await errOf(() => chat.send([U('x')], { tools: [], toolChoice: { name: 'get' } }))
+    const ok = await chat.send([U('x')], { toolChoice: 'none' })
+    check("toolChoice 'required' / { name } with no tools throws (0.30.0 ran a plain turn and returned prose)", /needs tools/.test(e1) && /needs tools/.test(e2) && ok.text === 'prose' && engine.calls.length === 1, `${e1} | ${e2}`)
+  }
+
+  // onOverflow on a reuse turn reports the whole prompt: the cached tokens plus the delta
+  {
+    const { engine, chat } = await fresh()
+    engine.script(['a reply'])
+    const r1 = await chat.send([U('q')])
+    const gen = engine.generate.bind(engine)
+    let info: { promptTokenCount: number; maxSeqLen: number } | null = null
+    let delta = 0
+    engine.generate = (async (ids: number[], o: GenerateOptions = {}) => {
+      if (o.reuseCache) { delta = ids.length; throw new Error(`generate: prompt length ${r1.contextTokens + ids.length} exceeds maxSeqLen 128; trim history or raise maxSeqLen`) }
+      return gen(ids, o)
+    }) as never
+    engine.script(['trimmed'])
+    const r = await chat.send([U('q'), A(r1.text), U('next')], { onOverflow: (i) => ((info = i), [U('next')]) })
+    const got = info as { promptTokenCount: number } | null
+    check('onOverflow on a reuse turn: promptTokenCount is cached + delta (0.30.0 gave the delta alone)', got?.promptTokenCount === r1.contextTokens + delta && delta > 0 && r.text === 'trimmed' && r.contextTokens === r.inputTokenIds.length + r.tokens.length, `${got?.promptTokenCount} vs ${r1.contextTokens} + ${delta}`)
+  }
+
+  // reuse checks: the caller's message objects, reasoning, template switches, picture grids
+  {
+    const { engine, chat } = await fresh()
+    engine.script(['r1', 'r2'])
+    const u1 = U('first')
+    const r1 = await chat.send([u1])
+    u1.content = 'edited in place'
+    const r2 = await chat.send([u1, A(r1.text), U('second')])
+    check('a message edited in place after its turn is a different conversation (0.30.0 reused the cache)', !r2.reusedCache)
+    const { engine: e2, chat: c2 } = await fresh()
+    e2.script(['p1', 'p2', 'p3'])
+    const p1 = await c2.send([U('a')])
+    const p2 = await c2.send([U('a'), A(p1.text, { reasoning_content: '' }), U('b')])
+    check("reasoning_content '' or absent on a past turn is the same message", p2.reusedCache)
+    const r5 = await c2.send([U('a'), A(p1.text), U('b'), A(p2.text, { reasoning_content: 'thought' }), U('c')])
+    check('a past turn given reasoning it did not have is a different conversation', !r5.reusedCache)
+  }
+  {
+    const tmpl = readFileSync(join(root, 'test-fixtures', 'templates', 'ternary-bonsai-2-27b.jinja'), 'utf8')
+    const { json: j2, config: c2 } = miniTokenizer(tmpl)
+    const t2 = new ChatTokenizer(j2, c2)
+    const engine = mockEngine(t2)
+    const chat = await createChat(engine, { tokenizer: { json: j2, config: c2 } })
+    engine.script(['a', 'b', 'c', 'd'])
+    const ra = await chat.send([U('one')])
+    const rb = await chat.send([U('one'), A(ra.text), U('two')])
+    const four = [U('one'), A(ra.text), U('two'), A(rb.text), U('three')]
+    const differs = t2.applyChatTemplate(four.slice(0, 4), { addGenerationPrompt: false, enableThinking: false, preserveThinking: true }) !== t2.applyChatTemplate(four.slice(0, 4), { addGenerationPrompt: false, enableThinking: false, preserveThinking: false })
+    const rc = await chat.send(four, { preserveThinking: false })
+    check('27B template: a turn whose preserveThinking renders the history differently does not extend the cache', rb.reusedCache && differs && !rc.reusedCache)
+    const rd = await chat.send([...four, A(rc.text), U('four')], { preserveThinking: false })
+    check('... the same setting on the next turn does', rd.reusedCache)
+  }
+  {
+    const tmpl = readFileSync(join(root, 'test-fixtures', 'templates', 'ternary-bonsai-2.jinja'), 'utf8')
+    const { json: j3, config: c3 } = miniTokenizer(tmpl)
+    const t3 = new ChatTokenizer(j3, c3)
+    const engine = mockEngine(t3)
+    const chat = await createChat(engine, { tokenizer: { json: j3, config: c3 } })
+    engine.script(['seen', 'again', 'third'])
+    const rows = new Float32Array(2 * 4).fill(1)
+    const pic = (grid: [number, number]): ChatMessage => ({ role: 'user', content: [{ type: 'image', image: { rows, grid } }, { type: 'text', text: 'what?' }] })
+    const r1 = await chat.send([pic([2, 1])])
+    const same = await chat.send([pic([2, 1]), A(r1.text), U('more')])
+    const r2 = await chat.send([pic([1, 2]), A(r1.text), U('more'), A(same.text), U('x')])
+    check('the same rows on another grid are another picture (0.30.0 compared rows only when they were one array)', same.reusedCache && !r2.reusedCache)
+  }
+  // string arguments on an XML-format template, next to a null argument
+  {
+    const { json: jx, config: cx } = miniTokenizer(QWEN35_XML_TEMPLATE)
+    const tx = new ChatTokenizer(jx, cx)
+    const chat = await createChat(mockEngine(tx), { tokenizer: { json: jx, config: cx } })
+    const hist: ChatMessage[] = [U('go'), A('', { tool_calls: [{ name: 'f', arguments: '{"a": 1}' }, { name: 'g', arguments: { b: null } }] }), { role: 'tool', content: '1' }, { role: 'tool', content: '2' }]
+    const ids = chat.countTokens(hist)
+    const text = tx.decode(tx.encode(tx.applyChatTemplate([U('go'), A('', { tool_calls: [{ name: 'f', arguments: { a: 1 } }, { name: 'g', arguments: { b: 'null' } }] }), { role: 'tool', content: '1' }, { role: 'tool', content: '2' }])), false)
+    check('XML template: arguments given as a JSON string render as their object (0.30.0 turned them into one parameter per character)', ids === tx.encode(text, false).length, `${ids} vs ${tx.encode(text, false).length}`)
+  }
+})()
+
 console.log(failures === 0 ? '\nALL CHAT CHECKS PASSED' : `\n${failures} CHAT CHECK(S) FAILED`)
 process.exit(failures === 0 ? 0 : 1)

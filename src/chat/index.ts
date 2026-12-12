@@ -13,6 +13,7 @@ import { fetchJson } from '../fetch'
 import type { Engine, GenerateOptions, GenerateResult, KvSnapshot, PromptEmbeds, TokenLogprobs } from '../types'
 import { ChatTokenizer, type ChatImage, type ChatMessage, type DecoderStream, type ReasoningEffort } from './tokenizer'
 import { ThinkSplitter, StopScanner, ThinkBudget } from './think'
+import { streamOf } from './pump'
 import { makeJsonFilter, resolveJsonSchema, TokenByteTable, validateJsonSchema, type JsonSchema } from './json'
 import { makeToolFilter, parseToolCall, parseToolCallXml, ToolCallSplitter, validateTools, type ChatTool, type PreparedTools, type ToolCall, type ToolChoice } from './tools'
 
@@ -200,6 +201,16 @@ export interface ChatResult {
   finishReason: 'stop' | 'length' | 'abort' | 'tool_calls'
   /** True when this turn extended the KV cache instead of a full prefill. */
   reusedCache: boolean
+  /** The conversation's length in tokens when this turn's generation ended: what the engine's KV
+   *  window held then - the cached part (earlier turns, a prewarm, a restored snapshot), this
+   *  turn's input and the generated tokens (the stop token is not one of them). Compare it with
+   *  `engine.capabilities.maxSeqLen` for a context meter or a compaction trigger. After a turn
+   *  the chat does not keep in the cache (thinking, a stop string, an abort, an empty reply, a
+   *  tool call cut short) it is still that length, and the next turn prefills afresh. After an
+   *  onOverflow retry it is the retried turn's. Under `overflow: 'sinks'` it counts what the
+   *  rolling window holds (at most maxSeqLen), not the evicted tokens. An abort during the
+   *  prompt's prefill leaves 0 (the engine drops a partly written prompt). */
+  contextTokens: number
   /** Per-token logprob records aligned with `tokens` (present when options.logprobs was set). */
   logprobs?: TokenLogprobs[]
   prefillMs: number
@@ -232,7 +243,8 @@ export interface Chat {
    *  `onText`. Turns are serialized: overlapping calls queue instead of interleaving. */
   send(messages: ChatMessage[], options?: ChatSendOptions): Promise<ChatResult>
   /** Generate a reply as an async generator of visible-text deltas; the final {@link ChatResult}
-   *  is the generator's return value: `const it = chat.stream(msgs); for await (const d of it) ...` */
+   *  is the generator's return value: `const it = chat.stream(msgs); for await (const d of it) ...`
+   *  Leaving the loop early (`break`, `return`, a throw) aborts the turn, as `signal` would. */
   stream(messages: ChatMessage[], options?: ChatSendOptions): AsyncGenerator<string, ChatResult>
   /** Prefill a message prefix (e.g. the static system prompt) into the KV cache without decoding,
    *  so the first real turn is a cheap cache-append instead of a cold full prefill. Pass the same
@@ -308,16 +320,32 @@ type Msg = ChatMessage & { content: string }
 const imgsOf = new WeakMap<ChatMessage, ChatImage[]>()
 const NO_IMAGES: ChatImage[] = []
 const imgEq = (a: ChatImage, b: ChatImage): boolean => {
-  if (a === b || a.rows === b.rows) return true
-  if (a.grid[0] !== b.grid[0] || a.grid[1] !== b.grid[1] || a.rows.length !== b.rows.length) return false
+  if (a === b) return true
+  // the grid first: the same rows on another grid are another picture (other image positions)
+  if (a.grid[0] !== b.grid[0] || a.grid[1] !== b.grid[1]) return false
+  if (a.rows === b.rows) return true
+  if (a.rows.length !== b.rows.length) return false
   for (let i = 0; i < a.rows.length; i++) if (a.rows[i] !== b.rows[i]) return false
   return true
 }
 
 function msgEq(a: ChatMessage, b: ChatMessage): boolean {
   if (a.role !== b.role || a.content !== b.content || tcKey(a.tool_calls) !== tcKey(b.tool_calls)) return false
+  // a past turn's reasoning is rendered by templates that keep it (absent and '' render alike)
+  if ((a.reasoning_content ?? '') !== (b.reasoning_content ?? '')) return false
   const ia = imgsOf.get(a) ?? NO_IMAGES, ib = imgsOf.get(b) ?? NO_IMAGES
   return ia.length === ib.length && ia.every((x, i) => imgEq(x, ib[i]))
+}
+
+/** A message as the chat keeps it in `committed`: its own object, so a caller that edits its
+ *  messages in place cannot change what the KV cache is compared against. Tool calls are copied
+ *  (as JSON, the form they are compared and saved in); the pictures carry over. */
+function keep(m: ChatMessage): ChatMessage {
+  const c: ChatMessage = { ...m }
+  if (m.tool_calls !== undefined) c.tool_calls = JSON.parse(JSON.stringify(m.tool_calls)) as ChatMessage['tool_calls']
+  const im = imgsOf.get(m)
+  if (im) imgsOf.set(c, im)
+  return c
 }
 
 /** True iff `next` is exactly `committed` plus one new trailing user turn - a clean append, so the
@@ -478,11 +506,24 @@ export async function createChat(engine: Engine, options: ChatOptions): Promise<
   // Bumped by reset(): a turn in flight when reset() lands must not commit its transcript over
   // the cleared state (same hazard as the engine's own resetCache-vs-generate race).
   let resetEpoch = 0
+  // The template switches the committed conversation was rendered with (see sameRender).
+  let committedTmpl: { reasoningEffort?: ReasoningEffort; preserveThinking?: boolean } = {}
+  // The tokens the engine's KV window holds for the committed conversation, as this chat counts
+  // them (what ChatResult.contextTokens falls back to when the engine does not report it).
+  let cachedTokens = 0
   const dropCache = (): void => {
     committed = null
     committedToolsKey = null
+    committedTmpl = {}
     prewarmLen = 0
+    cachedTokens = 0
     engine.resetCache()
+  }
+  // The engine's own count of the conversation in its KV window (bitgpu engines from 0.30.1; a
+  // window under overflow 'sinks' counts what it holds), or null for an engine that has none.
+  const engineTokens = (): number | null => {
+    const v = (engine as { contextTokens?: unknown }).contextTokens
+    return typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 ? v : null
   }
 
   // Tool support is a property of the model (template + vocabulary); probe once, loudly.
@@ -508,16 +549,29 @@ export async function createChat(engine: Engine, options: ChatOptions): Promise<
   // A null argument of a past call (a nullable parameter) on an XML-format template: the Qwen3.5
   // templates write each argument as `value | string`, which @huggingface/jinja refuses for null.
   // Rendered as the text `null` instead - what the model wrote for it - so the history renders
-  // and matches the cached tokens. Messages without such an argument pass through unchanged.
+  // and matches the cached tokens. Arguments given as a JSON string (the form JSON-format
+  // templates also take) are read into their object for these templates, which iterate the
+  // arguments and cannot read a string; a string that is not a JSON object is passed on as it is.
+  // Messages without such arguments pass through unchanged.
   const render = (msgs: readonly ChatMessage[], o: Parameters<ChatTokenizer['applyChatTemplate']>[1]): string => {
-    const hasNull = msgs.some((m) => m.role === 'assistant' && m.tool_calls?.some((c) => Object.values(c.arguments ?? {}).includes(null)))
-    if (hasNull) probeToolTemplate()
-    if (!hasNull || toolFormat !== 'xml') return tk.applyChatTemplate(msgs as ChatMessage[], o)
-    const fixed = msgs.map((m) =>
-      m.role === 'assistant' && m.tool_calls?.length
-        ? { ...m, tool_calls: m.tool_calls.map((c) => ({ ...c, arguments: Object.fromEntries(Object.entries(c.arguments ?? {}).map(([k, v]) => [k, v === null ? 'null' : v])) })) }
-        : m,
-    )
+    const odd = (a: unknown): boolean => typeof a === 'string' || (typeof a === 'object' && a !== null && Object.values(a).includes(null))
+    const hasOdd = msgs.some((m) => m.role === 'assistant' && m.tool_calls?.some((c) => odd(c.arguments)))
+    if (hasOdd) probeToolTemplate()
+    if (!hasOdd || toolFormat !== 'xml') return tk.applyChatTemplate(msgs as ChatMessage[], o)
+    const fix = (a: unknown): unknown => {
+      if (typeof a === 'string') {
+        try {
+          const v: unknown = JSON.parse(a)
+          if (typeof v !== 'object' || v === null || Array.isArray(v)) return a
+          a = v
+        } catch {
+          return a
+        }
+      }
+      if (typeof a !== 'object' || a === null) return a
+      return Object.fromEntries(Object.entries(a).map(([k, v]) => [k, v === null ? 'null' : v]))
+    }
+    const fixed = msgs.map((m) => (m.role === 'assistant' && m.tool_calls?.length ? { ...m, tool_calls: m.tool_calls.map((c) => ({ ...c, arguments: fix(c.arguments) as Record<string, unknown> })) } : m))
     return tk.applyChatTemplate(fixed, o)
   }
   function prepareTools(tools: ChatTool[], choice: ToolChoice, maxCalls?: number): PreparedTools {
@@ -585,6 +639,10 @@ export async function createChat(engine: Engine, options: ChatOptions): Promise<
     const given = typeof o.format === 'object' ? (o.format.json.schema ?? null) : null
     const schema = given && resolveJsonSchema(given) // $ref inlined, nullable / const / anyOf forms read
     if (schema) validateJsonSchema(schema) // throws on anything outside the enforceable subset
+    // a forced or required call with no tools to call: the turn could not keep that promise (it
+    // used to run as a plain turn and return prose, silently)
+    if ((o.toolChoice === 'required' || (typeof o.toolChoice === 'object' && o.toolChoice !== null)) && !o.tools?.length)
+      throw new Error(`bitgpu/chat: toolChoice ${JSON.stringify(o.toolChoice)} needs tools, and none were given`)
     const toolsGiven = o.tools !== undefined && o.tools.length > 0 && o.toolChoice !== 'none'
     if (toolsGiven && json) throw new Error('bitgpu/chat: tools cannot be combined with format (a constrained-JSON reply has no room for tool calls)')
     const prep = toolsGiven ? prepareTools(o.tools as ChatTool[], o.toolChoice ?? 'auto', o.maxToolCalls) : null
@@ -593,7 +651,20 @@ export async function createChat(engine: Engine, options: ChatOptions): Promise<
     // call also implies think: false (the reply opens with the enforced call).
     const think = !json && prep?.forced == null && !prep?.required && (o.think ?? false)
     const tmplExtra = { reasoningEffort: o.reasoningEffort, preserveThinking: o.preserveThinking }
-    const wantReuse = (o.reuseCache ?? true) && !think && wrap !== null && toolsKey === committedToolsKey
+    // The cache holds the conversation as rendered with the committed turn's template switches; a
+    // turn with other switches extends it only if they render the committed messages alike (they
+    // only differ where a template uses them, e.g. preserve_thinking on past reasoning).
+    const sameRender = (): boolean => {
+      if (committed === null || (committedTmpl.reasoningEffort === o.reasoningEffort && committedTmpl.preserveThinking === o.preserveThinking)) return true
+      if (!committed.some((m) => m.role === 'assistant')) return true // (a prewarmed system prompt: nothing they act on)
+      try {
+        const at = (t: typeof committedTmpl): string => render(committed as ChatMessage[], { addGenerationPrompt: false, enableThinking: false, tools: prep?.tools, ...t })
+        return at(committedTmpl) === at(tmplExtra)
+      } catch {
+        return false
+      }
+    }
+    const wantReuse = (o.reuseCache ?? true) && !think && wrap !== null && toolsKey === committedToolsKey && sameRender()
     const userAppend = wantReuse && isCleanAppend(committed, messages)
     const toolAppend = wantReuse && !userAppend && isToolAppend(committed, messages)
     let canReuse = userAppend || toolAppend
@@ -713,6 +784,8 @@ export async function createChat(engine: Engine, options: ChatOptions): Promise<
       think && (o.thinkBudget != null || tes) && tk.tokenToId('</think>') != null
         ? new ThinkBudget(tk.tokenToId('<think>'), tk.tokenToId('</think>'), Math.max(0, o.thinkBudget ?? Infinity), thinkPreopened, tes)
         : null
+    // the tokens the cache already holds, which this turn's input extends
+    const priorTokens = canReuse ? (engineTokens() ?? cachedTokens) : 0
     let result: GenerateResult
     try {
       result = await engine.generate(inputTokenIds, {
@@ -755,11 +828,13 @@ export async function createChat(engine: Engine, options: ChatOptions): Promise<
         },
       })
     } catch (err) {
-      if (/maxSeqLen/.test((err as Error).message)) {
+      if (/maxSeqLen/.test(String((err as Error | undefined)?.message))) {
         // Thrown BEFORE the engine mutates any state, so the cache is still valid. Offer the
         // app one shot at recovery: onOverflow returns a trimmed transcript to retry with.
         if (o.onOverflow) {
-          const trimmed = o.onOverflow({ promptTokenCount: inputTokenIds.length, maxSeqLen: engine.capabilities.maxSeqLen })
+          // the whole prompt: the cached tokens and this turn's input (on a reuse turn the input
+          // is only the delta)
+          const trimmed = o.onOverflow({ promptTokenCount: priorTokens + inputTokenIds.length, maxSeqLen: engine.capabilities.maxSeqLen })
           if (trimmed && trimmed.length > 0) {
             dropCache() // the trimmed transcript is a different conversation; start clean
             return await sendImpl(trimmed, { ...o, onOverflow: undefined, reuseCache: false })
@@ -768,6 +843,7 @@ export async function createChat(engine: Engine, options: ChatOptions): Promise<
       } else dropCache() // every other failure leaves the KV state unknown
       throw err
     }
+    const contextTokens = engineTokens() ?? priorTokens + inputTokenIds.length + result.tokens.length
     emit(splitter.push(decoder.flush()))
     emit(splitter.flush())
     if (toolSplit) {
@@ -775,6 +851,15 @@ export async function createChat(engine: Engine, options: ChatOptions): Promise<
       for (const b of fr.blocks) pushBlock(b)
       if (fr.partial !== null) pushBlock(fr.partial) // maxTokens cut a block: parses to name '' + raw
       emitVisible(fr.text)
+    }
+    // A stop string's held-back prefix is reply text when the reply ended (eos, maxTokens, abort)
+    // without completing it; after a match there is nothing held.
+    if (stops && !stops.matched) {
+      const rest = stops.flush()
+      if (rest) {
+        text += rest
+        o.onText?.(rest)
+      }
     }
 
     // ── cache bookkeeping ──
@@ -787,9 +872,11 @@ export async function createChat(engine: Engine, options: ChatOptions): Promise<
     } else if (wrap !== null && (text.trim() || toolCalls.length > 0) && callsClean && resetEpoch === epoch0) {
       const assistant: ChatMessage = { role: 'assistant', content: text }
       if (toolCalls.length) assistant.tool_calls = toolCalls.map((c) => ({ name: c.name, arguments: c.arguments }))
-      committed = [...messages, assistant]
+      committed = [...messages.map(keep), assistant]
       committedToolsKey = toolsKey
+      committedTmpl = tmplExtra
       cacheEndsAtEos = false // the engine stopped AT eos without recording it
+      cachedTokens = contextTokens
     } else {
       dropCache() // empty reply, a truncated tool call, a non-ChatML template, or a reset() raced this turn
     }
@@ -807,6 +894,7 @@ export async function createChat(engine: Engine, options: ChatOptions): Promise<
         : toolCalls.length > 0 ? 'tool_calls'
         : 'stop',
       reusedCache: canReuse,
+      contextTokens,
       ...(result.logprobs ? { logprobs: result.logprobs } : {}),
       prefillMs: result.prefillMs,
       decodeMs: result.decodeMs,
@@ -826,61 +914,27 @@ export async function createChat(engine: Engine, options: ChatOptions): Promise<
     const str = render(messages, { addGenerationPrompt: false, enableThinking: false, tools: prep?.tools }).replace(/\n$/, '')
     const { ids: toks, embeds } = expand(tk.encode(str, false), messages)
     const epoch0 = resetEpoch
-    await engine.prefill(toks, embeds ? { embeds } : undefined)
+    try {
+      await engine.prefill(toks, embeds ? { embeds } : undefined)
+    } catch (e) {
+      // the engine cleared its history before the prefill failed: the committed conversation is
+      // no longer in the cache, so a later turn must not be sent as a delta onto it
+      dropCache()
+      throw e
+    }
     if (resetEpoch !== epoch0) return // a reset() landed mid-prefill: stay forgotten
-    committed = [...messages]
+    committed = messages.map(keep)
     committedToolsKey = prep ? JSON.stringify(prep.tools) : null
+    committedTmpl = {}
     prewarmLen = toks.length // the shared prefix delta snapshots exclude
     cacheEndsAtEos = true
+    cachedTokens = toks.length
   }
 
   return {
     send,
-    stream(messages: ChatMessage[], options: ChatSendOptions = {}): AsyncGenerator<string, ChatResult> {
-      // Pump the onText callback into an async generator (single consumer). Backpressure is
-      // intentionally decoupled: generation runs at GPU speed and deltas queue until read.
-      const queue: string[] = []
-      let notify: (() => void) | null = null
-      const wake = (): void => {
-        notify?.()
-        notify = null
-      }
-      let done = false
-      let result: ChatResult | null = null
-      let error: unknown = null
-      const run = send(messages, {
-        ...options,
-        onText: (d) => {
-          options.onText?.(d)
-          queue.push(d)
-          wake()
-        },
-      })
-        .then((r) => {
-          result = r
-        })
-        .catch((e) => {
-          error = e
-        })
-        .finally(() => {
-          done = true
-          wake()
-        })
-      async function* gen(): AsyncGenerator<string, ChatResult> {
-        for (;;) {
-          if (queue.length > 0) {
-            yield queue.shift() as string
-            continue
-          }
-          if (done) break
-          await new Promise<void>((r) => (notify = r))
-        }
-        await run
-        if (error) throw error
-        return result as ChatResult
-      }
-      return gen()
-    },
+    // the onText callback pumped into an async generator; leaving it early aborts the turn
+    stream: (messages: ChatMessage[], options: ChatSendOptions = {}): AsyncGenerator<string, ChatResult> => streamOf(send, messages, options),
     prewarm: serialize(prewarmImpl),
     countTokens: (messages: ChatMessage[], opts?: { addGenerationPrompt?: boolean; think?: boolean; tools?: ChatTool[]; reasoningEffort?: ReasoningEffort; preserveThinking?: boolean }): number => {
       // a picture counts its image tokens (the template's single placeholder stands for all of
@@ -925,17 +979,36 @@ export async function createChat(engine: Engine, options: ChatOptions): Promise<
     restore: serialize(async (snap: ChatSnapshot): Promise<void> => {
       if (!snap || snap.version !== 1) throw new Error('bitgpu/chat: unsupported chat snapshot version')
       if (!Array.isArray(snap.committed) || snap.committed.length === 0) throw new Error('bitgpu/chat: chat snapshot holds no committed transcript')
+      // Everything the chat takes from the snapshot is read, checked and copied BEFORE the engine
+      // is touched: a snapshot refused here leaves the current conversation as it was, and one
+      // that passes cannot leave the engine restored under the old transcript.
+      const msgs = JSON.parse(JSON.stringify(snap.committed)) as ChatMessage[]
+      const imgs = snap.images
+      const isImg = (g: unknown): g is ChatImage => {
+        const x = g as ChatImage
+        return typeof g === 'object' && g !== null && x.rows instanceof Float32Array && Array.isArray(x.grid) && x.grid.length === 2 && x.grid.every((v) => Number.isSafeInteger(v) && v > 0) && x.rows.length % (x.grid[0] * x.grid[1]) === 0
+      }
+      if (imgs !== undefined && (!Array.isArray(imgs) || !imgs.every((l) => Array.isArray(l) && l.every(isImg))))
+        throw new Error('bitgpu/chat: chat snapshot images must be one list of encoded pictures ({ rows: Float32Array, grid: [columns, lines] }) per committed message')
+      const kept = imgs?.map((l) => l.map((g) => ({ rows: g.rows.slice(), grid: [g.grid[0], g.grid[1]] as [number, number] })))
+      const toolsKey = snap.toolsKey ?? null
+      const endsAtEos = !!snap.cacheEndsAtEos
+      const eng = snap.engine
+      const delta = !!eng?.base
+      const held = eng?.version === 2 && eng.roll ? eng.roll.cacheLen + 1 : Array.isArray(eng?.ids) ? eng.ids.length : 0
       // A DELTA snapshot (snap.engine.base) restores onto the current prewarm: engine.restoreCache
       // validates the cache is exactly at that prefix (prewarm() the same system+tools first) and
       // throws otherwise. Keep prewarmLen from that prewarm so a re-save stays a delta; a full
       // snapshot replaces the whole cache, so there is no shared prefix afterward.
-      await engine.restoreCache(snap.engine) // validates model + kvCache mode + delta prefix
+      await engine.restoreCache(eng) // validates model + kvCache mode + delta prefix
       resetEpoch++ // same hazard as reset(): a raced turn must not commit over the restored state
-      committed = JSON.parse(JSON.stringify(snap.committed)) as ChatMessage[]
-      snap.images?.forEach((imgs, i) => void (imgs.length && committed![i] && imgsOf.set(committed![i], imgs)))
-      committedToolsKey = snap.toolsKey ?? null
-      cacheEndsAtEos = !!snap.cacheEndsAtEos
-      if (!snap.engine.base) prewarmLen = 0
+      committed = msgs
+      kept?.forEach((l, i) => void (l.length && msgs[i] && imgsOf.set(msgs[i], l)))
+      committedToolsKey = toolsKey
+      committedTmpl = {}
+      cacheEndsAtEos = endsAtEos
+      cachedTokens = engineTokens() ?? held
+      if (!delta) prewarmLen = 0
     }),
     eosTokenId: tk.eosTokenId,
     tokenizer: tk,
