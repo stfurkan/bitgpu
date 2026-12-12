@@ -96,6 +96,7 @@ jobs:
       - run: npm run test:webgpu
       - run: npm run test:errors
       - run: npm run test:client
+      - run: npm run test:vision:cpu
       # What each built entry may contain and import (no engine code in bitgpu/cache, ...).
       - run: npm run build && npm run check:bundle
       - name: Tag must match package.json version

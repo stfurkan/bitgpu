@@ -72,6 +72,7 @@ export async function createEncoder(device: GPUDevice, W: VisionWeights): Promis
   const hooks = globalThis as { __VIT_BUDGET_MS?: number; __VIT_LOG?: number[]; __VIT_LINEAR?: string }
 
   async function run(img: Rgb, signal?: AbortSignal): Promise<{ rows: Float32Array; grid: [number, number]; stats: EncodeStats }> {
+    if (signal?.aborted) throw new DOMException('aborted', 'AbortError') // (during the preprocessing)
     const gw = img.width / patch, gh = img.height / patch
     if (!Number.isInteger(gw / merge) || !Number.isInteger(gh / merge)) throw new Error(`bitgpu/vision: internal - image ${img.width}x${img.height} is not a multiple of ${patch * merge}`)
     const T = gw * gh
@@ -151,17 +152,17 @@ export async function createEncoder(device: GPUDevice, W: VisionWeights): Promis
         dispatch(pass, pNorm, [t0, nRows, C, yo, [cfg.eps], 0, 0, 0], [x, N.gain, N.bias, y], by64(nRows))
 
       // ---- the stages: each runs `rows` rows in blocks of at most `max`, `cost` units a row ----
-      interface Stage { kind: string; rows: number; max: number; cost: number; enc: (pass: GPUComputePassEncoder, t0: number, n: number) => void }
+      interface Stage { rows: number; max: number; cost: number; enc: (pass: GPUComputePassEncoder, t0: number, n: number) => void }
       const stages: Stage[] = []
       // per query row and key: D multiply-adds for the score and D for the weighted value, plus
       // the softmax; counted as 3 C units, vit_flash runs at about the linear stages' rate in
       // units a second (M1, Chrome, 2B tower at 2,040 tokens: 440 G against 350-460)
       const ATT = 3
-      stages.push({ kind: 'patch', rows: T, max: T, cost: W.patch.nIn * C, enc: (ps, t0, m) => linear(ps, W.patch, x0, t0, m, h, 0, { add: addB }) })
+      stages.push({ rows: T, max: T, cost: W.patch.nIn * C, enc: (ps, t0, m) => linear(ps, W.patch, x0, t0, m, h, 0, { add: addB }) })
       for (const L of W.layers) {
         const hin = h, hmid = h2
         stages.push({
-          kind: 'qkv', rows: T, max: ROWS, cost: 3 * C * C,
+          rows: T, max: ROWS, cost: 3 * C * C,
           enc: (ps, t0, m) => {
             norm(ps, L.ln1, hin, t0, m, sN, -t0)
             linear(ps, L.qkv, sN, 0, m, sQ, 0)
@@ -169,12 +170,12 @@ export async function createEncoder(device: GPUDevice, W: VisionWeights): Promis
           },
         })
         stages.push({
-          kind: 'attn', rows: T, max: T, cost: ATT * T * C,
+          rows: T, max: T, cost: ATT * T * C,
           // a workgroup per (64 query rows, head)
           enc: (ps, t0, m) => dispatch(ps, pFlash, [T, H, D, t0, m, C, [1 / Math.sqrt(D)], 0], [qH, kH, vT, att], Math.ceil(m / 64) * H),
         })
         stages.push({
-          kind: 'ffn', rows: T, max: ROWS, cost: C * C + 2 * C * F,
+          rows: T, max: ROWS, cost: C * C + 2 * C * F,
           enc: (ps, t0, m) => {
             linear(ps, L.out, att, t0, m, hmid, 0, { res: hin })
             norm(ps, L.ln2, hmid, t0, m, sN, -t0)
@@ -186,7 +187,7 @@ export async function createEncoder(device: GPUDevice, W: VisionWeights): Promis
       const hEnd = h
       // post norm, then the projector on merged rows (four consecutive patches are one row)
       stages.push({
-        kind: 'proj', rows: T / 4, max: ROWS / 4, cost: 16 * C * C + 4 * C * cfg.proj,
+        rows: T / 4, max: ROWS / 4, cost: 16 * C * C + 4 * C * cfg.proj,
         enc: (ps, t0, m) => {
           norm(ps, W.postLn, hEnd, t0 * 4, m * 4, sN, -t0 * 4)
           linear(ps, W.mm0, sN, 0, m, sF, 0, { act: true })
@@ -242,8 +243,11 @@ export async function createEncoder(device: GPUDevice, W: VisionWeights): Promis
         }
       }
       pass.end()
+      // (an abort during the last submission's recording, or with everything in one submission)
+      if (signal?.aborted) throw new DOMException('aborted', 'AbortError')
       const nOut = (T / 4) * cfg.proj
       const rb = device.createBuffer({ size: nOut * 4, usage: 0x1 /* MAP_READ */ | CD })
+      temps.push(rb) // destroyed in `finally` also when the map fails
       enc.copyBufferToBuffer(out, 0, rb, 0, nOut * 4)
       const tLast = performance.now()
       device.queue.submit([enc.finish()])
@@ -255,7 +259,6 @@ export async function createEncoder(device: GPUDevice, W: VisionWeights): Promis
       hooks.__VIT_LOG?.push(ms)
       const rows = new Float32Array(rb.getMappedRange().slice(0))
       rb.unmap()
-      rb.destroy()
       // A dispatch the GPU refused leaves zeros or garbage and no exception: do not hand that on.
       let sum = 0
       for (let i = 0; i < rows.length; i += 7) sum += Math.abs(rows[i])

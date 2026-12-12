@@ -57,7 +57,11 @@ prefill or a failed call drop them together with the token history.
 `Blob` / `File`, `ImageBitmap`, `HTMLImageElement`, `HTMLCanvasElement`, `OffscreenCanvas`, or raw
 pixels `{ width, height, data }` (RGBA or RGB bytes). Everything but raw pixels goes through
 `createImageBitmap` and an `OffscreenCanvas`, so the whole path works in a worker. Alpha is
-dropped, not blended. EXIF orientation is applied by the browser's decoder.
+dropped, not blended. EXIF orientation is applied by the browser's decoder. A picture larger
+than the browser's canvas can hold (Chrome 159: more than 65,535 pixels on a side or 2^28
+pixels) is refused with an error; such a canvas reads as empty, and 0.30.0 encoded it as black.
+Raw `data` of a wider element type (a `Float32Array`, a `Uint16Array`) is read by value, each
+value 0 to 255.
 
 ### Size and tokens
 
@@ -74,7 +78,12 @@ far as that allows) and its area is inside the token limits; one token is 32 x 3
 | 4000 x 3000 (a phone photo) | 1696 x 1248 | 2067 |
 
 `minTokens` (default 8) and `maxTokens` (default 2116, llama.cpp's default) set the limits, on
-`createVision` or per `encode` call. `vision.plan(width, height)` returns the size and token
+`createVision` or per `encode` call. The rule is llama.cpp's, which can land over `maxTokens`
+for a long thin picture (neither side goes under 32 pixels: 100000 x 10 gave 4,600 tokens) or a
+narrow token range; such sizes have their longer side cut until they fit (100000 x 10: 67712 x
+32, 2,116 tokens). Every size the rule gives within `maxTokens` is unchanged. A NaN limit, a
+`minTokens` of `Infinity` and a size that is not two positive numbers are refused with a
+`RangeError`. `vision.plan(width, height)` returns the size and token
 count without encoding. Time and memory grow with the token count, the attention part with its
 square, so **set `maxTokens` to what the page can wait for**: the demo uses 576. The model
 cards note that small or dense text in a picture wants more tokens (`minTokens: 1024`).

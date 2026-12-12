@@ -32,6 +32,7 @@ jobs:
       - run: npm run test:errors
       - run: npm run test:client
       - run: npm run test:tune
+      - run: npm run test:vision:cpu
       # explicit build: --ignore-scripts skips the `prepare` build that npm ci used to run
       - run: npm run build
       - run: npm run check:publish

@@ -37,6 +37,14 @@ export async function toRgb(src: ImageSource): Promise<Rgb> {
     const { width, height, data } = src
     const n = width * height
     if (!Number.isInteger(width) || !Number.isInteger(height) || width < 1 || height < 1) throw new Error('bitgpu/vision: image width and height must be positive integers')
+    // Elements wider than a byte (a Float32Array, a Uint16Array) hold one value each: read by
+    // value, each 0 to 255 (up to 0.30.0 the RGB form was read as their bytes, and values
+    // outside 0 to 255 wrapped around in the RGBA form)
+    if ((data as { BYTES_PER_ELEMENT?: number }).BYTES_PER_ELEMENT! > 1) {
+      const v = Array.from(data as ArrayLike<number>, Number)
+      if (!v.every((x) => x >= 0 && x <= 255)) throw new RangeError('bitgpu/vision: raw image values must be 0 to 255')
+      return toRgb({ width, height, data: Uint8Array.from(v) })
+    }
     if (data.length === n * 3) return { width, height, data: data instanceof Uint8Array ? data : new Uint8Array(data.buffer, data.byteOffset, data.length) }
     if (data.length !== n * 4) throw new Error(`bitgpu/vision: raw image data must hold ${n * 4} (RGBA) or ${n * 3} (RGB) bytes, got ${data.length}`)
     const out = new Uint8Array(n * 3)
@@ -57,6 +65,13 @@ export async function toRgb(src: ImageSource): Promise<Rgb> {
       typeof OffscreenCanvas !== 'undefined' ? new OffscreenCanvas(width, height) : Object.assign(document.createElement('canvas'), { width, height })
     const ctx = canvas.getContext('2d', { willReadFrequently: true }) as OffscreenCanvasRenderingContext2D | CanvasRenderingContext2D | null
     if (!ctx) throw new Error('bitgpu/vision: no 2D canvas context to read the image with')
+    // A canvas past the browser's size limits (Chrome 159: more than 65,535 on a side or 2^28
+    // pixels) draws and reads nothing, with no error: up to 0.30.0 such a picture was encoded as
+    // black. One pixel set and read back tells, and is cleared again before the picture is drawn.
+    ctx.fillStyle = '#fff'
+    ctx.fillRect(0, 0, 1, 1)
+    if (ctx.getImageData(0, 0, 1, 1).data[3] === 0) throw new Error(`bitgpu/vision: this browser cannot read a ${width} x ${height} picture through a canvas (no pixels, or more than its canvas holds); pass a smaller picture or raw pixels`)
+    ctx.clearRect(0, 0, 1, 1)
     ctx.drawImage(bmp, 0, 0)
     return toRgb({ width, height, data: ctx.getImageData(0, 0, width, height).data })
   } finally {
@@ -83,6 +98,14 @@ export function targetSize(width: number, height: number, align: number, minPixe
     const beta = f(Math.sqrt(f(minPixels / f(height * width))))
     h = Math.ceil(f(f(height * beta) / align)) * align
     w = Math.ceil(f(f(width * beta) / align)) * align
+  }
+  // A side is never under `align`, and the scale-up rounds up, so a long thin picture can still
+  // be over maxPixels here (100000 x 10 at the default limit: 4,602 tokens of 2,116; llama.cpp's
+  // rule, the one above, gives the same). Only such sizes change: the longer side is cut until
+  // the area fits.
+  if (maxPixels > 0 && h * w > maxPixels) {
+    if (w >= h) w = Math.max(align, Math.floor(maxPixels / h / align) * align)
+    else h = Math.max(align, Math.floor(maxPixels / w / align) * align)
   }
   return [w, h]
 }

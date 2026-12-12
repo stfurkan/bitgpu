@@ -103,6 +103,7 @@
     "test:errors": "tsx scripts/verify-errors.ts",
     "test:client": "tsx scripts/verify-client.ts",
     "test:tune": "tsx scripts/verify-tune.ts",
+    "test:vision:cpu": "tsx scripts/verify-vision-cpu.ts",
     "test:webgpu:browser": "npm run build && node scripts/verify-webgpu-browser.mjs",
     "test:worker": "python3 tools/gen-synth-qwen35.py && npm run build && node scripts/verify-worker.mjs",
     "test:engine": "python3 tools/gen-synth-qwen35.py && npm run build && node scripts/verify-engine.mjs"

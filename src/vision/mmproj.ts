@@ -53,7 +53,10 @@ const T_F32 = 0, T_F16 = 1, T_Q8_0 = 8, T_BF16 = 30
 const typeBytes = (type: number, n: number, name: string): number => {
   if (type === T_F32) return n * 4
   if (type === T_F16 || type === T_BF16) return n * 2
-  if (type === T_Q8_0) return (n / 32) * 34
+  if (type === T_Q8_0) {
+    if (n % 32 !== 0) throw new Error(`bitgpu/vision: tensor ${name} is Q8_0 with ${n} values (not a multiple of 32)`)
+    return (n / 32) * 34
+  }
   throw new Error(`bitgpu/vision: tensor ${name} has GGUF type ${type}, which this reader does not handle`)
 }
 
@@ -67,6 +70,29 @@ function f16Table(): Float32Array {
   }
   f16Ready = true
   return F16
+}
+
+// (The two checks below are functions of their own: written inline in loadMmproj they made its
+// streaming slower in most loads - Chrome 159, M1, the 2B vision file: about 1.1 s in place of
+// 0.7 s - and as functions they do not.)
+
+/** Counts, the position grid and the normalization: what the shape check leaves open and up
+ *  to 0.30.0 ran as NaN or out-of-bounds reads (a tower of no blocks, a negative head count or
+ *  patch size, a position table that is not side x side rows of the width, fewer than three
+ *  means, a zero deviation). */
+function checkTower(cfg: VisionCfg, posDims: number[]): void {
+  const okStats = (a: number[]): boolean => a.length >= 3 && a.slice(0, 3).every(Number.isFinite)
+  if (![cfg.C, cfg.heads, cfg.blocks, cfg.patch, cfg.ffn, cfg.proj].every((v) => Number.isSafeInteger(v) && v > 0) || posDims.length !== 2 || posDims[0] !== cfg.C || cfg.side * cfg.side !== posDims[1]
+    || !okStats(cfg.mean) || !okStats(cfg.std) || cfg.std.slice(0, 3).includes(0) || !Number.isFinite(cfg.eps))
+    throw new Error(`bitgpu/vision: unsupported tower description (width ${cfg.C}, ${cfg.heads} heads, ${cfg.blocks} blocks, patch ${cfg.patch}, positions [${posDims}], mean [${cfg.mean}], std [${cfg.std}], eps ${cfg.eps})`)
+}
+
+/** Before anything is read: no tensor larger than a GPU buffer can be (up to 0.30.0 a hostile
+ *  size was allocated as it streamed in), and no two overlapping (the second was cut from before
+ *  the chunk it starts in: bytes from the chunk's end, silently). `order` is sorted by offset. */
+function checkLayout(order: Array<{ name: string; off: number; size: number }>, maxBytes: number): void {
+  for (let i = 0, end = 0; i < order.length; end = order[i].off + order[i].size, i++)
+    if (!(order[i].size <= maxBytes) || order[i].off < end) throw new Error(`bitgpu/vision: tensor ${order[i].name} (${order[i].size} bytes at ${order[i].off}) ${order[i].off < end ? 'overlaps the one before it' : `is larger than a GPU buffer can be (${maxBytes} bytes)`}`)
 }
 
 export interface MmprojLoadOptions {
@@ -94,12 +120,12 @@ export async function loadMmproj(device: GPUDevice, url: string, opts: MmprojLoa
     let b: GPUBuffer
     try {
       b = device.createBuffer({ size, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST, mappedAtCreation: true })
+      made.push(b) // (before the mapping, which can throw: then destroy() still frees it)
       new Uint8Array(b.getMappedRange()).set(new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength))
       b.unmap()
     } finally {
       scopes.push(device.popErrorScope())
     }
-    made.push(b)
     gpuBytes += size
     return b
   }
@@ -120,6 +146,7 @@ export async function loadMmproj(device: GPUDevice, url: string, opts: MmprojLoa
       parts.push(value)
       seen += value.byteLength
       opts.onProgress?.(seen, total)
+      if (opts.signal?.aborted) throw new DOMException('aborted', 'AbortError')
       if (seen < tryAt) continue
       if (parts.length > 1) {
         have = new Uint8Array(seen)
@@ -165,11 +192,13 @@ export async function loadMmproj(device: GPUDevice, url: string, opts: MmprojLoa
       proj: Number(M('clip.vision.projection_dim')),
     }
     if (C % 32 !== 0 || (C / cfg.heads) % 8 !== 0 || C / cfg.heads > 72 || cfg.merge !== 2) throw new Error(`bitgpu/vision: unsupported tower shape (width ${C}, ${cfg.heads} heads, merge ${cfg.merge})`)
+    checkTower(cfg, posDims)
 
     // ---- tensors, in file order ----
     const order = Object.entries(h.tensors)
       .map(([name, t]) => ({ name, dims: t.dims, type: t.type, off: h!.dataStart + t.off, size: typeBytes(t.type, t.dims.reduce((a, b) => a * b, 1), name) }))
       .sort((a, b) => a.off - b.off)
+    checkLayout(order, Number(device.limits.maxBufferSize))
     const cpu = new Map<string, Float32Array>() // small f32 tensors kept by name
     const mats = new Map<string, { fmt: 0 | 1 | 2; nIn: number; nOut: number; w: GPUBuffer; sc: GPUBuffer | null }>()
     const place = (t: (typeof order)[number], bytes: Uint8Array): void => {
@@ -242,12 +271,18 @@ export async function loadMmproj(device: GPUDevice, url: string, opts: MmprojLoa
       if (v === undefined) throw new Error(`bitgpu/vision: the file has no ${k}`)
       return v
     }
+    // a vector the kernels read `n` values of (a shorter one was read past its end)
+    const vec = (k: string, n: number): Float32Array => {
+      const v = need(cpu, k)
+      if (v.length < n) throw new Error(`bitgpu/vision: ${k} has ${v.length} values, expected ${n}`)
+      return v
+    }
     const lin = (name: string, nIn: number, nOut: number): Lin => {
       const m = need(mats, `${name}.weight`)
       if (m.nIn !== nIn || m.nOut !== nOut) throw new Error(`bitgpu/vision: ${name}.weight is [${m.nIn}, ${m.nOut}], expected [${nIn}, ${nOut}]`)
-      return { ...m, bias: gpu(need(cpu, `${name}.bias`)) }
+      return { ...m, bias: gpu(vec(`${name}.bias`, nOut)) }
     }
-    const norm = (name: string): Norm => ({ gain: gpu(need(cpu, `${name}.weight`)), bias: gpu(need(cpu, `${name}.bias`)) })
+    const norm = (name: string): Norm => ({ gain: gpu(vec(`${name}.weight`, C)), bias: gpu(vec(`${name}.bias`, C)) })
     // patch embedding: the two kernels of the (temporal) convolution see the same still image,
     // so their sum is the kernel; as a matrix [C, 3 * patch * patch]
     const k0 = need(cpu, 'v.patch_embd.weight'), k1 = need(cpu, 'v.patch_embd.weight.1')
@@ -265,7 +300,7 @@ export async function loadMmproj(device: GPUDevice, url: string, opts: MmprojLoa
       cfg,
       patch: { fmt: 0, nIn: pin, nOut: C, w: gpu(ksum), sc: null, bias: zero },
       positions: need(cpu, 'v.position_embd.weight'),
-      patchBias: need(cpu, 'v.patch_embd.bias'),
+      patchBias: vec('v.patch_embd.bias', C),
       layers,
       postLn: norm('v.post_ln'),
       mm0: lin('mm.0', 4 * C, 4 * C),

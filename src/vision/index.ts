@@ -90,7 +90,21 @@ export async function createVision(engine: Engine, options: VisionOptions = {}):
   const vh = host.visionHost
   vh.alive?.()
   const guard = <R>(p: Promise<R>): Promise<R> => (vh.guard ? vh.guard(p) : p)
-  const W = await guard(loadMmproj(host.device, url, { fetchStream: options.fetchStream, onProgress: options.onProgress, signal: options.signal }))
+  // The download stops on the caller's signal and also when the guard gives up on it (the device
+  // was lost): up to 0.30.0 it went on reading the file into buffers of the lost device.
+  const ac = new AbortController()
+  const fwd = (): void => ac.abort(options.signal!.reason)
+  if (options.signal?.aborted) fwd()
+  options.signal?.addEventListener('abort', fwd)
+  let W
+  try {
+    W = await guard(loadMmproj(host.device, url, { fetchStream: options.fetchStream, onProgress: options.onProgress, signal: ac.signal }))
+  } catch (e) {
+    ac.abort()
+    throw e
+  } finally {
+    options.signal?.removeEventListener('abort', fwd)
+  }
   let enc
   try {
     if (W.cfg.proj !== vh.hidden) throw new Error(`bitgpu/vision: the vision file projects to ${W.cfg.proj} values per token but the model reads ${vh.hidden}: it belongs to another model size`)
@@ -103,6 +117,10 @@ export async function createVision(engine: Engine, options: VisionOptions = {}):
   const plan = (width: number, height: number, o?: { minTokens?: number; maxTokens?: number }): { width: number; height: number; grid: [number, number]; tokens: number } => {
     const minT = o?.minTokens ?? options.minTokens ?? 8
     const maxT = Math.max(minT, o?.maxTokens ?? options.maxTokens ?? 2116)
+    // (up to 0.30.0 a NaN limit lifted the cap, a minTokens of Infinity asked for an infinite
+    // picture, and a size that is not two positive numbers gave NaN)
+    if (Number.isNaN(Number(maxT)) || !(Number(minT) < Infinity)) throw new RangeError(`bitgpu/vision: minTokens ${minT} / maxTokens ${o?.maxTokens ?? options.maxTokens} is not a usable token range`)
+    if (!(width > 0 && height > 0 && width < Infinity && height < Infinity)) throw new RangeError(`bitgpu/vision: picture size ${width} x ${height} is not two positive numbers`)
     const [w, h] = targetSize(width, height, align, minT * align * align, maxT * align * align)
     return { width: w, height: h, grid: [w / align, h / align], tokens: (w / align) * (h / align) }
   }
@@ -116,6 +134,7 @@ export async function createVision(engine: Engine, options: VisionOptions = {}):
     }
     const job = chain.then(async () => {
       if (dead) throw new Error('bitgpu/vision: encode after dispose')
+      if (o?.signal?.aborted) throw new DOMException('aborted', 'AbortError') // before any work
       const t0 = performance.now()
       const rgb = await toRgb(image)
       const p = plan(rgb.width, rgb.height, o)

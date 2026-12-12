@@ -28,6 +28,9 @@ npm run test:client   # bitgpu/worker's page side against a fake worker: leaving
 npm run test:tune     # the integer-decode tuner's records and timing buffers against a mocked IndexedDB and GPUDevice:
                       # which stored records are taken (bad ones read as none and are replaced), connections
                       # closed after a blocked open or an aborted transaction, q|k|v timed with all its rows
+npm run test:vision:cpu # bitgpu/vision's CPU side against a mocked GPUDevice and a vision file built in the test: the
+                      # size rule against 0.30.0's (llama.cpp's) on a grid of sizes, raw pixels of wider element types,
+                      # the vision file reader's refusals, abort before an encode, a lost device stopping the download
 npm run gen:presets   # regenerate bitgpu/models' table (below); -- --offline / --check / --verify-remote
 npm run check:publish # publint + are-the-types-wrong
 npm run check:bundle  # what each built entry may contain and import (no engine code in bitgpu/cache, no
