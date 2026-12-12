@@ -117,12 +117,12 @@ not in `models/` needs no extra files. See [models](docs/models.md).
 ## Speed
 
 Against transformers.js on the same Bonsai 1.7B weights, same GPU and prompt, in one page
-(`npm run bench`, on a MacBook Air M1 with 8 GB of RAM):
+(`npm run bench`, on a MacBook Air M1 with 8 GB of RAM, Chrome 159; the mean of two runs):
 
-| | transformers.js 4.3.2 (`dtype: 'q1'`) | bitgpu 0.24 |
+| | transformers.js 4.3.2 (`dtype: 'q1'`) | bitgpu 0.30.1 |
 | --- | --- | --- |
-| decode | 19.1 tok/s | 115 tok/s |
-| prefill, 156 tokens | 4.6 s | 0.49 s |
+| decode | 18.9 tok/s | 115 tok/s |
+| prefill, 156 tokens | 4.6 s | 0.43 s |
 
 Decode speed per model, in tokens per second:
 
@@ -243,6 +243,13 @@ Sizes, timings, the engine-level API and how the output is checked against llama
 
 ## API
 
+- `checkWebGPU(options?): Promise<WebGPUSupport>` - before any download: whether the browser has
+  WebGPU (`available`, else a `reason`) and what its adapter allows (buffer limits, `f16`,
+  `subgroups`). Asks for an adapter as `createEngine` does, makes no device, never throws, and
+  works in a worker.
+- `checkModelFit(support, need)` - whether a model's buffers fit that adapter: `{ fits: 'yes' |
+  'no' | 'unknown', reason? }`, for a `bitgpu/models` preset or any `{ largestBufferBytes,
+  gpuBytes? }` ([engine](docs/engine.md#before-loading-checkwebgpu-and-checkmodelfit)).
 - `createEngine(options: EngineOptions | string): Promise<Engine>` - load a model. A bare string is
   treated as `modelUrl`.
 - `engine.generate(promptTokenIds, options?)` - generate tokens. Greedy by default; sampling, streaming
