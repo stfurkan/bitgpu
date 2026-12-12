@@ -101,6 +101,7 @@
     "test:models:browser": "npm run build && node scripts/verify-models-browser.mjs",
     "test:webgpu": "tsx scripts/verify-webgpu.ts",
     "test:errors": "tsx scripts/verify-errors.ts",
+    "test:client": "tsx scripts/verify-client.ts",
     "test:webgpu:browser": "npm run build && node scripts/verify-webgpu-browser.mjs",
     "test:worker": "python3 tools/gen-synth-qwen35.py && npm run build && node scripts/verify-worker.mjs"
   },

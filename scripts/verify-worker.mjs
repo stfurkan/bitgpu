@@ -249,6 +249,7 @@ async function pageRun(a) {
     const snap = await chat.save()
     out.snapBytes = snap ? new Uint8Array(snap.engine.data.slice(0)) : null
     out.snapLen = snap?.engine.data.byteLength
+    out.snapIds = snap?.engine.ids.length
     await chat.reset()
     let streamed = ''
     const it = chat.stream(U1, { maxTokens: 24 })
@@ -302,6 +303,13 @@ async function pageRun(a) {
     check('restore() then a clean append: the same tokens as the main thread', eq(got.r3.tokens, ref.r3.tokens) && got.r3.reusedCache === ref.r3.reusedCache, `reused ${got.r3.reusedCache}`)
     check('a second restore() of the same snapshot is refused (its buffer was transferred)', got.restoreTwice.error && /transferred/.test(got.restoreTwice.error.message), say(got.restoreTwice))
     {
+      const ct = (o) => [o.r1, o.r2, o.tool, o.json, o.r3].map((r) => r.contextTokens)
+      const sum = (r, before = 0) => before + r.inputTokenIds.length + r.tokens.length
+      check('contextTokens: the worker gives the main thread\'s counts', eq(ct(got), ct(ref)) && ct(ref).every((n) => Number.isSafeInteger(n) && n > 0), JSON.stringify(ct(got)))
+      check('contextTokens (hybrid engine): a cold turn = prompt + reply; a reuse turn adds delta + reply; = the snapshot\'s token history', ref.r1.contextTokens === sum(ref.r1) && ref.r2.reusedCache && ref.r2.contextTokens === sum(ref.r2, ref.r1.contextTokens) && ref.snapIds === ref.r2.contextTokens, `${ref.r1.contextTokens} -> ${ref.r2.contextTokens}, snapshot ${ref.snapIds}`)
+      check('contextTokens after restore(): the restored history + delta + reply', ref.r3.reusedCache && ref.r3.contextTokens === sum(ref.r3, ref.snapIds), `${ref.r3.contextTokens}`)
+    }
+    {
       const [mine, theirs] = await Promise.all([checkWebGPU(), client.checkWebGPU()])
       check("checkWebGPU through the client: the worker's adapter", theirs.available === true && theirs.vendor === mine.vendor && theirs.maxBufferSize === mine.maxBufferSize, `${theirs.vendor} ${theirs.architecture}`)
     }
@@ -324,6 +332,23 @@ async function pageRun(a) {
       check('an already aborted signal: the result the main thread gives', wPre.finishReason === mainPre.finishReason && eq(wPre.tokens, mainPre.tokens), `${wPre.finishReason} / ${mainPre.finishReason}`)
       const after = await chat.send(U1, { maxTokens: 64 })
       check('after the abort the next send gives a cold chat\'s tokens', eq(after.tokens, coldRef.tokens))
+      // leaving a stream() loop early aborts the turn (main thread and worker)
+      const leave = async (c) => {
+        let n = 0
+        let first = ''
+        const t0 = performance.now()
+        for await (const d of c.stream(U1, { maxTokens: 400, onText: () => n++ })) { first = d; break }
+        const r = await c.send(U1, { maxTokens: 64 })
+        return { n, first, r, ms: performance.now() - t0 }
+      }
+      const full = await (async () => { let n = 0; const r = await chat.send(U1, { maxTokens: 400, onText: () => n++ }); return { n, tokens: r.tokens.length } })()
+      const mainE = await createEngine(ENG)
+      const mainC = await createChat(mainE, CHAT)
+      const lm = await leave(mainC)
+      mainE.dispose()
+      const lw = await leave(chat)
+      check('stream(): a break ends the turn early on the main thread; the next send gives a cold chat\'s tokens', lm.first.length > 0 && lm.n < full.n && eq(lm.r.tokens, coldRef.tokens) && !lm.r.reusedCache, `${lm.n} of ${full.n} deltas (${full.tokens} tokens) before the abort landed`)
+      check('stream(): a break ends the turn early in the worker; the next send gives a cold chat\'s tokens', lw.first.length > 0 && lw.n < full.n && eq(lw.r.tokens, coldRef.tokens) && !lw.r.reusedCache, `${lw.n} of ${full.n} deltas, ${lw.ms.toFixed(0)} ms`)
     }
     // protocol: unknown types, another version, malformed answers
     {
@@ -597,6 +622,66 @@ async function pageRun(a) {
       c.dispose()
       check('1.7B greedy: the tokens of the main-thread chat', eq(wr.g.tokens, m.g.tokens), JSON.stringify(wr.g.text).slice(0, 80))
       check('1.7B seeded sampling, cache-reusing second turn: the same tokens', eq(wr.s.tokens, m.s.tokens) && wr.s.reusedCache === m.s.reusedCache, `reused ${wr.s.reusedCache}`)
+      check('1.7B contextTokens: the worker gives the main thread\'s counts', wr.g.contextTokens === m.g.contextTokens && wr.s.contextTokens === m.s.contextTokens && m.s.contextTokens > m.g.contextTokens, `${wr.g.contextTokens}, ${wr.s.contextTokens}`)
+
+      // contextTokens against the engine's own state (the token history a snapshot holds; under
+      // overflow 'sinks' the rolled window's filled slots + the last token), on the main thread
+      log('1.7B: contextTokens')
+      const sum = (r, before = 0) => before + r.inputTokenIds.length + r.tokens.length
+      const held = async (chat) => { const sn = await chat.save(); return sn === null ? 0 : sn.engine.version === 2 ? Math.min(sn.engine.roll.cacheLen + 1, E2.maxSeqLen) : sn.engine.ids.length }
+      const E2 = { ...E, maxSeqLen: 128, overflow: 'sinks' }
+      {
+        const en = await createEngine(E)
+        const ch = await createChat(en, C)
+        const r1 = await ch.send(msgs, { maxTokens: 24 })
+        const h1 = await held(ch)
+        const conv = [...msgs, { role: 'assistant', content: r1.text }, { role: 'user', content: 'And of Italy?' }]
+        const r2 = await ch.send(conv, { maxTokens: 24 })
+        const h2 = await held(ch)
+        const snap = await ch.save()
+        const r3 = await ch.send(conv, { maxTokens: 24, reuseCache: false })
+        const h3 = await held(ch)
+        check('1.7B contextTokens = the engine\'s history: a cold turn, a reuse turn, a reuseCache:false turn', r1.contextTokens === h1 && h1 === sum(r1) && r2.reusedCache && r2.contextTokens === h2 && h2 === sum(r2, r1.contextTokens) && !r3.reusedCache && r3.contextTokens === h3 && h3 === sum(r3), `${r1.contextTokens}/${h1}, ${r2.contextTokens}/${h2}, ${r3.contextTokens}/${h3}`)
+        const sys = { role: 'system', content: 'You are terse.' }
+        await ch.prewarm([sys])
+        const hp = await held(ch)
+        const r4 = await ch.send([sys, ...msgs], { maxTokens: 16 })
+        check('1.7B contextTokens after a prewarm: the prewarmed tokens + delta + reply = the engine\'s history', r4.reusedCache && r4.contextTokens === sum(r4, hp) && r4.contextTokens === (await held(ch)), `${hp} -> ${r4.contextTokens}`)
+        await ch.restore(snap)
+        const r5 = await ch.send([...conv, { role: 'assistant', content: r2.text }, { role: 'user', content: 'Thanks.' }], { maxTokens: 16 })
+        check('1.7B contextTokens after restore(): the restored history + delta + reply = the engine\'s history', r5.reusedCache && r5.contextTokens === sum(r5, snap.engine.ids.length) && r5.contextTokens === (await held(ch)), `${snap.engine.ids.length} -> ${r5.contextTokens}`)
+        const r6 = await ch.send(msgs, { maxTokens: 40, think: true })
+        check('1.7B contextTokens of a think turn (the cache is not kept): prompt + reply, and the engine holds nothing after', r6.contextTokens === sum(r6) && (await ch.save()) === null, `${r6.contextTokens}`)
+        en.dispose()
+      }
+      {
+        const en = await createEngine({ ...E, maxSeqLen: 256 })
+        const ch = await createChat(en, C)
+        const long = 'Please summarise this note. ' + 'The quick brown fox jumps over the lazy dog. '.repeat(14)
+        const r1 = await ch.send([{ role: 'user', content: long }], { maxTokens: 16 })
+        let info = null
+        const conv = [{ role: 'user', content: long }, { role: 'assistant', content: r1.text }, { role: 'user', content: long }]
+        const r2 = await ch.send(conv, { maxTokens: 16, onOverflow: (i) => ((info = i), [{ role: 'user', content: 'Say hi.' }]) })
+        check('1.7B onOverflow on a turn that would extend the cache: promptTokenCount counts the cached tokens too', info !== null && info.promptTokenCount > info.maxSeqLen && info.promptTokenCount > r1.contextTokens && info.maxSeqLen === 256, JSON.stringify(info))
+        check('1.7B contextTokens after the onOverflow retry: the retried turn\'s prompt + reply = the engine\'s history', !r2.reusedCache && r2.contextTokens === sum(r2) && r2.contextTokens === (await held(ch)), `${r2.contextTokens}`)
+        en.dispose()
+      }
+      {
+        const en = await createEngine(E2)
+        const ch = await createChat(en, C)
+        let conv = [{ role: 'user', content: 'Count from one to twenty in words.' }]
+        const seen = []
+        let arith = 0
+        for (let t = 0; t < 4; t++) {
+          const r = await ch.send(conv, { maxTokens: 40 })
+          arith = r.reusedCache ? sum(r, arith) : sum(r)
+          seen.push([r.contextTokens, await held(ch), arith, r.reusedCache])
+          conv = [...conv, { role: 'assistant', content: r.text }, { role: 'user', content: 'Go on.' }]
+        }
+        const ok = seen.every(([c, h]) => c === h && c <= 128) && seen.some(([c, , a]) => a > 128 && c < a) && seen.every(([c, , a]) => a > 128 || c === a)
+        check("1.7B overflow 'sinks' (maxSeqLen 128): contextTokens = the rolled window's count (at most 128) after eviction, the plain sum before", ok, JSON.stringify(seen))
+        en.dispose()
+      }
     }
   } catch (e) {
     check('unexpected error', false, String((e && e.stack) || e).slice(0, 800))

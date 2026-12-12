@@ -106,12 +106,19 @@ be sent to a worker).
 **Callbacks** (`onText`, `onThink`, `onToolCall`) are called on the page, in the order the
 worker produced them; every callback of a call comes before its promise resolves. Nothing waits
 for the page: generation runs at GPU speed and the deltas queue in the page's message queue (and,
-for `stream()`, in the iterator) until they are handled. Leaving a `stream()` loop early does not
-stop the turn, as with `Chat.stream`; pass a `signal` for that.
+for `stream()`, in the iterator) until they are handled. Leaving a `stream()` loop early
+(`break`, `return`, a throw) aborts the turn in the worker, as with `Chat.stream` (up to 0.30.0
+the turn ran on to its end, and the next call waited for it).
 
 **`signal`** of `send` / `stream` aborts the turn in the worker: the reply ends with
 `finishReason: 'abort'`, as on the main thread. An already aborted signal gives what the main
-thread gives for it.
+thread gives for it. The client removes its listener from the signal when the call settles, so
+one long-lived signal can serve many calls.
+
+**`contextTokens`** of a result is the worker chat's `ChatResult.contextTokens`. A page on this
+version talking to a 0.30.0 worker gets results without it (the worker did not count); a 0.30.0
+page talking to a newer worker gets it in the result object, untyped. The protocol is the same
+version (1) either way.
 
 **`onOverflow`** runs on the page: when the prompt outgrows the KV window, the worker's error
 carries `{ promptTokenCount, maxSeqLen }`, the page calls `onOverflow` with it, and a trimmed list
@@ -213,7 +220,9 @@ an id and are answered by exactly one `ok` or `error` with that id, after their 
 (`progress`, `vprogress`, `text`, `think`, `toolCall`); the worker also sends `ready`, `lost`,
 `recover` and `fatal` on its own. The worker answers a request of an unknown type, or of another
 protocol version (a page and a worker from different bitgpu versions), with an error. The page
-checks the shape of every answer before using it and rejects the call when it is wrong. Messages
+checks the shape of every answer before using it and rejects the call when it is wrong (a result's
+`contextTokens`, when there, must be a non-negative integer). An ImageBitmap the page made from a
+picture source (an `<img>`, a canvas) is closed when its message cannot be posted. Messages
 without the `bitgpuWorker` key are the app's own and are left alone by both sides, so a worker can
 carry other messages too. The message types are in `src/worker/protocol.ts`.
 

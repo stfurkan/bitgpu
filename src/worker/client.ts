@@ -23,6 +23,9 @@ import type { ImageRef, Request, WireError } from './protocol'
 
 /** A request as it is built, before its id is added. */
 type Body = Request extends infer R ? (R extends unknown ? Omit<R, 'id'> : never) : never
+/** Builds a request: may add transferables, steps to run once it is posted (`after`) and steps
+ *  to run if it is not (`undo`: it failed to build or post, or was settled meanwhile). */
+type Build = (transfer: Transferable[], after: (() => void)[], undo: (() => void)[]) => Promise<Body> | Body
 
 const PROTOCOL = 1 // src/worker/protocol.ts
 const WHO = 'bitgpu/worker'
@@ -129,8 +132,9 @@ const isInfo = (v: unknown): v is DeviceLostInfo => isObj(v) && isStr(v.reason) 
 const fail = (message: string): Error => new Error(`${WHO}: ${message}`)
 const PHASES = ['manifest', 'weights', 'aux', 'pipelines']
 const FINISH = ['stop', 'length', 'abort', 'tool_calls']
+// (contextTokens is checked when present: a 0.30.0 host does not send it)
 const isResult = (r: unknown): r is ChatResult =>
-  isObj(r) && isStr(r.text) && isStr(r.thinkText) && Array.isArray(r.toolCalls) && Array.isArray(r.tokens) && r.tokens.every(Number.isSafeInteger) && Array.isArray(r.inputTokenIds) && FINISH.includes(r.finishReason as string) && typeof r.reusedCache === 'boolean' && typeof r.prefillMs === 'number' && typeof r.decodeMs === 'number' && typeof r.tokensPerSecond === 'number'
+  isObj(r) && isStr(r.text) && isStr(r.thinkText) && Array.isArray(r.toolCalls) && Array.isArray(r.tokens) && r.tokens.every(Number.isSafeInteger) && Array.isArray(r.inputTokenIds) && FINISH.includes(r.finishReason as string) && typeof r.reusedCache === 'boolean' && typeof r.prefillMs === 'number' && typeof r.decodeMs === 'number' && typeof r.tokensPerSecond === 'number' && (r.contextTokens === undefined || (Number.isSafeInteger(r.contextTokens) && (r.contextTokens as number) >= 0))
 const isCaps = (c: unknown): c is EngineCapabilities => isObj(c) && typeof c.useSubgroups === 'boolean' && isNum(c.maxSeqLen) && isStr(c.kvCache) && isStr(c.activation) && isObj(c.adapter) && isObj(c.limits)
 const hasCaps = (v: unknown): boolean => isObj(v) && isCaps(v.caps)
 const isSnapshot = (s: unknown): boolean => s === null || (isObj(s) && s.version === 1 && isObj(s.engine) && s.engine.data instanceof ArrayBuffer && Array.isArray(s.committed))
@@ -204,8 +208,9 @@ export function connectWorker(worker: Worker): WorkerClient {
    *  the first time). ImageBitmaps are transferred; Blobs, raw pixels, ImageData and encoded
    *  rows are copied; other sources (an <img>, a canvas, ...) become an ImageBitmap here.
    *  `fresh` collects the pictures numbered by this message; they count as sent (see `sent`)
-   *  only once the message is posted. */
-  async function lowerImages(messages: ChatMessage[], transfer: Transferable[], fresh: Map<object, number>): Promise<unknown[]> {
+   *  only once the message is posted. `made` collects the ImageBitmaps made here (closed when
+   *  the message is not posted). */
+  async function lowerImages(messages: ChatMessage[], transfer: Transferable[], fresh: Map<object, number>, made: ImageBitmap[]): Promise<unknown[]> {
     const out: unknown[] = []
     for (const m of messages) {
       if (!isObj(m) || !Array.isArray(m.content)) {
@@ -232,6 +237,7 @@ export function connectWorker(worker: Worker): WorkerClient {
           } else if (!(typeof Blob !== 'undefined' && src instanceof Blob) && !isRaw(src) && !isEncoded(src)) {
             // the options bitgpu/vision decodes with: the file's own values
             const bmp = await createImageBitmap(src as ImageBitmapSource, { colorSpaceConversion: 'none', premultiplyAlpha: 'none' })
+            made.push(bmp)
             transfer.push(bmp)
             send = bmp
           }
@@ -253,10 +259,14 @@ export function connectWorker(worker: Worker): WorkerClient {
   /** A request body built from a message list: its pictures lowered, counted as sent once
    *  posted. */
   const withImages =
-    (messages: ChatMessage[], make: (ms: unknown[]) => Body) =>
-    async (transfer: Transferable[], after: (() => void)[]): Promise<Body> => {
+    (messages: ChatMessage[], make: (ms: unknown[]) => Body): Build =>
+    async (transfer, after, undo) => {
       const fresh = new Map<object, number>()
-      const ms = await lowerImages(messages, transfer, fresh)
+      const made: ImageBitmap[] = []
+      undo.push(() => {
+        for (const b of made) b.close() // a later picture or the post failed: free what was made for it
+      })
+      const ms = await lowerImages(messages, transfer, fresh, made)
       after.push(() => sent(fresh))
       return make(ms)
     }
@@ -333,19 +343,30 @@ export function connectWorker(worker: Worker): WorkerClient {
 
   /** Post a request; resolves with its checked `ok` value. Requests are built and posted in call
    *  order; `build` may add transferables and steps to run once the request is posted. */
-  function request<T>(build: (transfer: Transferable[], after: (() => void)[]) => Promise<Body> | Body, o: { gen?: number; check: (v: unknown) => boolean; event?: Pending['event']; onPosted?: (id: number) => void }): Promise<T> {
-    if (disposed) return Promise.reject(fail('the client was disposed'))
-    if (broken) return Promise.reject(broken)
+  function request<T>(build: Build, o: { gen?: number; check: (v: unknown) => boolean; event?: Pending['event']; onPosted?: (id: number) => void; settled?: () => void }): Promise<T> {
+    if (disposed || broken) {
+      o.settled?.()
+      return Promise.reject(disposed ? fail('the client was disposed') : broken)
+    }
     const id = ++seq
-    return new Promise<T>((resolve, reject) => {
+    const p = new Promise<T>((resolve, reject) => {
       pending.set(id, { gen: o.gen ?? -1, resolve: resolve as (v: unknown) => void, reject, check: o.check, ...(o.event ? { event: o.event } : {}) })
       const run = outbox.then(async () => {
         if (!pending.has(id)) return // settled meanwhile (a dispose, a failed worker, a replaced chat)
         const transfer: Transferable[] = []
         const after: (() => void)[] = []
-        const body = await build(transfer, after)
-        if (!pending.has(id)) return
-        worker.postMessage({ bitgpuWorker: PROTOCOL, ...body, id }, transfer)
+        const undo: (() => void)[] = []
+        try {
+          const body = await build(transfer, after, undo)
+          if (!pending.has(id)) {
+            for (const f of undo) f()
+            return
+          }
+          worker.postMessage({ bitgpuWorker: PROTOCOL, ...body, id }, transfer)
+        } catch (e) {
+          for (const f of undo) f()
+          throw e
+        }
         for (const f of after) f()
         o.onPosted?.(id)
       })
@@ -356,26 +377,30 @@ export function connectWorker(worker: Worker): WorkerClient {
         if (pending.delete(id)) reject(e)
       })
     })
+    if (o.settled) p.then(o.settled, o.settled)
+    return p
   }
-  /** Ask the worker to abort request `id` once it has been posted (else the request carries it). */
-  const abortWhenPosted = (signal: AbortSignal | undefined): { posted: (id: number) => void } => {
+  /** Ask the worker to abort request `id` once it has been posted (else the request carries it).
+   *  `done` removes the listener once the request has settled (an app may pass one long-lived
+   *  signal to many calls). */
+  const abortWhenPosted = (signal: AbortSignal | undefined): { posted: (id: number) => void; done: () => void } => {
     let postedId = 0
-    signal?.addEventListener(
-      'abort',
-      () => {
-        if (postedId && pending.has(postedId) && !broken) worker.postMessage({ bitgpuWorker: PROTOCOL, type: 'abort', id: postedId })
-      },
-      { once: true },
-    )
-    return { posted: (id) => void (postedId = id) }
+    const onAbort = (): void => {
+      if (postedId && pending.has(postedId) && !broken) worker.postMessage({ bitgpuWorker: PROTOCOL, type: 'abort', id: postedId })
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+    return { posted: (id) => void (postedId = id), done: () => signal?.removeEventListener('abort', onAbort) }
   }
 
   const lastCaps = new Map<number, EngineCapabilities>()
   function makeChat(myGen: number): RemoteChat {
     const live = (): Error | null => (myGen !== gen ? fail('this chat was replaced by a later load()') : null)
-    const call = <T>(build: Parameters<typeof request>[0], o: Omit<Parameters<typeof request>[1], 'gen'>): Promise<T> => {
+    const call = <T>(build: Build, o: Omit<Parameters<typeof request>[1], 'gen'>): Promise<T> => {
       const e = live()
-      if (e) return Promise.reject(e)
+      if (e) {
+        o.settled?.()
+        return Promise.reject(e)
+      }
       return request<T>(build, { ...o, gen: myGen })
     }
     const takeCaps = (v: unknown): void => {
@@ -396,6 +421,7 @@ export function connectWorker(worker: Worker): WorkerClient {
             else if (m.type === 'toolCall' && isCall(m.call)) onToolCall?.(m.call)
           },
           onPosted: ab.posted,
+          settled: ab.done,
         },
       ).then((v) => {
         takeCaps(v)
@@ -419,7 +445,8 @@ export function connectWorker(worker: Worker): WorkerClient {
     return {
       send,
       stream(messages: ChatMessage[], options: ChatSendOptions = {}): AsyncGenerator<string, ChatResult> {
-        // the same pump as Chat.stream: deltas queue in arrival order until read
+        // the same pump as Chat.stream (bitgpu/chat's streamOf; this bundle holds no chat code):
+        // deltas queue in arrival order until read, and leaving early aborts the turn in the worker
         const queue: string[] = []
         let notify: (() => void) | null = null
         const wake = (): void => {
@@ -428,9 +455,15 @@ export function connectWorker(worker: Worker): WorkerClient {
         }
         let done = false
         let result: ChatResult | null = null
+        let failed = false
         let error: unknown = null
+        const left = new AbortController()
+        const leave = (): void => {
+          if (!done && !left.signal.aborted) left.abort(new DOMException('the stream was left before its end', 'AbortError'))
+        }
         const run = send(messages, {
           ...options,
+          signal: options.signal ? AbortSignal.any([options.signal, left.signal]) : left.signal,
           onText: (d) => {
             options.onText?.(d)
             queue.push(d)
@@ -438,25 +471,43 @@ export function connectWorker(worker: Worker): WorkerClient {
           },
         })
           .then((r) => void (result = r))
-          .catch((e: unknown) => void (error = e))
+          .catch((e: unknown) => {
+            failed = true
+            error = e
+          })
           .finally(() => {
             done = true
             wake()
           })
         async function* gen(): AsyncGenerator<string, ChatResult> {
-          for (;;) {
-            if (queue.length > 0) {
-              yield queue.shift() as string
-              continue
+          try {
+            for (;;) {
+              if (queue.length > 0) {
+                yield queue.shift() as string
+                continue
+              }
+              if (done) break
+              await new Promise<void>((r) => (notify = r))
             }
-            if (done) break
-            await new Promise<void>((r) => (notify = r))
+            await run
+            if (failed) throw error
+            return result as ChatResult
+          } finally {
+            leave()
           }
-          await run
-          if (error) throw error
-          return result as ChatResult
         }
-        return gen()
+        const it = gen()
+        const ret = it.return.bind(it)
+        const thr = it.throw.bind(it)
+        it.return = (v) => {
+          leave()
+          return ret(v)
+        }
+        it.throw = (e) => {
+          leave()
+          return thr(e)
+        }
+        return it
       },
       prewarm: async (messages, options = {}) => {
         plain(options, 'prewarm options')
@@ -499,6 +550,7 @@ export function connectWorker(worker: Worker): WorkerClient {
                 if (m.type === 'vprogress' && isNum(m.loaded) && isNum(m.total)) onProgress?.(m.loaded, m.total)
               },
               onPosted: ab.posted,
+              settled: ab.done,
             }),
           )
         } catch (e) {
@@ -559,6 +611,7 @@ export function connectWorker(worker: Worker): WorkerClient {
               ab.posted(id)
               if (o.signal?.aborted) worker.postMessage({ bitgpuWorker: PROTOCOL, type: 'abort', id })
             },
+            settled: ab.done,
           },
         )
         if (myGen !== gen) throw replaced

@@ -21,6 +21,9 @@ npm run test:webgpu   # checkWebGPU / checkModelFit: the limit rule against the 
                       # every preset as `need`, checkWebGPU with a stubbed navigator (no WebGPU, no adapter, low limits)
 npm run test:errors   # errors are told apart by name across entries: the worker host and client, bitgpu/vision and
                       # bitgpu/cache fed same-named errors of a class of their own (bitgpu/chat's in test:chat)
+npm run test:client   # bitgpu/worker's page side against a fake worker: leaving a stream early aborts the turn,
+                      # signals lose their listeners when a call settles, ImageBitmaps made for a message that is
+                      # not posted are closed, contextTokens from a 0.30.0 and a newer worker
 npm run gen:presets   # regenerate bitgpu/models' table (below); -- --offline / --check / --verify-remote
 npm run check:publish # publint + are-the-types-wrong
 npm run check:bundle  # what each built entry may contain and import (no engine code in bitgpu/cache, no
