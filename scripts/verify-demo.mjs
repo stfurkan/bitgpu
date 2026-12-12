@@ -32,6 +32,7 @@ import { createHash } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { homedir } from 'node:os'
+import { pathToFileURL } from 'node:url'
 import { REPO as root, launchChrome, serveRepo } from './lib/harness.mjs'
 
 let fails = 0
@@ -143,6 +144,19 @@ console.log(`\nContent-Security-Policy on every response:\n  ${CSP.replace(/'sha
 const violations = []
 const served = new Map() // path -> requests
 const count = (re) => [...served].filter(([p]) => re.test(p)).reduce((s, [, n]) => s + n, 0)
+// The downloads the checks count: the pinned Hub URLs of the presets (bitgpu/models). Locally the
+// pages' Hub requests are answered by a redirect to /__hub/ on this server, whose request log is
+// counted; a deployed page (DEMO_URL) fetches from the Hub itself and never asks this server, so
+// there the browser's own requests to those URLs are counted (Playwright request events of the
+// context: the pages and their workers). Locally both are counted and must agree.
+const LIVE = !!process.env.DEMO_URL
+const { preset } = await import(pathToFileURL(join(root, 'dist', 'models.js')).href)
+const HUB = { w17: preset('bonsai-1.7b').urls.data, mm2b: preset('ternary-bonsai-2-2b').urls.mmproj }
+const LOCAL_PATH = { w17: /^\/__hub\/bonsai-1\.7b-gguf\/Bonsai-1\.7B-Q1_0\.gguf$/, mm2b: /^\/__hub\/ternary-bonsai-2-2b-gguf\/Ternary-Bonsai-2-2B-mmproj-Q8_0\.gguf$/ }
+const hubSeen = { w17: 0, mm2b: 0 }
+const watchHub = (ctx) => ctx.on('request', (r) => { for (const k of Object.keys(HUB)) if (r.url() === HUB[k]) hubSeen[k]++ })
+/** Requests for one of the counted files so far (`key`: 'w17' or 'mm2b'). */
+const hits = (key) => (LIVE ? hubSeen[key] : count(LOCAL_PATH[key]))
 const server = await serveRepo({
   mounts: { '/__hub/': dir },
   cors: true,
@@ -193,6 +207,7 @@ const browser = await launchChrome()
 try {
   // one context for every page: the pages share the origin's storage (the model cache, sessions)
   const ctx = await browser.newContext()
+  watchHub(ctx)
   const page = await ctx.newPage()
   const errors = []
   page.on('pageerror', (e) => errors.push(e.message))
@@ -320,7 +335,7 @@ try {
   s = await state()
   check(!s.options.some((o) => / · downloaded$/.test(o)), 'after removing them no model is marked as downloaded')
   check(!s.modelOff && !s.promptOff, 'the model list and the loaded chat stay usable')
-  const weights17 = () => count(/^\/__hub\/bonsai-1\.7b-gguf\/Bonsai-1\.7B-Q1_0\.gguf$/)
+  const weights17 = () => hits('w17')
   const before17 = weights17()
   await page.selectOption('#model', 'bonsai-1.7b')
   await page.click('#load')
@@ -366,13 +381,13 @@ try {
   await wp.waitForFunction(() => !/starting/.test(document.getElementById('status').textContent), null, { timeout: 60000 })
   let w = await wsay()
   check(/^worker idle - WebGPU in the worker/.test(w), 'the worker starts; checkWebGPU runs in it', w.slice(0, 90))
-  const at17 = count(/^\/__hub\/bonsai-1\.7b-gguf\/Bonsai-1\.7B-Q1_0\.gguf$/)
+  const at17 = hits('w17')
   await wp.selectOption('#model', 'bonsai-1.7b')
   await wp.click('#load')
   await wp.waitForFunction(() => /model ready|load failed/.test(document.getElementById('status').textContent), null, { timeout: 300000 })
   w = await wsay()
   check(/model ready: Bonsai 1\.7B \(int8 decode, kv q8\)/.test(w), 'loads the 1.7B in the worker', w.slice(0, 90))
-  check(count(/^\/__hub\/bonsai-1\.7b-gguf\/Bonsai-1\.7B-Q1_0\.gguf$/) === at17, 'its weights come from the cache chat.html filled (same origin, same namespace): no request', `${count(/^\/__hub\/bonsai-1\.7b-gguf\/Bonsai-1\.7B-Q1_0\.gguf$/) - at17} request(s)`)
+  check(hits('w17') === at17, 'its weights come from the cache chat.html filled (same origin, same namespace): no request', `${hits('w17') - at17} request(s)`)
   await wp.evaluate(() => { self.__frames = 0; const f = () => { self.__frames++; requestAnimationFrame(f) }; requestAnimationFrame(f) })
   const t0 = Date.now()
   await wp.click('#send')
@@ -400,7 +415,7 @@ try {
     await wp.waitForFunction(() => /model ready|load failed/.test(document.getElementById('status').textContent), null, { timeout: 300000 })
     w = await wsay()
     check(/model ready: Ternary Bonsai 2 2B/.test(w) && (await wp.evaluate(() => !document.getElementById('pic').hidden)), 'switches to the 2B in the worker; the picture input is offered', w.slice(0, 80))
-    const mm = () => count(/^\/__hub\/ternary-bonsai-2-2b-gguf\/Ternary-Bonsai-2-2B-mmproj-Q8_0\.gguf$/)
+    const mm = () => hits('mm2b')
     const mm0 = mm()
     await wp.setInputFiles('#file', join(root, 'test-fixtures', 'vision', 'shapes-640x480.png'))
     await wp.fill('#prompt', 'Which shapes are in this picture, and what colours are they?')
@@ -414,6 +429,9 @@ try {
   }
   check(wErrors.length === 0, 'no uncaught page errors', wErrors.slice(0, 3).join(' | '))
   await wp.close()
+
+  if (!LIVE)
+    check(hubSeen.w17 === count(LOCAL_PATH.w17) && hubSeen.mm2b === count(LOCAL_PATH.mm2b) && hubSeen.w17 > 0, 'the browser\'s own requests to the pinned Hub URLs agree with this server\'s log (what DEMO_URL runs count)', `weights ${hubSeen.w17}/${count(LOCAL_PATH.w17)}, vision file ${hubSeen.mm2b}/${count(LOCAL_PATH.mm2b)}`)
 
   console.log('\nthe policy')
   check(wrongPins.length === 0, `every esm.sh and jsDelivr URL the pages asked for names ${VERSION}`, wrongPins.slice(0, 2).join(' '))
