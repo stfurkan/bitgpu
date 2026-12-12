@@ -164,7 +164,11 @@ const pageRun = async ({ synthIds, denseIds, knownGood, dense }) => {
     await refused('prefill with an id past the vocabulary', () => e.prefill([...ids, 300]), /token id 300/)
     await refused('forward with -1', () => e.forward([1, -1]), /token id -1/)
     // still accepted, with the tokens 0.30.0 gave (or, where 0.30.0 threw, those of the whole count)
-    const toks = async (o, p = ids) => { e.resetCache(); const r = await e.generate(p, o); return r.tokens }
+    const toks = async (o, p = ids) => {
+      e.resetCache()
+      const r = await settle(e.generate(p, o))
+      return r.value ? r.value.tokens : [say(r)]
+    }
     const eq = async (name, a, b) => { const x = await a, y = await b; check(`accepted: ${name}`, same(x, y), `[${x}] vs [${y}]`) }
     await eq('ids as a Uint32Array', toks({ maxTokens: 6 }, Uint32Array.from(ids)), toks({ maxTokens: 6 }))
     await eq('an id of 1.5 reads as 1', toks({ maxTokens: 6 }, [...ids, 1.5]), toks({ maxTokens: 6 }, [...ids, 1]))
@@ -183,6 +187,19 @@ const pageRun = async ({ synthIds, denseIds, knownGood, dense }) => {
     await eq('seed NaN = seed 0', toks({ maxTokens: 6, temperature: 0.7, seed: NaN }), toks({ maxTokens: 6, temperature: 0.7, seed: 0 }))
     await eq('temperature 1e-39 = greedy (0.30.0: the last candidate every step)', toks({ maxTokens: 6, temperature: 1e-39, seed: 3 }), Promise.resolve(base))
     await eq('noRepeatNgramSize 0.5 bans nothing', toks({ maxTokens: 6, noRepeatNgramSize: 0.5 }), Promise.resolve(base))
+    // error paths of the diagnostics: a token count the buffers cannot take fails the call and
+    // leaves nothing behind (0.30.0: an Infinity left the profiling switch on, so the next turn
+    // that does not set it - a CPU-sampled one, a prefill - ran every kernel as one workgroup; a
+    // NaN left the KV growth's error scope pushed)
+    {
+      const cpu = { maxTokens: 6, temperature: 0.7, seed: 3, penaltyLastN: 8, repetitionPenalty: 1.1 }
+      const want = await toks(cpu)
+      const r1 = await settle(e.profileDecode(ids, Infinity, new Set()))
+      await eq('profileDecode with Infinity tokens fails and leaves the next CPU-sampled turn as it was', toks(cpu), Promise.resolve(want))
+      const r2 = await settle(e.profileDecode(ids, NaN))
+      const scope = await settle(e.device.popErrorScope())
+      check('profileDecode with NaN tokens fails and leaves no error scope pushed', !!r1.error && !!r2.error && !!scope.error, `${say(r1)}; ${say(r2)}; popErrorScope after: ${say(scope)}`)
+    }
     // snapshots: a Uint8Array or Float32Array view of the bytes restores like the ArrayBuffer
     e.resetCache()
     await e.generate(ids, { maxTokens: 6 })
