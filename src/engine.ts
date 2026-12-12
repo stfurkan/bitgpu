@@ -1114,7 +1114,9 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
         ctl?.onToken?.(firstTok)
       }
       poolInvalidate() // rebuild cached bind groups against this call's buffers
-      let slot = posBase + ids.length // cache slot where the next fed token's K/V lands
+      // cache slot where the next fed token's K/V lands; a first token that is a stop token
+      // leaves the prompt's last token as the history's last, already in its slot (see generatePldImpl)
+      let slot = posBase + ids.length - (stopped ? 1 : 0)
       // Under a submission time budget (WebKit) the chain starts at one step and grows to syncN
       // only while the measured time per step keeps the whole batch inside the budget: four
       // chained steps of a large model on a slow device are one multi-second submission.
@@ -1571,7 +1573,9 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
       const t1 = performance.now()
       let total = 1
       poolInvalidate() // rebuild cached bind groups against this call's buffers
-      let slot = posBase + ids.length // cache slot where the next fed token's K/V lands
+      // cache slot where the next fed token's K/V lands; a first token that is a stop token
+      // leaves the prompt's last token as the history's last, already in its slot (see generatePldImpl)
+      let slot = posBase + ids.length - (stopped ? 1 : 0)
       while (total < nTokens && !stopped) {
         if (signal?.aborted) break
         poolUse('decode')
@@ -1759,7 +1763,11 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
       poolInvalidate() // rebuild cached bind groups against THIS call's persistent buffers
       let total = 1
       let tLast = firstTok
-      let pos = posBase + ids.length // where tLast's K/V lands on the next step
+      // where tLast's K/V lands on the next step: past the prompt, or - when the first token
+      // was a stop token and the prompt's last token is the history's last - that token's own
+      // slot, which the next reuse turn re-feeds (up to 0.30.0 one past it: under overflow
+      // 'sinks' that turn fed the token a second time, at a new slot)
+      let pos = posBase + ids.length - (stopped ? 1 : 0)
       let specSteps = 0,
         drafted = 0,
         accepted = 0
@@ -2154,7 +2162,9 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
         } else {
           const keep = pldWorthIt(E, r1.spec?.steps ?? 0, sampled || hasProcessors)
           const ids2 = [r1.tokens[E - 1]] // re-feed the last emitted token (its K/V is unwritten)
-          const pos2 = posBase + prefillTokens.length + E - 1
+          // its slot: where the probation left it (a rolling window may have evicted during the
+          // probation, moving every slot down; up to 0.30.0 the slot was computed as if not)
+          const pos2 = roll ? cacheLen : posBase + prefillTokens.length + E - 1
           const n2 = maxTokens - E
           let r2: RawGenResult
           if (keep) {
