@@ -298,7 +298,7 @@ export const quantThreads = (): number => (isWebKit() ? 8 : 4)
  *  Each owns block / threads elements (at most 16, its register stage); a GPU thread is slow in
  *  series, so more threads with less work each is faster (M1, block 512: 1.65 ms per token of
  *  rotation at 128 threads, 1.27 ms at 256). */
-export const hadamardThreads = (block: number): number => Math.min(256, block)
+const hadamardThreads = (block: number): number => Math.min(256, block)
 
 /** What to unroll in one kernel: fixed, or chosen from the constants it is compiled with. */
 export type UnrollPlan = UnrollOpt | ((constants: Record<string, number>) => UnrollOpt)

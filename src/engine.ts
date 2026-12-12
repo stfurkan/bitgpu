@@ -2720,7 +2720,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   if (pop && popTune) {
     const uses = new Map<string, PopUse>()
     for (const [name, w] of Object.entries(W)) {
-      if (pop.wbits === 2 ? !w.ternary || !w.rot : w.ternary || name === 'embed') continue
+      if (pop.wbits === 2 ? !w.ternary || !w.rot : w.ternary) continue
       if (!w.sign || w.K! % 128 !== 0) continue
       const head = name === 'lm_head'
       // the 1-bit hybrid's decay / beta projections stay on the float kernels
