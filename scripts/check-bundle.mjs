@@ -20,14 +20,15 @@ const WORKER = ['postMessage', 'bitgpuWorker'] // bitgpu/worker's protocol
 // imports: the chunk prefixes it may import (relative imports only; nothing from node_modules)
 // maxBytes: null = no budget yet. index.js: 405,743 bytes with checkWebGPU / checkModelFit (0.30
 // work), budget about 1% above that (404,240 since the error classes moved to their own chunk,
-// shared with bitgpu/worker). worker.js / worker-host.js: the measured sizes plus about 10%.
+// shared with bitgpu/worker); 410,644 bytes with the 0.30.1 input checks, dispose and reset
+// ordering and integer decode's check in prompt lookup, budget again about 1% above. worker.js / worker-host.js: the measured sizes plus about 10%.
 // The page side of the worker pair holds no engine, kernel, chat, tokenizer, vision or cache
 // code; the worker side imports the engine and chat entries (./index.js, ./chat.js) and copies
 // none of their code.
 const WORKER_BUDGET = 19300 // 17,490 bytes measured
 const HOST_BUDGET = 16000 // 14,464 bytes measured
 const RULES = [
-  { file: 'index.js', forbid: [...VISION, ...CACHE, ...PRESETS, ...CHAT, ...WORKER], imports: ['fetch-', 'errors-'], maxBytes: 410000 },
+  { file: 'index.js', forbid: [...VISION, ...CACHE, ...PRESETS, ...CHAT, ...WORKER], imports: ['fetch-', 'errors-'], maxBytes: 415000 },
   { file: 'chat.js', forbid: [...ENGINE, ...VISION, ...CACHE, ...PRESETS], imports: ['fetch-'], maxBytes: null },
   { file: 'gguf.js', forbid: [...ENGINE, ...VISION, ...CACHE, ...PRESETS, ...CHAT], imports: ['fetch-', 'gguf-header-'], maxBytes: null },
   { file: 'vision.js', forbid: [...CACHE, ...PRESETS, ...CHAT], imports: ['fetch-', 'gguf-header-'], maxBytes: null },
