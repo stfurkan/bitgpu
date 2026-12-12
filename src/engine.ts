@@ -539,6 +539,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   const resetCache = (): void => {
     fullHistory = []
     cacheLen = 0
+    staleFor = null
   }
 
   // WebGPU allocation errors are DEFERRED: without an error scope the ~300 MB of weight buffers
@@ -746,36 +747,13 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
     const newCap = Math.min(maxSeqLen, Math.max(needed, kvCapacity * 2))
     const copyBytes = kvCapacity * KV * Dh * KVB // preserve all currently-allocated K/V
     const copyScales = kvScaleBytes(kvCapacity)
-    device.pushErrorScope('out-of-memory')
-    const enc = device.createCommandEncoder()
     // Every cache buffer this layer set held before the growth, keyed by layer index (sparse: only
     // KV-bearing layers - all for dense, the full-attention layers for the hybrid).
     const olds: GPUBuffer[][] = []
-    for (const li of kvLayers) {
-      const nk = device.createBuffer({ size: newCap * KV * Dh * KVB, usage: S_ | CS | CD })
-      const nv = device.createBuffer({ size: newCap * KV * Dh * KVB, usage: S_ | CS | CD })
-      enc.copyBufferToBuffer(Kc[li], 0, nk, 0, copyBytes)
-      enc.copyBufferToBuffer(Vc[li], 0, nv, 0, copyBytes)
-      const grp = [Kc[li], Vc[li]]
-      Kc[li] = nk
-      Vc[li] = nv
-      if (kv8) {
-        const nks = device.createBuffer({ size: kvScaleBytes(newCap), usage: S_ | CS | CD })
-        const nvs = device.createBuffer({ size: kvScaleBytes(newCap), usage: S_ | CS | CD })
-        enc.copyBufferToBuffer(Ksc[li], 0, nks, 0, copyScales)
-        enc.copyBufferToBuffer(Vsc[li], 0, nvs, 0, copyScales)
-        grp.push(Ksc[li], Vsc[li])
-        Ksc[li] = nks
-        Vsc[li] = nvs
-      }
-      olds[li] = grp
-    }
-    device.queue.submit([enc.finish()])
-    await device.queue.onSubmittedWorkDone()
-    const oom = await device.popErrorScope()
-    if (oom) {
-      // Roll back to the old (still valid) buffers so the engine stays usable at its current size.
+    // Back to the old (still valid) buffers, so the engine stays usable at its current size.
+    const rollBack = (): void => {
       for (const li of kvLayers) {
+        if (!olds[li]) continue
         Kc[li].destroy()
         Vc[li].destroy()
         Kc[li] = olds[li][0]
@@ -788,6 +766,41 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
         }
       }
       poolInvalidate()
+    }
+    device.pushErrorScope('out-of-memory')
+    try {
+      const enc = device.createCommandEncoder()
+      for (const li of kvLayers) {
+        const nk = device.createBuffer({ size: newCap * KV * Dh * KVB, usage: S_ | CS | CD })
+        const nv = device.createBuffer({ size: newCap * KV * Dh * KVB, usage: S_ | CS | CD })
+        enc.copyBufferToBuffer(Kc[li], 0, nk, 0, copyBytes)
+        enc.copyBufferToBuffer(Vc[li], 0, nv, 0, copyBytes)
+        const grp = [Kc[li], Vc[li]]
+        Kc[li] = nk
+        Vc[li] = nv
+        if (kv8) {
+          const nks = device.createBuffer({ size: kvScaleBytes(newCap), usage: S_ | CS | CD })
+          const nvs = device.createBuffer({ size: kvScaleBytes(newCap), usage: S_ | CS | CD })
+          enc.copyBufferToBuffer(Ksc[li], 0, nks, 0, copyScales)
+          enc.copyBufferToBuffer(Vsc[li], 0, nvs, 0, copyScales)
+          grp.push(Ksc[li], Vsc[li])
+          Ksc[li] = nks
+          Vsc[li] = nvs
+        }
+        olds[li] = grp
+      }
+      device.queue.submit([enc.finish()])
+      await device.queue.onSubmittedWorkDone()
+    } catch (e) {
+      // (a lost or destroyed device: up to 0.30.0 the error scope stayed pushed and the new
+      // buffers stayed in place half copied)
+      rollBack()
+      await device.popErrorScope().catch(() => null)
+      throw e
+    }
+    const oom = await device.popErrorScope()
+    if (oom) {
+      rollBack()
       throw new GpuOutOfMemoryError(`KV cache growth to ${newCap} positions failed: ${oom.message}`)
     }
     for (const li of kvLayers) for (const b of olds[li]) b.destroy()
@@ -833,25 +846,31 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
 
   async function readback(buf: GPUBuffer, n: number): Promise<Float32Array> {
     const rb = device.createBuffer({ size: n * 4, usage: GPUBufferUsage.MAP_READ | CD })
-    const enc = device.createCommandEncoder()
-    enc.copyBufferToBuffer(buf, 0, rb, 0, n * 4)
-    device.queue.submit([enc.finish()])
-    await rb.mapAsync(GPUMapMode.READ)
-    const out = new Float32Array(rb.getMappedRange().slice(0))
-    rb.unmap()
-    rb.destroy()
-    return out
+    try {
+      const enc = device.createCommandEncoder()
+      enc.copyBufferToBuffer(buf, 0, rb, 0, n * 4)
+      device.queue.submit([enc.finish()])
+      await rb.mapAsync(GPUMapMode.READ)
+      const out = new Float32Array(rb.getMappedRange().slice(0))
+      rb.unmap()
+      return out
+    } finally {
+      rb.destroy() // also when the map fails (a lost or destroyed device)
+    }
   }
   async function readbackU32(buf: GPUBuffer, n: number): Promise<Uint32Array> {
     const rb = device.createBuffer({ size: n * 4, usage: GPUBufferUsage.MAP_READ | CD })
-    const enc = device.createCommandEncoder()
-    enc.copyBufferToBuffer(buf, 0, rb, 0, n * 4)
-    device.queue.submit([enc.finish()])
-    await rb.mapAsync(GPUMapMode.READ)
-    const out = new Uint32Array(rb.getMappedRange().slice(0))
-    rb.unmap()
-    rb.destroy()
-    return out
+    try {
+      const enc = device.createCommandEncoder()
+      enc.copyBufferToBuffer(buf, 0, rb, 0, n * 4)
+      device.queue.submit([enc.finish()])
+      await rb.mapAsync(GPUMapMode.READ)
+      const out = new Uint32Array(rb.getMappedRange().slice(0))
+      rb.unmap()
+      return out
+    } finally {
+      rb.destroy() // also when the map fails (a lost or destroyed device)
+    }
   }
 
   function stack(enc: GPUCommandEncoder, h: GPUBuffer, S: number, posBase: number): { fn: GPUBuffer; layer0: GPUBuffer | null } {
@@ -1030,7 +1049,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
       lastRow = seg.length - 1
       device.queue.submit([enc.finish()])
       const oom = await device.popErrorScope()
-      if (oom) throw new Error(`bitgpu: GPU out of memory during prefill (segment of ${seg.length} tokens at position ${posBase + off}) - the output would have been silently corrupted. Lower maxSeqLen, use kvCache: 'q8', or free GPU memory.`)
+      if (oom) throw new GpuOutOfMemoryError(`bitgpu: GPU out of memory during prefill (segment of ${seg.length} tokens at position ${posBase + off}) - the output would have been silently corrupted. Lower maxSeqLen, use kvCache: 'q8', or free GPU memory.`)
       off += seg.length
       if (off < ids.length) {
         await device.queue.onSubmittedWorkDone()
@@ -1065,7 +1084,6 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   // chain syncN steps per CPU sync (deferred readback). Bit-exact: only the readback timing changes.
   async function generateImpl(ids: number[], posBase: number, nTokens: number, full: Set<string> | null = null, syncN: number = SYNC_N, ctl?: { stopTokens?: number[]; onToken?: (id: number) => void; signal?: AbortSignal; sample?: GpuSample }): Promise<RawGenResult> {
     await ensureKvCapacity(posBase + ids.length + nTokens)
-    rt.FULL = full
     const vocab = W.lm_head.N!
     // GPU draw (ctl.sample): the step's token is chosen on the GPU from the top-K (sampler_draw)
     // instead of by argmax, so sampled decode runs this same chained, pipelined loop - stop
@@ -1119,6 +1137,10 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
     const lg = device.createBuffer({ size: vocab * 4, usage: S_ | CS })
     const rbFree: GPUBuffer[] = [] // token readback buffers: idle, and every one created (for cleanup)
     const rbAll: GPUBuffer[] = []
+    // set where the finally below restores it (up to 0.30.0 it was set first, so a throw while the
+    // buffers above were made - profileDecode with a token count that is not a number - left the
+    // profiling switch on for every later call)
+    rt.FULL = full
     rt.transients = [] // track prefill scratch so it can be destroyed once the prefill completes
     try {
       const t0 = performance.now()
@@ -1529,7 +1551,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
         // forcing </think> when it is not in the top-K). An empty intersection must fall through
         // to the full-vocabulary walk below - which re-invokes the filter batch by batch until
         // the forced id is actually in view - never pick from an empty list.
-        if (pIds.length === 0) return chooseTokenSlow(ciAll, cvAll)
+        if (pIds.length === 0) return chooseTokenSlow()
         let ids = pIds, vals = pVals
         const st = sigTrim(pIds, pVals) // vs the permitted subset's max: the global max may be filtered out
         if (st) { ids = st.ids; vals = st.vals }
@@ -1539,12 +1561,11 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
         return tk
       }
     }
-    const chooseTokenSlow = async (ciAll: Uint32Array, cvAll: Float32Array): Promise<number> => {
-      const all = await readback(lg, vocab) // penalized logits
-      // The candidates already read back are written over their entries (same values): the filter-rejected
-      // top-K re-check and fail again (filters are deterministic), and the extra logprobs-only
-      // rounds (K..KT) must stay reachable or logprobs would change constrained output.
-      for (let i = 0; i < ciAll.length; i++) all[ciAll[i]] = cvAll[i]
+    const chooseTokenSlow = async (): Promise<number> => {
+      // The penalized logits, which the candidates were read from (nothing writes lg between the
+      // top-K and this readback), so the filter-rejected top-K re-check and fail again (filters
+      // are deterministic) and the extra logprobs-only rounds (K..KT) stay reachable.
+      const all = await readback(lg, vocab)
       const order = Array.from(all.keys()).sort((a, b) => all[b] - all[a] || a - b)
       const pIds: number[] = []
       const pVals: number[] = []
@@ -2073,43 +2094,43 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
     fullHistory = [] // clobbers K/V from position 0, like forward()
     cacheLen = 0
     rt.transients = []
-    const vocab = W.lm_head.N!
-    const K = Math.max(1, Math.min(genOpts.topK ?? 20, vocab))
-    const penalty = genOpts.repetitionPenalty ?? 1
-    const presence = genOpts.presencePenalty ?? 0
-    const lastN = Math.max(0, Math.floor(genOpts.penaltyLastN ?? 0))
-    const ngramN = genOpts.noRepeatNgramSize ?? 0
-    const lg = device.createBuffer({ size: vocab * 4, usage: S_ | CS })
-    const candIds = device.createBuffer({ size: K * 4, usage: S_ | CS })
-    const candVals = device.createBuffer({ size: K * 4, usage: S_ | CS })
-    const topk = makeTopK(K, vocab)
-    rt.transients?.push(lg, candIds, candVals, ...topk.bufs)
-    const aff = penalty !== 1 || presence !== 0 ? affectedIds(ids, lastN) : new Uint32Array(0)
-    const ban = ngramN > 0 ? ngramBans(ids, ngramN) : []
-    const affBuf = upload(aff.length ? aff : new Uint32Array(1), S_ | CD)
-    const banBuf = upload(ban.length ? Uint32Array.from(ban) : new Uint32Array(1), S_ | CD)
-    // pass 1: prefill -> lm_head -> base logits
-    const enc1 = device.createCommandEncoder()
-    const { fn } = stack(enc1, embedBatch(enc1, ids), ids.length, 0)
-    const lastP = device.createBuffer({ size: Hd * 4, usage: S_ | CS | CD })
-    rt.transients?.push(lastP)
-    enc1.copyBufferToBuffer(fn, (ids.length - 1) * Hd * 4, lastP, 0, Hd * 4)
-    let pass = enc1.beginComputePass()
-    lmHead(pass, lastP, 1, lg)
-    pass.end()
-    device.queue.submit([enc1.finish()])
-    await device.queue.onSubmittedWorkDone()
-    const base = await readback(lg, vocab)
-    // pass 2: penalty (in place on lg) + top-K
-    const enc2 = device.createCommandEncoder()
-    pass = enc2.beginComputePass()
-    setup(pass, 'sampler_penalty', [['u', aff.length], ['u', ban.length], ['f', penalty], ['u', 0xff800000], ['f', presence]], [affBuf, banBuf], [lg])
-    pass.dispatchWorkgroups(1)
-    topk.run(pass, lg, candIds, candVals)
-    pass.end()
-    device.queue.submit([enc2.finish()])
-    await device.queue.onSubmittedWorkDone()
     try {
+      const vocab = W.lm_head.N!
+      const K = Math.max(1, Math.min(genOpts.topK ?? 20, vocab))
+      const penalty = genOpts.repetitionPenalty ?? 1
+      const presence = genOpts.presencePenalty ?? 0
+      const lastN = Math.max(0, Math.floor(genOpts.penaltyLastN ?? 0))
+      const ngramN = genOpts.noRepeatNgramSize ?? 0
+      const lg = device.createBuffer({ size: vocab * 4, usage: S_ | CS })
+      const candIds = device.createBuffer({ size: K * 4, usage: S_ | CS })
+      const candVals = device.createBuffer({ size: K * 4, usage: S_ | CS })
+      const topk = makeTopK(K, vocab)
+      rt.transients?.push(lg, candIds, candVals, ...topk.bufs)
+      const aff = penalty !== 1 || presence !== 0 ? affectedIds(ids, lastN) : new Uint32Array(0)
+      const ban = ngramN > 0 ? ngramBans(ids, ngramN) : []
+      const affBuf = upload(aff.length ? aff : new Uint32Array(1), S_ | CD)
+      const banBuf = upload(ban.length ? Uint32Array.from(ban) : new Uint32Array(1), S_ | CD)
+      // pass 1: prefill -> lm_head -> base logits
+      const enc1 = device.createCommandEncoder()
+      const { fn } = stack(enc1, embedBatch(enc1, ids), ids.length, 0)
+      const lastP = device.createBuffer({ size: Hd * 4, usage: S_ | CS | CD })
+      rt.transients?.push(lastP)
+      enc1.copyBufferToBuffer(fn, (ids.length - 1) * Hd * 4, lastP, 0, Hd * 4)
+      let pass = enc1.beginComputePass()
+      lmHead(pass, lastP, 1, lg)
+      pass.end()
+      device.queue.submit([enc1.finish()])
+      await device.queue.onSubmittedWorkDone()
+      const base = await readback(lg, vocab)
+      // pass 2: penalty (in place on lg) + top-K
+      const enc2 = device.createCommandEncoder()
+      pass = enc2.beginComputePass()
+      setup(pass, 'sampler_penalty', [['u', aff.length], ['u', ban.length], ['f', penalty], ['u', 0xff800000], ['f', presence]], [affBuf, banBuf], [lg])
+      pass.dispatchWorkgroups(1)
+      topk.run(pass, lg, candIds, candVals)
+      pass.end()
+      device.queue.submit([enc2.finish()])
+      await device.queue.onSubmittedWorkDone()
       return { base, penalized: await readback(lg, vocab), candIds: await readbackU32(candIds, K), candVals: await readback(candVals, K) }
     } finally {
       flushTransients()
@@ -2196,7 +2217,10 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
     // always emitted that many, the other paths threw on the fractional buffer sizes.
     const maxTokens = maxReq >= 1 ? Math.ceil(maxReq) : maxReq
     if (reuse) hist.push(...promptTokenIds) // the delta is now part of the conversation (last token already present)
-    else fullHistory = hist
+    else {
+      fullHistory = hist
+      staleFor = null
+    }
     if (spans.length) spansOf.set(hist, spans)
     live = spans
     // From here on the conversation state is mutated: any THROW below (scratch/KV OOM mid-
@@ -2352,6 +2376,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
     // the old history pointing at partially overwritten K/V rows. Same guard as forward().
     fullHistory = []
     cacheLen = 0
+    staleFor = null
     await ensureKvCapacity(ids.length)
     rt.transients = []
     try {
@@ -2449,29 +2474,32 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
         pieces.push({ src: hyCS[li][hybrid!.st.par], off: 0, size: csSz })
       }
       const rb = device.createBuffer({ size: Math.min(bytes, cap), usage: GPUBufferUsage.MAP_READ | CD })
-      let pi = 0
-      let pOff = 0 // progress inside pieces[pi] (a piece larger than cap spans chunks)
-      for (let dst = 0; dst < bytes; ) {
-        const sz = Math.min(cap, bytes - dst)
-        const enc = device.createCommandEncoder()
-        for (let fill = 0; fill < sz; ) {
-          const p = pieces[pi]
-          const take = Math.min(p.size - pOff, sz - fill)
-          enc.copyBufferToBuffer(p.src, p.off + pOff, rb, fill, take)
-          fill += take
-          pOff += take
-          if (pOff === p.size) {
-            pi++
-            pOff = 0
+      try {
+        let pi = 0
+        let pOff = 0 // progress inside pieces[pi] (a piece larger than cap spans chunks)
+        for (let dst = 0; dst < bytes; ) {
+          const sz = Math.min(cap, bytes - dst)
+          const enc = device.createCommandEncoder()
+          for (let fill = 0; fill < sz; ) {
+            const p = pieces[pi]
+            const take = Math.min(p.size - pOff, sz - fill)
+            enc.copyBufferToBuffer(p.src, p.off + pOff, rb, fill, take)
+            fill += take
+            pOff += take
+            if (pOff === p.size) {
+              pi++
+              pOff = 0
+            }
           }
+          device.queue.submit([enc.finish()])
+          await rb.mapAsync(GPUMapMode.READ, 0, sz)
+          new Uint8Array(data, dst, sz).set(new Uint8Array(rb.getMappedRange(0, sz)))
+          rb.unmap()
+          dst += sz
         }
-        device.queue.submit([enc.finish()])
-        await rb.mapAsync(GPUMapMode.READ, 0, sz)
-        new Uint8Array(data, dst, sz).set(new Uint8Array(rb.getMappedRange(0, sz)))
-        rb.unmap()
-        dst += sz
+      } finally {
+        rb.destroy() // also when a map fails (a lost or destroyed device)
       }
-      rb.destroy()
     }
     return {
       version: roll ? 2 : 1, // v2 = unroped keys + rolled window; only restores into sink mode
@@ -2561,6 +2589,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
     }
     if (hybrid) hybrid.st.par = 0
     fullHistory = [...snap.ids]
+    staleFor = null
     if (snapSpans.length) spansOf.set(fullHistory, snapSpans)
     cacheLen = len
   }
@@ -2712,7 +2741,11 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   // tuning record, so the check runs once per adapter + browser version + model.
   if (pop && popFailed) popOff('logits that did not match the float kernels when this device was first checked')
   if (pop && !popChecked) {
-    const toks = [A.eos % A.vocab, 100 % A.vocab, 1000 % A.vocab, 100 % A.vocab, 10 % A.vocab]
+    // Five decode steps, or as many as the cache holds: up to 0.30.0 an engine with maxSeqLen
+    // under 5 ran the steps past its RoPE table and cache, failed the check with NaN logits and
+    // stored the failure for the adapter + browser + model, so every later load of the model
+    // there ran the float kernels. A shortened check is not stored.
+    const toks = [A.eos % A.vocab, 100 % A.vocab, 1000 % A.vocab, 100 % A.vocab, 10 % A.vocab].slice(0, maxSeqLen)
     let f: Float32Array = new Float32Array(0),
       q: Float32Array = f
     for (let i = 0; i < toks.length; i++) f = (await debugStep(toks[i], i, { pop: false })).logits
@@ -2747,7 +2780,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
     }
     fullHistory = []
     cacheLen = 0
-    if (popStore) void tuneSet(popKey, { shapes: pop.shapes, checked: popLive(), rows: popLive() && pop.rows === true })
+    if (popStore && toks.length === 5) void tuneSet(popKey, { shapes: pop.shapes, checked: popLive(), rows: popLive() && pop.rows === true })
   }
   return api
 }
