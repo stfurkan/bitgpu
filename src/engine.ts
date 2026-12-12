@@ -1667,11 +1667,13 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
     const minP = genOpts.minP ?? 0
     const ngramN = genOpts.noRepeatNgramSize ?? 0
     const pl = typeof genOpts.promptLookup === 'object' && genOpts.promptLookup !== null ? genOpts.promptLookup : {}
-    const ngramSize = Math.max(2, pl.ngramSize ?? 3)
+    // Whole numbers: a fractional maxDraft sized the verify buffers fractionally (every token came
+    // back 0) and a fractional ngramSize drafted between tokens. Drafts never change the output.
+    const ngramSize = Math.max(2, Math.floor(pl.ngramSize ?? 3))
     // Clamped to 31: lgAll binds (maxDraft + 1) rows of logits, and needBind reserves exactly 32
     // rows (32 * vocab * 4). An unclamped user value would exceed the negotiated binding limit and
     // fail as a DEFERRED validation error - silent garbage. >9 already falls back to slow kernels.
-    const maxDraft = Math.max(1, Math.min(pl.maxDraft ?? 8, 31))
+    const maxDraft = Math.max(1, Math.min(Math.floor(pl.maxDraft ?? 8), 31))
     const stopSet = genOpts.stopTokens ? new Set(genOpts.stopTokens) : null
     const onToken = genOpts.onToken
     const signal = genOpts.signal
@@ -1683,6 +1685,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
     const lg = device.createBuffer({ size: vocab * 4, usage: S_ | CS | CD }) // one row, target of the per-row copy
     const lgAll = device.createBuffer({ size: (maxDraft + 1) * vocab * 4, usage: S_ | CS }) // lm_head over all rows
     const idsOut = device.createBuffer({ size: (maxDraft + 1) * 4, usage: S_ | CS }) // greedy: argmax per row
+    const maxOut = device.createBuffer({ size: (maxDraft + 1) * 4, usage: S_ | CS }) // greedy: each row's largest logit (integer decode's check)
     const candIds = device.createBuffer({ size: K * 4, usage: S_ | CS })
     const candVals = device.createBuffer({ size: K * 4, usage: S_ | CS })
     const topk = makeTopK(K, vocab)
@@ -1719,6 +1722,26 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
       sampled
         ? sampleFromCandidates(new Uint32Array(m, j * K * 8, K), new Float32Array(m, j * K * 8 + K * 4, K), temperature, rng, topP, minP)
         : new Uint32Array(m, j * K * 8, 1)[0]
+    // Integer decode's run-time guard (logitOk), as in the other decode loops: row j's largest
+    // logit, penalized (the candidates) or raw (the greedy argmax). Checked only for the rows
+    // reached, before their draw, so a failed row costs no RNG draw.
+    const rowMax = (m: ArrayBuffer, j: number): number => new Float32Array(m, j * K * 8 + K * 4, 1)[0]
+    // the greedy rows' tokens and largest logits, in one readback
+    const readIdsMax = async (n: number): Promise<{ toks: Uint32Array; max: Float32Array }> => {
+      const rb = device.createBuffer({ size: n * 8, usage: GPUBufferUsage.MAP_READ | CD })
+      try {
+        const enc = device.createCommandEncoder()
+        enc.copyBufferToBuffer(idsOut, 0, rb, 0, n * 4)
+        enc.copyBufferToBuffer(maxOut, 0, rb, n * 4, n * 4)
+        device.queue.submit([enc.finish()])
+        await rb.mapAsync(GPUMapMode.READ)
+        const m = rb.getMappedRange().slice(0)
+        rb.unmap()
+        return { toks: new Uint32Array(m, 0, n), max: new Float32Array(m, n * 4, n) }
+      } finally {
+        rb.destroy()
+      }
+    }
 
     rt.transients = []
     try {
@@ -1726,30 +1749,38 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
       // prefill (segmented) -> last hidden -> lm_head -> argmax (greedy) or sampler chain (sampled)
       const pfx = await runPrefill(ids, posBase, signal)
       if (!pfx) return { prefillMs: performance.now() - t0, decodeMs: 0, tokPerSec: 0, tokens: [], firstArgmax: -1, recMs: 0, gpuMs: 0, rbMs: 0, spec: { steps: 0, drafted: 0, accepted: 0 }, rng }
-      const encP = device.createCommandEncoder()
       const lastP = actBuf(Hd)
-      encP.copyBufferToBuffer(pfx.fn, pfx.lastRow * Hd * 4, lastP, 0, Hd * 4)
       const pf = useChain ? writeAffBan(history) : null
-      let pass = encP.beginComputePass()
-      lmHead(pass, lastP, 1, lg)
-      if (pf) samplerChain(pass, pf.affLen, pf.banLen)
-      else argmaxTo(pass, lg, idsOut, 0)
-      pass.end()
-      if (pf) {
-        encP.copyBufferToBuffer(candIds, 0, rbAll, 0, K * 4)
-        encP.copyBufferToBuffer(candVals, 0, rbAll, K * 4, K * 4)
+      // the first token from the prompt's last row; null when integer decode's check fails
+      const headFirst = async (copy: boolean): Promise<number | null> => {
+        const encP = device.createCommandEncoder()
+        if (copy) encP.copyBufferToBuffer(pfx.fn, pfx.lastRow * Hd * 4, lastP, 0, Hd * 4)
+        const pass = encP.beginComputePass()
+        lmHead(pass, lastP, 1, lg)
+        if (pf) samplerChain(pass, pf.affLen, pf.banLen)
+        else argmaxTo(pass, lg, idsOut, 0, maxOut)
+        pass.end()
+        if (pf) {
+          encP.copyBufferToBuffer(candIds, 0, rbAll, 0, K * 4)
+          encP.copyBufferToBuffer(candVals, 0, rbAll, K * 4, K * 4)
+        }
+        device.queue.submit([encP.finish()])
+        await device.queue.onSubmittedWorkDone()
+        if (pf) {
+          await rbAll.mapAsync(GPUMapMode.READ)
+          const m = rbAll.getMappedRange().slice(0)
+          rbAll.unmap()
+          return popLive() && !logitOk(rowMax(m, 0)) ? null : rowDraw(m, 0)
+        }
+        const { toks, max } = await readIdsMax(1)
+        return popLive() && !logitOk(max[0]) ? null : toks[0]
       }
-      device.queue.submit([encP.finish()])
-      await device.queue.onSubmittedWorkDone()
-      let firstTok: number
-      if (pf) {
-        await rbAll.mapAsync(GPUMapMode.READ)
-        const m = rbAll.getMappedRange().slice(0)
-        rbAll.unmap()
-        firstTok = rowDraw(m, 0)
-      } else {
-        firstTok = (await readbackU32(idsOut, 1))[0]
+      let first = await headFirst(true)
+      if (first === null) {
+        popOff('an out-of-range logit')
+        first = await headFirst(false) // the head again, float
       }
+      const firstTok = first!
       flushTransients()
       const prefillMs = performance.now() - t0
 
@@ -1768,6 +1799,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
       // slot, which the next reuse turn re-feeds (up to 0.30.0 one past it: under overflow
       // 'sinks' that turn fed the token a second time, at a new slot)
       let pos = posBase + ids.length - (stopped ? 1 : 0)
+      let pass: GPUComputePassEncoder
       let specSteps = 0,
         drafted = 0,
         accepted = 0
@@ -1812,7 +1844,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
           for (let j = 0; j < S; j++) {
             enc.copyBufferToBuffer(lgAll, j * vocab * 4, lg, 0, vocab * 4)
             const p = enc.beginComputePass()
-            argmaxTo(p, lg, idsOut, j)
+            argmaxTo(p, lg, idsOut, j, maxOut)
             p.end()
           }
           device.queue.submit([enc.finish()])
@@ -1843,9 +1875,11 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
         // acceptance: emit row draws in order while they agree with the drafts; the first
         // disagreement is itself a valid emission (it came from the true distribution)
         const emitted: number[] = []
+        let bad = false // integer decode went out of range at a reached row: nothing from it on is kept
         if (!useChain) {
-          const outs = await readbackU32(idsOut, S)
+          const { toks: outs, max } = await readIdsMax(S)
           for (let j = 0; j < S; j++) {
+            if (popLive() && !logitOk(max[j])) { bad = true; break }
             const tk = outs[j]
             if (stopSet?.has(tk)) { stopped = true; break }
             emitted.push(tk)
@@ -1856,6 +1890,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
           const m = rbAll.getMappedRange().slice(0)
           rbAll.unmap()
           for (let j = 0; j < S; j++) {
+            if (popLive() && !logitOk(rowMax(m, j))) { bad = true; break }
             const tk = rowDraw(m, j) // draws only for rows actually reached: one per emitted token
             if (stopSet?.has(tk)) { stopped = true; break }
             emitted.push(tk)
@@ -1873,7 +1908,11 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
         }
         total += emitted.length
         flushTransients()
-        if (emitted.length === 0) break // stop token at row 0
+        // The rows before a failed one are kept; the step goes on from there on the float
+        // kernels (a dense model: the K/V rows past the cut are rewritten by the next step).
+        if (bad) popOff('an out-of-range logit')
+        else if (emitted.length === 0) break // stop token at row 0
+        if (emitted.length === 0) continue
         pos += emitted.length
         tLast = emitted[emitted.length - 1]
       }
@@ -1897,7 +1936,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
       poolUse(null)
       flushTransients()
       rt.transients = null
-      for (const b of [lg, lgAll, idsOut, candIds, candVals, affBuf, banBuf, rbAll, embIn, pldIds, ...topk.bufs]) b.destroy()
+      for (const b of [lg, lgAll, idsOut, maxOut, candIds, candVals, affBuf, banBuf, rbAll, embIn, pldIds, ...topk.bufs]) b.destroy()
     }
   }
 
