@@ -47,11 +47,23 @@ function open(): Promise<IDBDatabase | null> {
   return new Promise((resolve) => {
     try {
       if (typeof indexedDB === 'undefined') return resolve(null)
+      let settled = false
       const req = indexedDB.open(DB, 1)
       req.onupgradeneeded = () => req.result.createObjectStore(STORE)
-      req.onsuccess = () => resolve(req.result)
-      req.onerror = () => resolve(null)
-      req.onblocked = () => resolve(null)
+      req.onsuccess = () => {
+        const db = req.result
+        // An open that was blocked (another connection held an older version) has already been
+        // answered with null; when it goes through later, its connection is closed here instead
+        // of staying open (up to 0.30.0 it did, blocking any later version change of the database).
+        if (settled) return db.close()
+        settled = true
+        db.onversionchange = () => db.close() // never hold up another page's upgrade
+        resolve(db)
+      }
+      req.onerror = req.onblocked = () => {
+        settled = true
+        resolve(null)
+      }
     } catch {
       resolve(null) // storage disabled (private mode, sandboxed frame): tune every load
     }
@@ -65,22 +77,49 @@ export interface TuneRecord {
   /** integer prefill passed its check too (absent in records written before it existed: treated as failed, so the check runs again only when the record is rewritten) */
   rows?: boolean
 }
+const SHAPE_KEY = /^(head|[012]:[1-9][0-9]*)$/
+// `v` as a tuning record, or null when it is not exactly one: an object with `checked` (and
+// `rows`, when present) a boolean and `shapes` an object whose keys are `head` or
+// `<mode 0-2>:<width>` and whose values are [outputs per group 1..8, threads per group 1..16]
+// as whole numbers. Other fields are dropped. Up to 0.30.0 any object with a `shapes` object
+// was taken: a shape that was not two numbers named a kernel with NaN constants, the pipeline
+// failed to compile and createEngine threw on every load, the bad record never replaced. A
+// record refused here is read as none, so the engine tunes (or checks) again and stores a
+// new one over it.
+export function tuneRecord(v: unknown): TuneRecord | null {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return null
+  const r = v as Record<string, unknown>
+  if (typeof r.checked !== 'boolean' || (r.rows !== undefined && typeof r.rows !== 'boolean')) return null
+  const sh = r.shapes
+  if (!sh || typeof sh !== 'object' || Array.isArray(sh)) return null
+  const shapes: Record<string, [number, number]> = {}
+  for (const [k, s] of Object.entries(sh)) {
+    const [a, b] = Array.isArray(s) && s.length === 2 ? (s as number[]) : []
+    if (!SHAPE_KEY.test(k) || !(Number.isInteger(a) && a >= 1 && a <= 8 && Number.isInteger(b) && b >= 1 && b <= 16)) return null
+    shapes[k] = [a, b]
+  }
+  return { shapes, checked: r.checked, ...(r.rows !== undefined ? { rows: r.rows as boolean } : {}) }
+}
 /** A stored tuning record, or null. Never throws. */
 export async function tuneGet(key: string): Promise<TuneRecord | null> {
   const db = await open()
   if (!db) return null
   return new Promise((resolve) => {
-    try {
-      const req = db.transaction(STORE, 'readonly').objectStore(STORE).get(key)
-      req.onsuccess = () => {
-        db.close()
-        const v = req.result as unknown
-        resolve(v && typeof v === 'object' && typeof (v as TuneRecord).shapes === 'object' ? (v as TuneRecord) : null)
-      }
-      req.onerror = () => { db.close(); resolve(null) }
-    } catch {
+    const done = (v: TuneRecord | null): void => {
       db.close()
-      resolve(null)
+      resolve(v)
+    }
+    try {
+      const tx = db.transaction(STORE, 'readonly')
+      const req = tx.objectStore(STORE).get(key)
+      req.onsuccess = () => done(tuneRecord(req.result))
+      req.onerror = () => done(null)
+      // a transaction that ends without a request event (aborted by the browser, the connection
+      // closed under it) answers null instead of leaving the load waiting
+      tx.onabort = () => done(null)
+      tx.onerror = () => done(null)
+    } catch {
+      done(null)
     }
   })
 }
@@ -134,7 +173,10 @@ export async function tunePop(device: GPUDevice, pipelines: Record<string, GPUCo
       // activation planes: any bits will do for timing; a zeroed buffer has zero scales (finite results)
       const xq = buf((K / 128) * popStride(pop) * 16)
       const resid = buf(rows * 4)
-      const outs = [buf(rows * 4), buf(16), buf(16)]
+      // the outputs as the kernel writes them: a split matrix (mode 0) its three row ranges, the
+      // others everything to out0 (up to 0.30.0 out1 and out2 were 16 bytes for every mode, so a
+      // split matrix's q|k|v timing wrote most of its rows out of bounds)
+      const outs = u.mode === 0 ? [buf(u.n[0] * 4), buf(u.n[1] * 4), buf(u.n[2] * 4)] : [buf(rows * 4), buf(16), buf(16)]
       let best: [number, number] = candidates[0]
       let bestMs = Infinity
       const seen = new Set<string>()

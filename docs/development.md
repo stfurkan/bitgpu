@@ -24,6 +24,9 @@ npm run test:errors   # errors are told apart by name across entries: the worker
 npm run test:client   # bitgpu/worker's page side against a fake worker: leaving a stream early aborts the turn,
                       # signals lose their listeners when a call settles, ImageBitmaps made for a message that is
                       # not posted are closed, contextTokens from a 0.30.0 and a newer worker
+npm run test:tune     # the integer-decode tuner's records and timing buffers against a mocked IndexedDB and GPUDevice:
+                      # which stored records are taken (bad ones read as none and are replaced), connections
+                      # closed after a blocked open or an aborted transaction, q|k|v timed with all its rows
 npm run gen:presets   # regenerate bitgpu/models' table (below); -- --offline / --check / --verify-remote
 npm run check:publish # publint + are-the-types-wrong
 npm run check:bundle  # what each built entry may contain and import (no engine code in bitgpu/cache, no
