@@ -257,6 +257,60 @@ const pageRun = async ({ synthIds, denseIds, knownGood, dense }) => {
     }
   })
 
+  // ── refusal messages, character for character ──
+  // Every refusal the engine's calls make, with the error type and the message text 0.30.2
+  // gave for the same input (0.30.3 builds these messages from shared pieces; DIST=<0.30.2's
+  // dist> passes the same rows). The 1.7B section below covers the dense-only and rolling-window
+  // ones. Unreachable, so not here: embeds under overflow 'sinks' (a dense model refuses embeds
+  // first, and the hybrid refuses 'sinks' at load).
+  const exact = async (name, call, type, msg) => {
+    const r = await settle(call())
+    check(`refusal message: ${name}`, !!r.error && r.error.constructor === globalThis[type] && r.error.message === msg, r.error ? `${r.error.constructor?.name}: ${r.error.message}` : say(r))
+  }
+  await section('refusal messages', async () => {
+    const e = await createEngine({ modelUrl: synth, tune: false, maxSeqLen: 64 })
+    const long = Array.from({ length: 70 }, (_, i) => synthIds[i % synthIds.length])
+    const G = (p, o = {}) => () => e.generate(p, { maxTokens: 4, ...o })
+    await exact('ids not an array', G(undefined), 'TypeError', 'generate: token ids must be an array')
+    await exact('an id past the vocabulary', G([1, 300]), 'RangeError', 'generate: token id 300 at 1 is not in [0, 256)')
+    await exact('maxTokens NaN', G(ids, { maxTokens: NaN }), 'RangeError', 'generate: invalid maxTokens NaN')
+    await exact('seed Infinity', G(ids, { temperature: 0.7, seed: Infinity }), 'RangeError', 'generate: invalid seed Infinity')
+    await exact('topK 10.5', G(ids, { temperature: 0.7, topK: 10.5 }), 'RangeError', 'generate: invalid topK 10.5 (a whole number)')
+    await exact('repetitionPenalty 0', G(ids, { repetitionPenalty: 0 }), 'RangeError', 'generate: invalid repetitionPenalty 0 (above 0)')
+    await exact('dryMultiplier with promptLookup', G(ids, { dryMultiplier: 1, promptLookup: true }), 'Error', 'bitgpu: dryMultiplier/topNSigma are not supported with promptLookup (they need per-position statistics; auto simply disables lookup)')
+    await exact('promptLookup on the hybrid', G(ids, { promptLookup: true }), 'Error', "bitgpu: promptLookup is not supported on the qwen3_5 hybrid backbone (rejected drafts would corrupt the linear-attention recurrent state); use promptLookup: 'auto' or omit it")
+    await exact('generate with no tokens', G([]), 'Error', 'generate: no tokens to process')
+    await exact('generate past maxSeqLen', G(long), 'Error', 'generate: prompt length 70 exceeds maxSeqLen 64; trim history or raise maxSeqLen')
+    await exact('a candidateFilter that permits nothing', G(ids, { candidateFilter: () => [] }), 'Error', 'bitgpu: candidateFilter permitted no token in the entire vocabulary')
+    const row = new Float32Array(256)
+    await exact('embeds grid', G(ids, { embeds: [{ at: 0, grid: [0, 1], rows: row }] }), 'Error', 'generate: embeds grid must be [columns, lines] of positive integers')
+    await exact('embeds rows', G(ids, { embeds: [{ at: 0, grid: [1, 1], rows: new Float32Array(3) }] }), 'Error', 'generate: embeds rows must hold 1 x 256 values (got 3)')
+    await exact('embeds at', G(ids, { embeds: [{ at: 100, grid: [1, 1], rows: row }] }), 'Error', 'generate: embeds at 100 (1 rows) does not fit the 12 prompt tokens, or overlaps another block')
+    await exact('prefill with no tokens', () => e.prefill([]), 'Error', 'prefill: no tokens to process')
+    await exact('prefill past maxSeqLen', () => e.prefill(long), 'Error', 'prefill: sequence length 70 exceeds maxSeqLen 64')
+    await exact('prefill embeds grid', () => e.prefill(ids, { embeds: [{ at: 0, grid: [1, 0.5], rows: row }] }), 'Error', 'prefill: embeds grid must be [columns, lines] of positive integers')
+    await exact('forward with -1', () => e.forward([1, -1]), 'RangeError', 'forward: token id -1 at 1 is not in [0, 256)')
+    await exact('forward with no tokens', () => e.forward([]), 'Error', 'forward: no tokens to process')
+    await exact('forward past maxSeqLen', () => e.forward(long), 'Error', 'forward: sequence length 70 exceeds maxSeqLen 64')
+    await e.generate(ids, { maxTokens: 4 })
+    const snap = await e.saveCache()
+    await exact('saveCache delta on the hybrid', () => e.saveCache({ from: 3 }), 'Error', 'saveCache: delta snapshots ({ from }) are not supported for the qwen3_5 hybrid backbone')
+    const R = (s) => () => e.restoreCache(s)
+    await exact('restoreCache of nothing', R(undefined), 'Error', 'restoreCache: unsupported snapshot version undefined')
+    await exact('restoreCache of version 9', R({ ...snap, version: 9 }), 'Error', 'restoreCache: unsupported snapshot version 9')
+    await exact("restoreCache of a 'sinks' snapshot", R({ ...snap, version: 2 }), 'Error', "restoreCache: snapshot was saved under overflow 'sinks' (unroped keys); this engine runs overflow 'error'")
+    await exact('restoreCache of another kvCache', R({ ...snap, kvCache: 'q8' }), 'Error', "restoreCache: snapshot was saved under kvCache 'q8' but this engine runs 'f32' - snapshots do not convert across modes")
+    await exact('restoreCache of another model', R({ ...snap, model: { ...snap.model, layers: 5 } }), 'Error', 'restoreCache: snapshot is from a different model (architecture mismatch)')
+    await exact('restoreCache with no ids', R({ ...snap, ids: [] }), 'Error', 'restoreCache: snapshot holds no tokens')
+    await exact('restoreCache with an id past the vocabulary', R({ ...snap, ids: [1, 999] }), 'RangeError', 'restoreCache: token id 999 at 1 is not in [0, 256)')
+    await exact('restoreCache without data', R({ ...snap, data: undefined }), 'TypeError', 'restoreCache: snapshot data must be an ArrayBuffer')
+    await exact('restoreCache embeds rows', R({ ...snap, embeds: [{ at: 0, grid: [1, 1], rows: null }] }), 'Error', 'restoreCache: embeds rows must hold 1 x 256 values (got undefined)')
+    await exact('restoreCache delta on the hybrid', R({ ...snap, base: 3 }), 'Error', 'restoreCache: delta snapshots are not supported for the qwen3_5 hybrid backbone')
+    await exact('restoreCache past maxSeqLen', R({ ...snap, ids: long }), 'Error', 'restoreCache: snapshot needs 70 cache slots but maxSeqLen is 64')
+    await exact('restoreCache of the wrong size', R({ ...snap, data: new ArrayBuffer(8) }), 'Error', `restoreCache: snapshot data is 8 bytes, expected ${snap.data.byteLength}`)
+    e.dispose()
+  })
+
   // ── stored tuning records ──
   await section('stored tuning records', async () => {
     const idb = () => new Promise((res, rej) => { const r = indexedDB.open('bitgpu', 1); r.onupgradeneeded = () => r.result.createObjectStore('tune'); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error) })
@@ -391,6 +445,34 @@ const pageRun = async ({ synthIds, denseIds, knownGood, dense }) => {
     const rc = await settle(e.restoreCache({ ...snap, roll: { ...snap.roll, cacheLen: 10.5 } }))
     check('refused: a snapshot whose roll.cacheLen is not a whole number', !!rc.error && /cacheLen/.test(rc.error.message), say(rc))
     e.dispose()
+  })
+  await section('1.7B: refusal messages', async () => {
+    // the refusals the synthetic hybrid cannot reach (see 'refusal messages' above)
+    const e = await createEngine({ modelUrl: url, tune: false, maxSeqLen: 256 })
+    const V = 151669 // the 1.7B's vocabulary
+    await exact('embeds on a dense model', () => e.generate(denseIds, { maxTokens: 2, embeds: [{ at: 0, grid: [1, 1], rows: new Float32Array(2048) }] }), 'Error', 'generate: embeds need a Qwen3.5 (hybrid) model')
+    await exact('promptLookup.maxDraft NaN', () => e.generate(denseIds, { maxTokens: 2, promptLookup: { maxDraft: NaN } }), 'RangeError', 'generate: invalid promptLookup.maxDraft NaN')
+    await exact('an id past a large vocabulary', () => e.prefill([1, V]), 'RangeError', `prefill: token id ${V} at 1 is not in [0, ${V})`)
+    await e.generate(denseIds, { maxTokens: 4 })
+    const delta = await e.saveCache({ from: 2 })
+    e.resetCache()
+    await exact('a delta snapshot on an empty cache', () => e.restoreCache(delta), 'Error', 'restoreCache: delta snapshot expects the cache at position 2 (prewarm the shared prefix first); it is at 0')
+    await e.prefill([denseIds[1], denseIds[0], denseIds[2]])
+    await exact('a delta snapshot on another prefix', () => e.restoreCache(delta), 'Error', 'restoreCache: delta snapshot prefix does not match the current prewarm (token 0)')
+    const v1 = await (async () => { await e.generate(denseIds, { maxTokens: 2 }); return e.saveCache() })()
+    e.dispose()
+    const s = await createEngine({ modelUrl: url, tune: false, overflow: 'sinks', maxSeqLen: 128 })
+    const long = Array.from({ length: 200 }, (_, i) => denseIds[i % denseIds.length])
+    await exact("maxTokens Infinity under 'sinks'", () => s.generate(denseIds, { maxTokens: Infinity }), 'RangeError', "generate: invalid maxTokens Infinity (finite under overflow 'sinks')")
+    await exact("a prompt longer than the 'sinks' window", () => s.generate(long, { maxTokens: 2 }), 'Error', 'generate: prompt length 200 exceeds the rolling window (maxSeqLen 128 minus 4 sinks); trim the prompt')
+    await exact("a v1 snapshot into 'sinks'", () => s.restoreCache(v1), 'Error', "restoreCache: snapshot was saved under overflow 'error' (roped keys); this engine runs overflow 'sinks'")
+    await s.generate(denseIds, { maxTokens: 4 })
+    const v2 = await s.saveCache()
+    await exact("saveCache delta under 'sinks'", () => s.saveCache({ from: 3 }), 'Error', "saveCache: delta snapshots ({ from }) are not supported under overflow 'sinks'")
+    await exact('restoreCache with other sink tokens', () => s.restoreCache({ ...v2, roll: { ...v2.roll, sinkTokens: 8 } }), 'Error', 'restoreCache: snapshot uses 8 sink tokens but this engine uses 4')
+    await exact('restoreCache with roll.cacheLen 10.5', () => s.restoreCache({ ...v2, roll: { ...v2.roll, cacheLen: 10.5 } }), 'Error', 'restoreCache: invalid roll.cacheLen 10.5')
+    await exact("restoreCache delta under 'sinks'", () => s.restoreCache({ ...v2, base: 3 }), 'Error', "restoreCache: delta snapshots are not supported under overflow 'sinks'")
+    s.dispose()
   })
   await section('1.7B: first-token stops under a rolling window', async () => {
     // a turn that stops on its first token under a rolling window, then a reuse turn: the same

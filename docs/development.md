@@ -123,7 +123,8 @@ npm run test:engine                          # engine calls at their edges (also
                                              #   queue, the inputs 0.30.0 crashed on or turned into garbage (refused, the
                                              #   conversation untouched, the call rejecting at once, as a throwing onToken or
                                              #   candidateFilter does, while a GPU-side error still waits for a device loss)
-                                             #   and those it ran (the same tokens), bad stored tuning
+                                             #   and those it ran (the same tokens), every refusal's error type and message
+                                             #   against 0.30.2's, character for character, bad stored tuning
                                              #   records replaced, a failed check stored before 0.30.2 checked again once (and
                                              #   stored as failed again where it fails), a tiny maxSeqLen storing no failed
                                              #   check, pooled buffers

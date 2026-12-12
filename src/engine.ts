@@ -136,6 +136,10 @@ const refuse = <E>(e: E): E => {
   if (e instanceof Object) notLost.add(e)
   return e
 }
+/** An input refusal (see refuse). */
+const no = (m: string, T: ErrorConstructor = Error): Error => refuse(new T(m))
+const SINKS_ = " under overflow 'sinks'"
+const HYB = ' the qwen3_5 hybrid backbone'
 const own = <F extends (...a: never[]) => unknown>(f: F | undefined): F | undefined =>
   f &&
   (((...a: Parameters<F>) => {
@@ -189,19 +193,19 @@ function gpuSampleOk(o: GenerateOptions): boolean {
 // the embedding table (an id at or past the vocabulary, a negative one), or row 0 (NaN,
 // Infinity, null, a boolean), or failed later with a TypeError (no array).
 function checkIds(ids: unknown, vocab: number, what: string): void {
-  if (!Array.isArray(ids) && !(ArrayBuffer.isView(ids) && !(ids instanceof DataView))) throw refuse(new TypeError(`${what}: token ids must be an array`))
+  if (!Array.isArray(ids) && !(ArrayBuffer.isView(ids) && !(ids instanceof DataView))) throw no(`${what}: token ids must be an array`, TypeError)
   const a = ids as ArrayLike<unknown>
   for (let i = 0; i < a.length; i++) {
     const t = a[i]
     const v = typeof t === 'number' ? t : typeof t === 'string' && t.trim() ? Number(t) : NaN
-    if (!(v >= 0 && v < vocab)) throw refuse(new RangeError(`${what}: token id ${t} at ${i} is not in [0, ${vocab})`))
+    if (!(v >= 0 && v < vocab)) throw no(`${what}: token id ${t} at ${i} is not in [0, ${vocab})`, RangeError)
   }
 }
 // A generate call's options that 0.30.0 crashed on or turned into garbage, refused up front
 // (before anything is changed). Each is checked once per call.
 function checkGenerateOptions(o: GenerateOptions, roll: boolean, usesTopK: boolean): void {
   const bad = (what: string): never => {
-    throw refuse(new RangeError(`generate: invalid ${what}`))
+    throw no(`generate: invalid ${what}`, RangeError)
   }
   const mt = o.maxTokens == null ? 0 : Number(o.maxTokens)
   if (Number.isNaN(mt) || (roll && mt === Infinity)) bad(`maxTokens ${o.maxTokens}${roll ? " (finite under overflow 'sinks')" : ''}`)
@@ -524,15 +528,16 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   const MROPE = A.hybrid?.mrope_sections ?? null
   const toSpans = (embeds: PromptEmbeds[] | undefined, n: number, shift: number, what: string): Span[] => {
     if (!embeds || embeds.length === 0) return NO_SPANS
-    if (!A.hybrid) throw refuse(new Error(`${what}: embeds need a Qwen3.5 (hybrid) model`))
-    if (roll) throw refuse(new Error(`${what}: embeds are not supported under overflow 'sinks'`))
+    const emb = (m: string): Error => no(`${what}: embeds ${m}`)
+    if (!A.hybrid) throw emb('need a Qwen3.5 (hybrid) model')
+    if (roll) throw emb('are not supported' + SINKS_)
     const out: Span[] = []
     let end = 0
     for (const e of [...embeds].sort((a, b) => a.at - b.at)) {
       const [nx, ny] = e.grid ?? [0, 0]
-      if (!Number.isInteger(nx) || !Number.isInteger(ny) || nx < 1 || ny < 1) throw refuse(new Error(`${what}: embeds grid must be [columns, lines] of positive integers`))
-      if (!(e.rows instanceof Float32Array) || e.rows.length !== nx * ny * A.hidden) throw refuse(new Error(`${what}: embeds rows must hold ${nx * ny} x ${A.hidden} values (got ${e.rows?.length})`))
-      if (!Number.isInteger(e.at) || e.at < end || e.at + nx * ny > n) throw refuse(new Error(`${what}: embeds at ${e.at} (${nx * ny} rows) does not fit the ${n} prompt tokens, or overlaps another block`))
+      if (!Number.isInteger(nx) || !Number.isInteger(ny) || nx < 1 || ny < 1) throw emb(`grid must be [columns, lines] of positive integers`)
+      if (!(e.rows instanceof Float32Array) || e.rows.length !== nx * ny * A.hidden) throw emb(`rows must hold ${nx * ny} x ${A.hidden} values (got ${e.rows?.length})`)
+      if (!Number.isInteger(e.at) || e.at < end || e.at + nx * ny > n) throw emb(`at ${e.at} (${nx * ny} rows) does not fit the ${n} prompt tokens, or overlaps another block`)
       end = e.at + nx * ny
       out.push({ at: e.at + shift, nx, ny, rows: e.rows })
     }
@@ -929,6 +934,8 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
     return { fn, layer0 }
   }
 
+  const noTok = (what: string): Error => no(what + ': no tokens to process')
+  const tooLong = (what: string, n: number): Error => no(`${what}: sequence length ${n} exceeds maxSeqLen ${maxSeqLen}`)
   // forward() is the reference path: float kernels for any row count (rt.FLOAT).
   async function forward(ids: number[], o?: { embeds?: PromptEmbeds[] }): Promise<ForwardResult> {
     checkIds(ids, A.vocab, 'forward')
@@ -944,8 +951,8 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   }
   async function forwardFloat(ids: number[]): Promise<ForwardResult> {
     const S = ids.length
-    if (S === 0) throw refuse(new Error('forward: no tokens to process'))
-    if (S > maxSeqLen) throw refuse(new Error(`forward: sequence length ${S} exceeds maxSeqLen ${maxSeqLen}`))
+    if (S === 0) throw noTok('forward')
+    if (S > maxSeqLen) throw tooLong('forward', S)
     // forward() overwrites K/V at positions 0..S-1 of every layer: whatever conversation the cache
     // held is gone, so nothing may reuse it. Same rule as an aborted prefill.
     fullHistory = []
@@ -1609,7 +1616,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
         // pick is deterministic (a softmax over several -inf logits is NaN).
         if (pVals[0] === -Infinity) { pIds.length = 1; pVals.length = 1; break }
       }
-      if (pIds.length === 0) throw refuse(new Error('bitgpu: candidateFilter permitted no token in the entire vocabulary'))
+      if (pIds.length === 0) throw no('bitgpu: candidateFilter permitted no token in the entire vocabulary')
       let ids = pIds, vals = pVals
       const st = sigTrim(pIds, pVals)
       if (st) { ids = st.ids; vals = st.vals }
@@ -2190,14 +2197,14 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
     // (presencePenalty was missing from this list until 0.18: a GREEDY call with only presence set
     // silently ignored it - the plain GPU greedy loop never runs the penalty chain.)
     if (((genOpts.dryMultiplier ?? 0) > 0 || (genOpts.topNSigma ?? 0) > 0) && genOpts.promptLookup && genOpts.promptLookup !== 'auto')
-      throw refuse(new Error('bitgpu: dryMultiplier/topNSigma are not supported with promptLookup (they need per-position statistics; auto simply disables lookup)'))
+      throw no('bitgpu: dryMultiplier/topNSigma are not supported with promptLookup (they need per-position statistics; auto simply disables lookup)')
     // Speculation is unsound on the hybrid backbone: draft verification runs the whole batch
     // through the DeltaNet recurrence, and a rejected draft's contribution to the cumulative
     // recurrent/conv state cannot be rewound (unlike K/V rows, which later steps overwrite).
     // Every token after the first rejection would decode from state polluted by tokens that were
     // never emitted. 'auto' quietly skips speculation; an explicit request fails loudly.
     if (A.hybrid && genOpts.promptLookup && genOpts.promptLookup !== 'auto')
-      throw refuse(new Error("bitgpu: promptLookup is not supported on the qwen3_5 hybrid backbone (rejected drafts would corrupt the linear-attention recurrent state); use promptLookup: 'auto' or omit it"))
+      throw no('bitgpu: promptLookup is not supported on' + HYB + " (rejected drafts would corrupt the linear-attention recurrent state); use promptLookup: 'auto' or omit it")
     const reuse = (genOpts.reuseCache ?? false) && fullHistory.length > 0
     if (reuse && staleFor === fullHistory) await rebuildState()
     if (genOpts.signal?.aborted) {
@@ -2219,19 +2226,19 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
     // The conversation this turn extends (resetCache waits in the queue behind a running call,
     // so it cannot swap fullHistory under the turn).
     const hist = reuse ? fullHistory : [...promptTokenIds]
-    if (prefillTokens.length === 0) throw refuse(new Error('generate: no tokens to process'))
+    if (prefillTokens.length === 0) throw noTok('generate')
     // this call's embedding blocks, at their cache rows (a reuse turn's delta starts at history.length)
     const added = toSpans(genOpts.embeds, promptTokenIds.length, reuse ? fullHistory.length : 0, 'generate')
     const spans = reuse ? [...(spansOf.get(hist) ?? NO_SPANS), ...added] : added
     if (roll && posBase + prefillTokens.length + 1 > maxSeqLen) {
       if (SINKS + prefillTokens.length + 1 > maxSeqLen)
-        throw refuse(new Error(`generate: prompt length ${prefillTokens.length} exceeds the rolling window (maxSeqLen ${maxSeqLen} minus ${SINKS} sinks); trim the prompt`))
+        throw no(`generate: prompt length ${prefillTokens.length} exceeds the rolling window (maxSeqLen ${maxSeqLen} minus ${SINKS} sinks); trim the prompt`)
       await ensureKvCapacity(Math.min(maxSeqLen, posBase + prefillTokens.length)) // eviction copies within allocated rows
       posBase = evict(posBase, posBase + prefillTokens.length + 1 - maxSeqLen)
       cacheLen = posBase
     }
     const room = maxSeqLen - posBase - prefillTokens.length // decode positions left in the KV window
-    if (room < 1) throw refuse(new Error(`generate: prompt length ${posBase + prefillTokens.length} exceeds maxSeqLen ${maxSeqLen}; trim history or raise maxSeqLen`))
+    if (room < 1) throw no(`generate: prompt length ${posBase + prefillTokens.length} exceeds maxSeqLen ${maxSeqLen}; trim history or raise maxSeqLen`)
     // In sink mode the window rolls mid-turn, so maxTokens is honored as-is (no window clamp).
     const maxReq = roll ? (genOpts.maxTokens ?? 256) : Math.min(genOpts.maxTokens ?? 256, room) // clamp instead of throwing: fill the window, stop there
     // A fractional count of 1 or more is rounded up: promptLookup's loop and the CPU sampler
@@ -2390,8 +2397,8 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   // full prefill for the rest of the conversation.
   async function prefill(ids: number[], o?: { embeds?: PromptEmbeds[] }): Promise<{ prefillMs: number }> {
     checkIds(ids, A.vocab, 'prefill')
-    if (ids.length === 0) throw refuse(new Error('prefill: no tokens to process'))
-    if (ids.length > maxSeqLen) throw refuse(new Error(`prefill: sequence length ${ids.length} exceeds maxSeqLen ${maxSeqLen}`))
+    if (ids.length === 0) throw noTok('prefill')
+    if (ids.length > maxSeqLen) throw tooLong('prefill', ids.length)
     const spans = toSpans(o?.embeds, ids.length, 0, 'prefill')
     // Invalidate BEFORE touching the cache: a mid-prefill throw (e.g. scratch OOM) must not leave
     // the old history pointing at partially overwritten K/V rows. Same guard as forward().
@@ -2466,8 +2473,8 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
     // position is byte-aligned. Not supported in sinks mode (positions no longer map to history),
     // nor for the hybrid (its cumulative recurrent state cannot be sliced by position).
     const base = Math.max(0, Math.min(Math.floor(opts?.from ?? 0), len))
-    if (base > 0 && roll) throw refuse(new Error("saveCache: delta snapshots ({ from }) are not supported under overflow 'sinks'"))
-    if (base > 0 && A.hybrid) throw refuse(new Error('saveCache: delta snapshots ({ from }) are not supported for the qwen3_5 hybrid backbone'))
+    if (base > 0 && roll) throw no('saveCache: delta snapshots ({ from }) are not supported' + SINKS_)
+    if (base > 0 && A.hybrid) throw no('saveCache: delta snapshots ({ from }) are not supported for' + HYB)
     const count = len - base
     const bytes = snapshotBytes(count)
     const data = new ArrayBuffer(bytes)
@@ -2535,23 +2542,19 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   }
 
   async function restoreCache(snap: KvSnapshot): Promise<void> {
-    if (!snap || (snap.version !== 1 && snap.version !== 2)) throw refuse(new Error(`restoreCache: unsupported snapshot version ${snap?.version}`))
+    const rc = (m: string, T?: ErrorConstructor): Error => no('restoreCache: ' + m, T)
+    const rs = (m: string, T?: ErrorConstructor): Error => rc('snapshot ' + m, T)
+    if (!snap || (snap.version !== 1 && snap.version !== 2)) throw rc(`unsupported snapshot version ${snap?.version}`)
     if ((snap.version === 2) !== roll)
-      throw refuse(
-        new Error(
-          snap.version === 2 ?
-            "restoreCache: snapshot was saved under overflow 'sinks' (unroped keys); this engine runs overflow 'error'"
-          : "restoreCache: snapshot was saved under overflow 'error' (roped keys); this engine runs overflow 'sinks'",
-        ),
-      )
+      throw rs(snap.version === 2 ? "was saved under overflow 'sinks' (unroped keys); this engine runs overflow 'error'" : "was saved under overflow 'error' (roped keys); this engine runs overflow 'sinks'")
     if (snap.version === 2 && snap.roll?.sinkTokens !== SINKS)
-      throw refuse(new Error(`restoreCache: snapshot uses ${snap.roll?.sinkTokens} sink tokens but this engine uses ${SINKS}`))
+      throw rs(`uses ${snap.roll?.sinkTokens} sink tokens but this engine uses ${SINKS}`)
     if (snap.kvCache !== capabilities.kvCache)
-      throw refuse(new Error(`restoreCache: snapshot was saved under kvCache '${snap.kvCache}' but this engine runs '${capabilities.kvCache}' - snapshots do not convert across modes`))
+      throw rs(`was saved under kvCache '${snap.kvCache}' but this engine runs '${capabilities.kvCache}' - snapshots do not convert across modes`)
     const m = snap.model
     if (!m || m.layers !== A.layers || m.kvHeads !== KV || m.headDim !== Dh || m.hidden !== Hd || m.vocab !== A.vocab)
-      throw refuse(new Error('restoreCache: snapshot is from a different model (architecture mismatch)'))
-    if (!Array.isArray(snap.ids) || snap.ids.length === 0) throw refuse(new Error('restoreCache: snapshot holds no tokens'))
+      throw rs('is from a different model (architecture mismatch)')
+    if (!Array.isArray(snap.ids) || snap.ids.length === 0) throw rs('holds no tokens')
     checkIds(snap.ids, A.vocab, 'restoreCache')
     // The bytes as a Uint8Array view (writeBuffer then counts offsets in bytes): an ArrayBuffer as
     // saveCache makes it, or a view of one (a Uint8Array always worked; a wider view was read
@@ -2561,31 +2564,31 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
       ArrayBuffer.isView(raw) ? new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)
       : /ArrayBuffer]$/.test(Object.prototype.toString.call(raw)) ? new Uint8Array(raw as ArrayBuffer)
       : null
-    if (!bytes) throw refuse(new TypeError('restoreCache: snapshot data must be an ArrayBuffer'))
+    if (!bytes) throw rs('data must be an ArrayBuffer', TypeError)
     const snapSpans = toSpans(snap.embeds, snap.ids.length, 0, 'restoreCache')
-    if (snap.version === 2 && !(Number.isInteger(snap.roll!.cacheLen) && snap.roll!.cacheLen >= 0)) throw refuse(new Error(`restoreCache: invalid roll.cacheLen ${snap.roll!.cacheLen}`))
+    if (snap.version === 2 && !(Number.isInteger(snap.roll!.cacheLen) && snap.roll!.cacheLen >= 0)) throw rc(`invalid roll.cacheLen ${snap.roll!.cacheLen}`)
     const len = snap.version === 2 ? snap.roll!.cacheLen : snap.ids.length - 1
     // DELTA restore: `data` holds only positions [base, len); [0, base) must already be present
     // (a fresh prewarm of the same prefix). Splice the delta on top of it. base=0 = full restore.
     const base = Math.max(0, Math.floor(snap.base ?? 0))
-    if (base > 0 && A.hybrid) throw refuse(new Error('restoreCache: delta snapshots are not supported for the qwen3_5 hybrid backbone'))
-    if (base > 0 && snap.version === 2) throw refuse(new Error("restoreCache: delta snapshots are not supported under overflow 'sinks'"))
+    if (base > 0 && A.hybrid) throw rc('delta snapshots are not supported for' + HYB)
+    if (base > 0 && snap.version === 2) throw rc('delta snapshots are not supported' + SINKS_)
     const count = len - base
     // v1 needs one spare slot for the reuse turn's re-fed last token; v2 (sink mode) does not -
     // a reuse turn there evicts to make its own room first, and a rolled cache legitimately ends
     // a turn exactly full (cacheLen == maxSeqLen), which must stay restorable.
     if (len + (snap.version === 2 ? 0 : 1) > maxSeqLen)
-      throw refuse(new Error(`restoreCache: snapshot needs ${len + (snap.version === 2 ? 0 : 1)} cache slots but maxSeqLen is ${maxSeqLen}`))
+      throw rs(`needs ${len + (snap.version === 2 ? 0 : 1)} cache slots but maxSeqLen is ${maxSeqLen}`)
     if (bytes.byteLength !== snapshotBytes(count))
-      throw refuse(new Error(`restoreCache: snapshot data is ${bytes.byteLength} bytes, expected ${snapshotBytes(count)}`))
+      throw rs(`data is ${bytes.byteLength} bytes, expected ${snapshotBytes(count)}`)
     if (base > 0) {
       // the cache must be exactly at the delta boundary with a matching token prefix (i.e. freshly
       // prewarmed with the same shared prefix). Otherwise the spliced positions would not align.
       if (cacheLen !== base)
-        throw refuse(new Error(`restoreCache: delta snapshot expects the cache at position ${base} (prewarm the shared prefix first); it is at ${cacheLen}`))
+        throw rc(`delta snapshot expects the cache at position ${base} (prewarm the shared prefix first); it is at ${cacheLen}`)
       for (let i = 0; i < base; i++)
         if (fullHistory[i] !== snap.ids[i])
-          throw refuse(new Error(`restoreCache: delta snapshot prefix does not match the current prewarm (token ${i})`))
+          throw rc(`delta snapshot prefix does not match the current prewarm (token ${i})`)
     }
     await ensureKvCapacity(len)
     let off = 0
