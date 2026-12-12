@@ -27,7 +27,12 @@ function makeParams(fields: Field[]): Uint8Array {
     if (f[0] === 'f') PARAM_DV.setFloat32(i * 4, f[1], true)
     else PARAM_DV.setUint32(i * 4, f[1] >>> 0, true)
   }
-  return PARAM_U8.subarray(0, Math.ceil(fields.length / 4) * 16)
+  // The rest of the last 16-byte row is zeroed: it held whatever an earlier dispatch with more
+  // fields left there, which no kernel reads but which made the pooled uniform look changed (a
+  // writeBuffer for nothing, see setup).
+  const end = Math.ceil(fields.length / 4) * 16
+  for (let b = fields.length * 4; b < end; b++) PARAM_U8[b] = 0
+  return PARAM_U8.subarray(0, end)
 }
 const eqBytes = (a: Uint8Array, b: Uint8Array): boolean => {
   for (let i = 0; i < b.length; i++) if (a[i] !== b[i]) return false
@@ -67,6 +72,7 @@ export function createRuntime(device: GPUDevice, pipelines: Record<string, GPUCo
     for (const b of transients) b.destroy()
     transients = []
     arena = null // any pooled-for-reuse scratch was just destroyed
+    arenaCur = null // (stack() clears it after each layer; a throw inside a layer left it set)
   }
   // ── Prefill scratch ARENA ──────────────────────────────────────────────────
   // Without reuse, one prefill segment keeps EVERY layer's transient activations alive at once
@@ -142,6 +148,11 @@ export function createRuntime(device: GPUDevice, pipelines: Record<string, GPUCo
     const alloc = poolRoundFrom > 0 ? (n / poolRoundFrom) * poolRoundTo : n
     let b = pool.buf[bufIdx]
     if (!b || b.size !== alloc * 4) {
+      // A slot changes size when the step's sequence of buffers changes (integer decode turned
+      // off, another attention form): the old buffer is only in work already submitted (each slot
+      // appears once per batch), which keeps it until that work is done, so it is released now
+      // instead of whenever the garbage collector finds it.
+      b?.destroy()
       b = device.createBuffer({ size: alloc * 4, usage: S_ | CS | CD })
       pool.buf[bufIdx] = b
     }
@@ -160,6 +171,7 @@ export function createRuntime(device: GPUDevice, pipelines: Record<string, GPUCo
     }
     let b = pool.buf[bufIdx]
     if (!b || b.size !== bytes) {
+      b?.destroy() // (see actBuf)
       b = device.createBuffer({ size: bytes, usage: S_ | CS | CD })
       pool.buf[bufIdx] = b
     }

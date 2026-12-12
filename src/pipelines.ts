@@ -113,12 +113,15 @@ export const attFlash = (A: { heads: number; kv_heads: number; head_dim: number;
 /** Whether a workgroup of nsg * sg threads is nsg subgroups of consecutive threads, which
  *  attn1_scores_sg assumes when it runs more than one subgroup per workgroup. */
 export async function probeSubgroupSplit(device: GPUDevice, sg: number, nsg: number): Promise<boolean> {
+  const made: GPUBuffer[] = [] // released however the probe ends (up to 0.30.0 a failed map left both buffers to the garbage collector)
   try {
     const module = device.createShaderModule({ code: SHADERS.attn1_sg_probe, label: 'attn1_sg_probe' })
     const pipe = await device.createComputePipelineAsync({ layout: 'auto', compute: { module, entryPoint: 'main', constants: { SG: sg, NSG: nsg } } })
     const n = sg * nsg
     const out = device.createBuffer({ size: n * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC })
+    made.push(out)
     const rd = device.createBuffer({ size: n * 4, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ })
+    made.push(rd)
     const enc = device.createCommandEncoder()
     const pass = enc.beginComputePass()
     pass.setPipeline(pipe)
@@ -130,11 +133,11 @@ export async function probeSubgroupSplit(device: GPUDevice, sg: number, nsg: num
     await rd.mapAsync(GPUMapMode.READ)
     const ok = new Uint32Array(rd.getMappedRange()).every((v) => v === 1)
     rd.unmap()
-    out.destroy()
-    rd.destroy()
     return ok
   } catch {
     return false
+  } finally {
+    for (const b of made) b.destroy()
   }
 }
 /** The compiled name of matmul_pop for a mode and shape. */
@@ -173,7 +176,7 @@ export function planKernels(cfg: KernelCfg) {
   if (dense) specs.push(['rope'])
   if (useSG) {
     specs.push(['rmsnorm_sg', { SG: sgMax }])
-    if (dense) for (const n of ['attention_sg', 'rmsnorm_rope_sg']) specs.push([n, { SG: sgMax }])
+    if (dense) specs.push(['rmsnorm_rope_sg', { SG: sgMax }])
     if (b1) {
       specs.push(['matmul_split_sg', { SG: sgMax }], ['matmul_b1_sg', { SG: sgMax, ROWS: ROWS_MR }], ['matmul_resid_mr_sg', { SG: sgMax, ROWS: ROWS_MR }])
       if (dense) {
@@ -184,19 +187,16 @@ export function planKernels(cfg: KernelCfg) {
   } else {
     if (b1) for (const n of ['matmul_split_wg', 'matmul_resid_wg', 'matmul_b1_wg']) specs.push([n, { WG: WG_NS }])
     specs.push(['rmsnorm_wg', { WG: WG_NS }])
-    if (dense) specs.push(['attention_wg']) // fixed 64-thread workgroup (per-thread acc covers head_dim <= 128)
   }
   if (kv16) {
     // f16-KV variants (compiled only when the device has shader-f16; `enable f16;` fails otherwise)
     specs.push(['copy_kv16'])
-    if (useSG) for (const n of ['attention_sg_kv16', 'rmsnorm_rope_sg_kv16']) specs.push([n, { SG: sgMax }])
-    else specs.push(['attention_wg_kv16'])
+    if (useSG) specs.push(['rmsnorm_rope_sg_kv16', { SG: sgMax }])
   }
   if (kv8) {
     // q8-KV variants (pure core WGSL: pack4x8snorm; no adapter feature needed)
     specs.push(['copy_kv8'])
-    if (dense && useSG) for (const n of ['attention_sg_kv8', 'rmsnorm_rope_sg_kv8']) specs.push([n, { SG: sgMax }])
-    else if (dense) specs.push(['attention_wg_kv8'])
+    if (dense && useSG) specs.push(['rmsnorm_rope_sg_kv8', { SG: sgMax }])
   }
   if (actF16) {
     // f16-activation decode matmuls (shader-f16; subgroup path only) - the input-side f16 variants
@@ -210,12 +210,6 @@ export function planKernels(cfg: KernelCfg) {
   // outside that geometry the wg roll kernel takes over (attention only - everything else
   // keeps the sg path).
   const rollSG = useSG && sgMax <= A.head_dim / 2
-  if (roll) {
-    const rollAtt = kv16 ? 'attention_sg_kv16_roll' : kv8 ? 'attention_sg_kv8_roll' : 'attention_sg_roll'
-    const rollAttWg = kv16 ? 'attention_wg_kv16_roll' : kv8 ? 'attention_wg_kv8_roll' : 'attention_wg_roll'
-    if (rollSG) specs.push([rollAtt, { SG: sgMax }])
-    else specs.push([rollAttWg])
-  }
   // Cache-touching kernel names resolve once by KV storage mode. q8's writers need extra
   // bindings (the block-scale buffers), so its call sites branch instead of renaming.
   const ATT =
@@ -226,6 +220,10 @@ export function planKernels(cfg: KernelCfg) {
     : kv16 ? (useSG ? 'attention_sg_kv16' : 'attention_wg_kv16')
     : kv8 ? (useSG ? 'attention_sg_kv8' : 'attention_wg_kv8')
     : useSG ? 'attention_sg' : 'attention_wg'
+  // The prefill attention of the dense layer (dense.ts): only the kernel of this KV mode and
+  // window (up to 0.30.0 the f32 form was compiled beside the f16 / q8 / rolling one it never ran).
+  // The _wg kernels have a fixed 64-thread workgroup (per-thread acc covers head_dim <= 128).
+  if (dense) specs.push(ATT.includes('_sg') ? [ATT, { SG: sgMax }] : [ATT])
   const ROPE_K = kv16 ? 'rmsnorm_rope_sg_kv16' : 'rmsnorm_rope_sg' // fused-path K write into the cache (f32/f16; q8 branches)
   const COPY_KV = kv16 ? 'copy_kv16' : 'copy' //                      K/V append into the cache (f32/f16; q8 branches)
   if (A.hybrid) {
