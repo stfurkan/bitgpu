@@ -2233,6 +2233,28 @@ await (async () => {
     const r = await chat.send([U('a')])
     check('... and the next call recovers', r.text === 'reply from engine 2')
   }
+  // create() finding no adapter (WebGPUUnavailableError, as Safari's requestAdapter() gives for a
+  // while after its GPU process died): tried again after the backoff, within maxRecoveries; past
+  // them the call gets the loss, not the missing adapter (0.30.2 rejected the call with it at once)
+  {
+    class NoAdapter extends Error { override readonly name = 'WebGPUUnavailableError' }
+    let fails = 0
+    const { chat, engines, recovered } = await setup({ createFails: () => (fails-- > 0 ? new NoAdapter('No suitable WebGPU adapter was found.') : null) })
+    engines[0].killOnCall = true
+    fails = 2
+    const t0 = performance.now()
+    const r = await chat.send([U('a')])
+    const ms = performance.now() - t0
+    check('create() with no adapter yet: tried again after the waits (250 + 500 ms), the call runs on the new engine', r.text === 'reply from engine 2' && recovered.map((x) => x.attempt).join() === '3' && ms >= 700 && ms < 3000, `${recovered.map((x) => x.attempt)} after ${ms.toFixed(0)} ms`)
+    check('... its info is the loss the browser reported', recovered[0]?.info.message === 'engine 1')
+    fails = 0
+    const q = await setup({ maxRecoveries: 2, createFails: () => (fails-- > 0 ? new NoAdapter('No suitable WebGPU adapter was found.') : null) })
+    q.engines[0].killOnCall = true
+    fails = 5
+    let e: unknown = null
+    try { await q.chat.send([U('a')]) } catch (x) { e = x }
+    check('create() with no adapter past maxRecoveries: the call rejects with the DeviceLostError', (e as Error)?.name === 'DeviceLostError' && q.engines.length === 1, `${(e as Error)?.name}: ${(e as Error)?.message}`)
+  }
   // waitForVisible: no engine is created while the page is hidden
   {
     const listeners = new Set<() => void>()

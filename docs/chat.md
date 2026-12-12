@@ -342,7 +342,11 @@ What it guarantees:
   document in a worker, so it does not wait there).
 - **Recoveries in a row** without a call completing between them are capped by
   `maxRecoveries`; the first starts at once, later ones wait 250, 500, 1000 ... ms (at most 4 s).
-  Past the cap the `DeviceLostError` reaches the call and every later one.
+  A `create()` that fails with a `DeviceLostError` (lost again while loading) or a
+  `WebGPUUnavailableError` (no adapter yet: Safari's `requestAdapter()` can give none for a
+  while after its GPU process restarts; up to 0.30.2 that error reached the call at once) is
+  tried again after the next wait. Past the cap the `DeviceLostError` reaches the call and every
+  later one.
 - **Snapshots**: a `ChatSnapshot` saved before the loss is plain data and `restore()`s into the
   new engine. `save()` right after a recovery returns `null` (the new engine holds no
   conversation until a turn runs); a prewarm is not replayed, so call `prewarm()` again if you
