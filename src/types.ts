@@ -32,9 +32,11 @@ export interface ManifestTensor {
    *  table, whose looked-up row is rotated back (`h = D .* H(row)`). */
   hadamard?: 'input' | 'inverse'
   weight?: ManifestRef
-  /** set by the loader, not by manifests: the raw packed region of a container tensor */
+  /** Not read from manifests. Up to 0.30.0 the loader wrote the raw packed region of a container
+   *  tensor here (and replaced `weight`); it now leaves the manifest unchanged. */
   region?: ManifestRef
-  /** set by the loader, not by manifests: the size of the tensor's scale buffer */
+  /** Not read from manifests (up to 0.30.0 the loader wrote the size of the tensor's scale
+   *  buffer here). */
   scales?: ManifestRef
 }
 /** The architecture contract of a manifest. */

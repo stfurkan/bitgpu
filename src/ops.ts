@@ -566,7 +566,7 @@ export function createOps(env: OpsEnv) {
     else if (useSG && M === rt.SMALLM) gemv('matmul_b1_sm', M) // small batch: the weights read once for all M rows
     else run(pass, 'matmul_b1', [['u', M], ['u', lm.N!], ['u', lm.K!], ['u', lm.nb!], ['u', 128], ['f', lm.lo!], ['f', lm.hi!], ['u', 0]], ins, out, M * lm.N!)
   }
-  return { rms, fusedMM, residMM, appendKV, attIns, lmHead, rotate, rotIn, rmsIn, denseMM, regroup, popW, popRow, popMM, snrPair, quantize, floatOf, attn1 }
+  return { rms, fusedMM, residMM, appendKV, attIns, lmHead, rotate, rotIn, rmsIn, denseMM, popW, popRow, popMM, snrPair, quantize, floatOf, attn1 }
 }
 export type Ops = ReturnType<typeof createOps>
 

@@ -103,7 +103,8 @@ export async function fetchStream(url: string, who: string, o: ReadOptions & { n
 
 /** `len` bytes of a file from offset `off`, by an HTTP Range request. A server that ignores the
  *  range (status 200, the whole file) is read only up to the bytes needed and then cancelled, so
- *  the rest of the file is never downloaded. Fewer bytes come back when the file ends first. */
+ *  the rest of the file is never downloaded; so is a 206 that sends more than was asked for.
+ *  Fewer bytes come back when the file ends first. */
 export async function fetchRange(url: string, off: number, len: number, who: string, o: ReadOptions = {}): Promise<ArrayBuffer> {
   if (!Number.isSafeInteger(off) || !Number.isSafeInteger(len) || off < 0 || len < 0) throw new RangeError(`${who}: invalid byte range ${off} + ${len} of ${url}`)
   // Nothing to read: no request (up to 0.30.0 this sent the header "bytes=<off>-<off - 1>",
@@ -113,12 +114,16 @@ export async function fetchRange(url: string, off: number, len: number, who: str
     return new ArrayBuffer(0)
   }
   const res = await fetchOk(url, who, { headers: { Range: `bytes=${off}-${off + len - 1}` }, ...(o.signal ? { signal: o.signal } : {}) })
-  if (res.status === 206) return res.arrayBuffer()
-  // Range ignored: take the first off+len bytes off the stream, then cancel the rest.
+  const partial = res.status === 206
+  if (partial && !res.body) return res.arrayBuffer()
+  // Range ignored (200): take the first off+len bytes off the stream, then cancel the rest. A
+  // 206 body starts at `off` and is read the same way, so one longer than the range asked for
+  // (up to 0.30.0 read whole: a server that sent the rest of the file put all of it in memory)
+  // gives `len` bytes.
   if (!res.body) throw new Error(`${who}: ${url} has no readable body`)
   const reader = res.body.getReader()
   const out = new Uint8Array(len)
-  let seen = 0 // bytes of the FILE consumed so far
+  let seen = partial ? off : 0 // bytes of the FILE consumed so far
   let filled = 0 // bytes of `out` filled so far
   try {
     for (;;) {
@@ -140,5 +145,5 @@ export async function fetchRange(url: string, off: number, len: number, who: str
     reader.cancel().catch(() => {}) // (see fetchBytes)
     throw e
   }
-  return out.buffer.slice(0, filled) as ArrayBuffer
+  return filled === len ? out.buffer : (out.buffer.slice(0, filled) as ArrayBuffer)
 }

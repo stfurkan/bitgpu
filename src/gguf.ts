@@ -91,6 +91,8 @@ function spanChecker(h: Header): (gname: string, len: number, what: string) => v
   }
 }
 const LUT_BYTES = 512 + 1024 // tgt2 + tgt4 at the head of every aux file
+/** Most Hadamard sign entries read from a header (all widths together). */
+const MAX_SIGNS = 1 << 24
 const FIRST_FETCH = 1 << 20 // 1 MiB - covers small headers in one round trip
 
 const LINEAR: Record<string, string> = {
@@ -345,7 +347,7 @@ function buildQwen35Manifest(h: Header, dataFile: string): { manifest: Manifest;
     const signMode = H('sign_mode')
     if (signMode !== 'explicit' && signMode !== 'identity') throw new Error(`bitgpu/gguf: unsupported ${HK}sign_mode '${signMode}'`)
     const blockSize = Number(H('block_size'))
-    if (!(blockSize >= 2) || (blockSize & (blockSize - 1)) !== 0) throw new Error(`bitgpu/gguf: ${HK}block_size ${blockSize} is not a power of two`)
+    if (!Number.isInteger(blockSize) || !(blockSize >= 2) || (blockSize & (blockSize - 1)) !== 0) throw new Error(`bitgpu/gguf: ${HK}block_size ${blockSize} is not a power of two`)
     // The version only says where the LM head lives: 2 = the head IS the rotated embedding
     // table (no output.weight tensor), 1 = a separate output.weight.
     const tiedOutput = meta[HK + 'tied_output'] === true
@@ -354,9 +356,15 @@ function buildQwen35Manifest(h: Header, dataFile: string): { manifest: Manifest;
     const inverse = H('inverse_weight_names') as unknown[]
     if (!Array.isArray(inverse) || inverse.length !== 1 || inverse[0] !== 'token_embd.weight')
       throw new Error(`bitgpu/gguf: ${HK}inverse_weight_names must be exactly ["token_embd.weight"]`)
-    const widths = (H('sign_widths') as unknown[]).map(Number)
+    const sw = H('sign_widths')
+    if (!Array.isArray(sw)) throw new Error(`bitgpu/gguf: ${HK}sign_widths is not an array`)
+    const widths = sw.map(Number)
     const values = signMode === 'identity' ? null : (H('sign_values') as unknown[])
     const total = widths.reduce((a, b) => a + b, 0)
+    // With sign_mode 'identity' nothing in the file bounds the widths, and the vectors are
+    // allocated and filled from them: a hostile width (up to 2^53) hung or ran out of memory here.
+    // Real models need a few tens of thousands of entries.
+    if (!widths.every((w) => Number.isSafeInteger(w) && w > 0) || !(total <= MAX_SIGNS)) throw new Error(`bitgpu/gguf: ${HK}sign_widths [${widths.slice(0, 8)}] are not positive widths totalling at most ${MAX_SIGNS} (not a real model)`)
     if (values && values.length !== total) throw new Error(`bitgpu/gguf: ${HK}sign_values has ${values.length} entries, sign_widths sum to ${total}`)
     if (new Set(widths).size !== widths.length) throw new Error(`bitgpu/gguf: ${HK}sign_widths repeats a width`)
     // One sign vector per input width, consecutive slices of sign_values in sign_widths order.
@@ -550,7 +558,8 @@ export async function fromGguf(url: string, options: FromGgufOptions = {}): Prom
     } catch (e) {
       if (!(e instanceof OutOfData)) throw e
       if (have.byteLength < size) throw new Error(`bitgpu/gguf: ${url} ends inside its own header (truncated file?)`)
-      if (size >= cap) throw new Error(`bitgpu/gguf: header exceeds maxHeaderBytes (${cap}); raise the cap if this is a real model`)
+      // (`!(size < cap)`: a NaN cap stops here too; up to 0.30.0 it asked for ranges of NaN bytes)
+      if (!(size < cap)) throw new Error(`bitgpu/gguf: header exceeds maxHeaderBytes (${cap}); raise the cap if this is a real model`)
       const next = Math.min(size * 2, cap)
       const ext = new Uint8Array(await fetchRange(url, have.byteLength, next - have.byteLength))
       const grown = new Uint8Array(have.byteLength + ext.byteLength)

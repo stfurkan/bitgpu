@@ -11,7 +11,8 @@ npm run typecheck
 npm run test:sampler  # sampler parity vs transformers.js v4.2.0
 npm run test:pld      # prompt-lookup drafter unit checks
 npm run test:chat     # bitgpu/chat: stream logic, orchestration, template/encode parity vs transformers.js
-npm run test:gguf     # bitgpu/gguf: the header parser and the manifests it builds against the committed ones
+npm run test:gguf     # bitgpu/gguf: the header parser and the manifests it builds against the committed ones, and the
+                      # engine's manifest check and weight plan on them (the manifest left unchanged, sizes from 2 GiB)
 npm run test:unpack   # the stream transforms that unpack GGUF weight blocks (Q1_0, Q2_0, PQ2_0, PTQ1_0, BF16)
 npm run test:fetch    # the network reads (src/fetch.ts) against a mocked fetch: load progress phases,
                       # HTTP errors, abort, Range reads, response bodies let go on errors

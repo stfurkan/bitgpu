@@ -14,6 +14,11 @@
 //     (CI has no weights).
 //  3. Behavior - progressive header growth (tiny first fetch forces OutOfData retries),
 //     the Range-ignoring-server fallback, and loud rejects on non-GGUF bytes.
+//  4-5. The hybrid branch on synthetic headers; hostile headers.
+//  6. Hadamard sign widths without bounds, and the engine's manifest check and weight plan
+//     (src/loader.ts) on the committed manifests: the manifest object left unchanged and a
+//     second load from it planned the same, counts and byte ranges that are not whole numbers
+//     refused, sizes from 2 GiB, dense tensors in the aux file, YaRN with equal ramp bounds.
 //
 // Run: npx tsx scripts/verify-gguf.ts
 import { existsSync, readFileSync, readdirSync, openSync, readSync, closeSync, fstatSync } from 'node:fs'
@@ -21,6 +26,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { fromGguf, fromGgufBytes, ggufLuts } from '../src/gguf'
 import { manifestJson, pyFloat } from './manifest-json'
+import type { Manifest } from '../src/types'
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -47,6 +53,23 @@ const fileRange = (path: string) => {
     }
   }
   return { fetchRange, calls }
+}
+
+const errOf = async (f: () => unknown): Promise<unknown> => {
+  try {
+    await f()
+    return null
+  } catch (e) {
+    return e
+  }
+}
+/** A GPUDevice that records the size of every buffer made and the bytes of every write. */
+const mockDevice = (sizes: number[], writes: number[][] = []): GPUDevice => {
+  ;(globalThis as { GPUBufferUsage?: unknown }).GPUBufferUsage ??= { STORAGE: 0x80, COPY_DST: 0x8 }
+  return {
+    createBuffer: (d: { size: number }) => (sizes.push(d.size), { size: d.size }),
+    queue: { writeBuffer: (_b: unknown, _o: number, data: Uint8Array, off = 0, size?: number) => void writes.push([...data.subarray(off, size === undefined ? undefined : off + size)]) },
+  } as unknown as GPUDevice
 }
 
 /** Deep equality with exact number semantics (the manifests are plain JSON values). */
@@ -430,6 +453,100 @@ await (async () => {
     check(`general.alignment ${what} is refused`, /general\.alignment .* is not a positive integer up to 1048576/.test(align(t, v)), align(t, v))
   const alignHdr = (v: number[]): string => outcome(hdr(0n, 1n, [...str('general.alignment'), ...le(4n, 4), ...v]))
   check('parseHeader refuses alignment 0 itself (bitgpu/vision reads headers through it)', /general\.alignment 0/.test(alignHdr(le(0n, 4))) && alignHdr(le(64n, 4)) === 'parsed')
+})()
+
+// ── 6. Hadamard sign widths and the engine's manifest check (src/loader.ts) ──
+console.log('sign widths, manifest check, weight plan...')
+await (async () => {
+  // sign_mode 'identity': nothing in the file bounds the widths, and the vectors are allocated
+  // and filled from them (0.30.0: a negative sum threw a RangeError from the allocation, a huge
+  // one allocated and filled gigabytes)
+  for (const [what, widths] of [['a negative width', [256, 512, -(2 ** 31)]], ['a width of 2^30', [256, 512, 2 ** 30]]] as const) {
+    const t0 = performance.now()
+    const r = rejects({ pack: 142, ab: 0, hadamard: { sign_mode: 'identity', sign_values: null, sign_widths: [...widths] } }, 'are not positive widths totalling at most 16777216')
+    check(`identity sign_widths with ${what}: refused before anything is allocated`, r && performance.now() - t0 < 100, `${(performance.now() - t0).toFixed(1)} ms`)
+  }
+  const L = await import('../src/loader')
+  const man = (dir: string): Manifest => JSON.parse(readFileSync(join(root, 'models', dir, 'manifest.json'), 'utf8'))
+  const auxOf = (dir: string): ArrayBuffer => {
+    const b = readFileSync(join(root, 'models', dir, readdirSync(join(root, 'models', dir)).find((f) => f.endsWith('.aux.bin'))!))
+    return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength) as ArrayBuffer
+  }
+  // the manifest object is left as it was, so a second load from it works (0.30.0 replaced each
+  // packed tensor's weight ref with a buffer size, and the second check refused it)
+  let unchanged = 0, again = 0, n = 0
+  for (const d of readdirSync(join(root, 'models'), { withFileTypes: true }).filter((x) => x.isDirectory()).map((x) => x.name)) {
+    const m = man(d), copy = structuredClone(m), aux = auxOf(d)
+    const first = L.memoryPlan(m, aux)
+    n++
+    if (JSON.stringify(m) === JSON.stringify(copy)) unchanged++
+    try { if (JSON.stringify(L.memoryPlan(m, aux)) === JSON.stringify(first)) again++ } catch { /* counted as failed */ }
+  }
+  check(`checkManifest leaves the ${n} committed manifests unchanged`, unchanged === n && n === 12, `${unchanged} of ${n}`)
+  check('a second load from the same manifest object plans the same buffers', again === n, `${again} of ${n}`)
+  const refused = (what: string, edit: (m: Manifest) => void, re: RegExp, dir = 'bonsai-1.7b-gguf'): void => {
+    const m = man(dir)
+    edit(m)
+    let e = ''
+    try { L.checkManifest(m); L.planWeights(m, false); e = 'accepted' } catch (x) { e = (x as Error).message }
+    check(`refused: ${what}`, re.test(e), e.slice(0, 100))
+  }
+  refused('arch.layers 2.5', (m) => { m.arch.layers = 2.5 }, /arch\.layers 2\.5 is not a positive whole number/)
+  refused('arch.heads 0', (m) => { m.arch.heads = 0 }, /arch\.heads 0/)
+  refused('arch.vocab NaN', (m) => { m.arch.vocab = NaN }, /arch\.vocab NaN/)
+  refused('a packed tensor with N -2048', (m) => { m.tensors['layers.0.attn.o_proj'].N = -2048; m.tensors['layers.0.attn.o_proj'].weight!.len *= -1 }, /needs N\/K/)
+  refused('no lm_head', (m) => { delete (m.tensors as Record<string, unknown>).lm_head }, /missing the tensor 'lm_head'/)
+  refused('a container named after an Object property', (m) => { m.tensors['layers.0.attn.o_proj'].container = 'constructor' }, /unknown container 'constructor'/)
+  check('arch.hidden as a numeric string is still read', (() => { const m = man('bonsai-1.7b-gguf'); (m.arch as unknown as Record<string, unknown>).hidden = '2048'; try { L.checkManifest(m); return true } catch { return false } })())
+  // ranges are checked where they are read: a NaN offset streamed nothing and the load went on
+  {
+    const m = man('bonsai-1.7b-gguf')
+    m.tensors['layers.0.input_layernorm'].weight!.off = NaN
+    L.checkManifest(m)
+    const e = String(await errOf(() => L.createWeightLoader(mockDevice([]), m, L.createAuxReader(auxOf('bonsai-1.7b-gguf')).readRef, L.signTables(m, L.createAuxReader(auxOf('bonsai-1.7b-gguf')).readU8), true)))
+    check('a dense tensor at offset NaN is refused when it is wired', /byte range NaN \+ 8192 in the data file is not two whole numbers/.test(e), e.slice(0, 100))
+  }
+  // sizes from 2 GiB: (x + 3) & ~3 is 32-bit (0.30.0: a buffer of 2 GiB + 256 planned as -2 GiB)
+  {
+    const m = man('bonsai-1.7b-gguf')
+    const N = 8388609 // lm_head of 2^31 + 256 sign bytes (an untied head: its own region)
+    Object.assign(m.tensors.lm_head, { N, weight: { dtype: 'UINT8', src: 'data', off: 1 << 30, len: N * 16 * 18, shape: [N, 288] } })
+    L.checkManifest(m)
+    const plan = L.planWeights(m, false)
+    const sizes: number[] = []
+    L.createWeightLoader(mockDevice(sizes), m, L.createAuxReader(auxOf('bonsai-1.7b-gguf')).readRef, L.signTables(m, L.createAuxReader(auxOf('bonsai-1.7b-gguf')).readU8), false)
+    check('a 2 GiB + 256 byte buffer is planned and created at its size', plan.needBind === 2 ** 31 + 256 && sizes.includes(2 ** 31 + 256) && sizes.every((x) => x > 0), `needBind ${plan.needBind}`)
+    check('pad4 == (x + 3) & ~3 below 2 GiB, and correct above', [0, 1, 2, 3, 4, 5, 1023, 2 ** 31 - 5, 2 ** 31 - 4].every((x) => L.pad4(x) === ((x + 3) & ~3)) && L.pad4(2 ** 31 - 3) === 2 ** 31 && L.pad4(3 * 2 ** 30 + 1) === 3 * 2 ** 30 + 4)
+  }
+  // a dense tensor in the aux file: its own bytes (0.30.0 read a 4-byte type at an unaligned
+  // offset from the start of a copy, and BFLOAT16 not at all)
+  {
+    const m = man('bonsai-1.7b-gguf')
+    const base = auxOf('bonsai-1.7b-gguf')
+    const aux = new Uint8Array(base.byteLength + 64)
+    aux.set(new Uint8Array(base))
+    for (let i = 0; i < 64; i++) aux[base.byteLength + i] = (i * 29 + 5) & 255
+    const at = base.byteLength + 2 // unaligned
+    m.tensors['layers.0.input_layernorm'].weight = { dtype: 'FLOAT', src: 'aux', off: at, len: 16 }
+    m.tensors['layers.0.post_attention_layernorm'].weight = { dtype: 'BFLOAT16', src: 'aux', off: at + 16, len: 8 }
+    L.checkManifest(m)
+    const writes: number[][] = []
+    const dev = mockDevice([], writes)
+    const r = L.createAuxReader(aux.buffer as ArrayBuffer)
+    let e = ''
+    try { L.createWeightLoader(dev, m, r.readRef, L.signTables(m, r.readU8), true) } catch (x) { e = (x as Error).message }
+    const want = [...aux.subarray(at, at + 16)]
+    const wantBf = [...aux.subarray(at + 16, at + 24)].flatMap((v, i) => (i % 2 === 0 ? [0, 0, v] : [v]))
+    check('an f32 tensor at an unaligned aux offset streams its own bytes', !e && writes.some((w) => w.join() === want.join()), e)
+    check('a BFLOAT16 tensor in the aux file is widened like a data-file one', !e && writes.some((w) => w.join() === wantBf.join()), e)
+  }
+  // YaRN with equal ramp bounds (no published model: their bounds are 17/34, 15/30, 20/37)
+  {
+    const A = { head_dim: 128, rope: { rope_theta: 10000, rope_type: 'yarn', factor: 4, original_max_position_embeddings: 1809557 } }
+    const [cos, sin] = L.synthRope(A, 4)
+    const mscale = Math.fround(0.1 * Math.log(4) + 1)
+    check('YaRN with lo === hi: no NaN, the boundary dimension keeps its frequency', !cos.some(Number.isNaN) && !sin.some(Number.isNaN) && cos[64 + 63] === Math.fround(Math.cos(1 / 10000 ** (126 / 128)) * mscale))
+  }
 })()
 
 console.log(failures === 0 ? 'ALL GGUF CHECKS PASSED' : `${failures} GGUF CHECK(S) FAILED`)

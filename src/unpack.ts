@@ -143,7 +143,7 @@ export function widenBf16(push: Push): Push {
   let carry = -1 // the low byte of a value cut by a chunk boundary
   return (b: Uint8Array): void => {
     const n = b.length
-    const out = new Uint8Array((((carry >= 0 ? 1 : 0) + n) >> 1) * 4)
+    const out = new Uint8Array(Math.floor(((carry >= 0 ? 1 : 0) + n) / 2) * 4) // (not `>> 1`: 32-bit)
     let o = 0
     let i = 0
     if (carry >= 0 && n > 0) {

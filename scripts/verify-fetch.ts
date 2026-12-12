@@ -8,8 +8,8 @@
 //     engine's HTML-instead-of-JSON message, and the data stream's.
 //  3. Abort: a signal aborted before the request and one aborted while the body streams.
 //  4. Range reads: a server that honours Range (206), one that ignores it (200: the stream is
-//     read up to the bytes needed and cancelled), a file shorter than the range, and fromGguf's
-//     first request.
+//     read up to the bytes needed and cancelled), a 206 longer than the range (read the same
+//     way), a file shorter than the range, and fromGguf's first request.
 //  5. Bodies let go: an HTTP error's body, an HTML answer's body and a download whose progress
 //     callback threw are cancelled; an empty range makes no request; a range that is not two
 //     whole numbers is refused.
@@ -51,6 +51,8 @@ interface Route {
   type?: string
   /** answer Range requests with 206 */
   ranges?: boolean
+  /** with `ranges`: a 206 that runs from the range's start to the end of the file */
+  overlong?: boolean
   /** send no content-length */
   noLength?: boolean
   /** bytes per body chunk */
@@ -80,7 +82,7 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit): Promis
   let status = r.status ?? 200
   const m = range && r.ranges ? /^bytes=(\d+)-(\d+)$/.exec(range) : null
   if (m) {
-    body = body.subarray(Number(m[1]), Math.min(body.byteLength, Number(m[2]) + 1))
+    body = body.subarray(Number(m[1]), r.overlong ? body.byteLength : Math.min(body.byteLength, Number(m[2]) + 1))
     status = 206
   }
   const headers: Record<string, string> = { 'content-type': r.type ?? 'application/octet-stream' }
@@ -228,6 +230,12 @@ console.log('Range reads')
   check('range past the end: the bytes that exist', same(c, file.subarray(295000)), `${c.byteLength} bytes`)
   const d = new Uint8Array(await fetchRange('https://example.test/r206', 295000, 10000, 'bitgpu/gguf'))
   check('206 past the end: the bytes that exist', same(d, file.subarray(295000)), `${d.byteLength} bytes`)
+  // a 206 longer than the range (to the end of the file): the bytes asked for, the rest not read
+  // (0.30.0 returned the whole answer, read into memory)
+  routes.set('https://example.test/r206long', { body: file, ranges: true, overlong: true, chunk: 10000 })
+  seen.length = 0
+  const f = new Uint8Array(await fetchRange('https://example.test/r206long', 1000, 15000, 'bitgpu/gguf'))
+  check('206 longer than asked: exact bytes, stream cancelled early', same(f, file.subarray(1000, 16000)) && seen[0].cancelled && seen[0].pulled <= 3, `${f.byteLength} bytes, pulled ${seen[0].pulled} of 30 chunks`)
   // fromGguf's first request: the first MiB, as a range (the tiny file parses, then is refused as a model)
   const gg = tinyGguf()
   routes.set('https://example.test/m.gguf', { body: gg, ranges: true })
