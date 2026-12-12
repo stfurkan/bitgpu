@@ -10,6 +10,9 @@
 //  4. Range reads: a server that honours Range (206), one that ignores it (200: the stream is
 //     read up to the bytes needed and cancelled), a file shorter than the range, and fromGguf's
 //     first request.
+//  5. Bodies let go: an HTTP error's body, an HTML answer's body and a download whose progress
+//     callback threw are cancelled; an empty range makes no request; a range that is not two
+//     whole numbers is refused.
 //
 // Run: npx tsx scripts/verify-fetch.ts
 /// <reference lib="dom" />
@@ -22,7 +25,7 @@ import { createChat } from '../src/chat/index'
 import { fromGguf } from '../src/gguf'
 import { loadMmproj } from '../src/vision/mmproj'
 import { openDataStream } from '../src/loader'
-import { fetchBytes, fetchRange, fetchStream } from '../src/fetch'
+import { fetchBytes, fetchJson, fetchRange, fetchStream } from '../src/fetch'
 import type { Engine } from '../src/types'
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
@@ -231,6 +234,36 @@ console.log('Range reads')
   seen.length = 0
   const e = await errOf(fromGguf('https://example.test/m.gguf'))
   check('fromGguf: first request is bytes=0-1048575', seen[0]?.range === 'bytes=0-1048575', `${seen.map((s) => s.range).join(', ')}; then: ${msg(e).slice(0, 70)}`)
+}
+
+// ── 5. bodies let go ──
+console.log('bodies let go')
+{
+  const tick = (): Promise<void> => new Promise((r) => setTimeout(r, 0))
+  routes.set('https://example.test/e500', { status: 500, body: bytes(1 << 20), chunk: 16384 })
+  seen.length = 0
+  const e1 = await errOf(fetchBytes('https://example.test/e500', 'bitgpu'))
+  await tick()
+  check('HTTP error: its body is cancelled', msg(e1) === 'bitgpu: fetch https://example.test/e500 failed: HTTP 500' && seen[0]?.cancelled === true, `cancelled ${seen[0]?.cancelled}, pulled ${seen[0]?.pulled} of 64 chunks`)
+  routes.set('https://example.test/spa2/manifest.json', { body: bytes(1 << 20), type: 'text/html', chunk: 16384 })
+  seen.length = 0
+  const e2 = await errOf(fetchJson('https://example.test/spa2/manifest.json', 'bitgpu', { rejectHtml: true }))
+  await tick()
+  check('HTML instead of JSON: its body is cancelled', msg(e2).includes('returned HTML, not JSON') && seen[0]?.cancelled === true, `cancelled ${seen[0]?.cancelled}`)
+  routes.set('https://example.test/prog', { body: bytes(1 << 20), chunk: 16384 })
+  seen.length = 0
+  const e3 = await errOf(fetchBytes('https://example.test/prog', 'bitgpu', { onProgress: () => { throw new Error('progress callback failed') } }))
+  await tick()
+  check('an onProgress that throws: the error, and the download stops', msg(e3) === 'progress callback failed' && seen[0]?.cancelled === true && seen[0].pulled < 8, `cancelled ${seen[0]?.cancelled}, pulled ${seen[0]?.pulled} of 64 chunks`)
+  seen.length = 0
+  const z = await fetchRange('https://example.test/r206', 1000, 0, 'bitgpu/gguf')
+  check('empty range: no request, no bytes', z.byteLength === 0 && seen.length === 0, `${seen.length} requests (${seen.map((x) => x.range).join(', ')})`)
+  const pre = new AbortController()
+  pre.abort()
+  const e4 = await errOf(fetchRange('https://example.test/r206', 1000, 0, 'bitgpu/gguf', { signal: pre.signal }))
+  check('empty range with an aborted signal: AbortError', e4 instanceof DOMException && e4.name === 'AbortError', msg(e4))
+  for (const [off, len] of [[-1, 10], [0, -5], [Number.NaN, 4], [1.5, 4], [0, 2.5]])
+    check(`range ${off} + ${len} is refused`, (await errOf(fetchRange('https://example.test/r206', off, len, 'bitgpu/gguf'))) instanceof RangeError)
 }
 
 if (failures) {

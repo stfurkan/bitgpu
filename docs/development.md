@@ -14,7 +14,7 @@ npm run test:chat     # bitgpu/chat: stream logic, orchestration, template/encod
 npm run test:gguf     # bitgpu/gguf: the header parser and the manifests it builds against the committed ones
 npm run test:unpack   # the stream transforms that unpack GGUF weight blocks (Q1_0, Q2_0, PQ2_0, PTQ1_0, BF16)
 npm run test:fetch    # the network reads (src/fetch.ts) against a mocked fetch: load progress phases,
-                      # HTTP errors, abort, Range reads
+                      # HTTP errors, abort, Range reads, response bodies let go on errors
 npm run test:models   # bitgpu/models: the preset table, preset() and the helpers, pinned URLs, the GPU figures against
                       # the engine's sizing code, and that the generated file is what its inputs give
 npm run test:webgpu   # checkWebGPU / checkModelFit: the limit rule against the engine's device request, the memory rule,

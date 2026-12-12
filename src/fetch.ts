@@ -30,10 +30,17 @@ export interface ReadOptions {
   signal?: AbortSignal
 }
 
-/** `fetch` with the status checked: anything outside 200-299 throws. */
+// Lets go of a response body that will not be read (its connection is released at once
+// instead of when the garbage collector finds the response).
+const discard = (res: Response): void => void res.body?.cancel().catch(() => {})
+
+/** `fetch` with the status checked: anything outside 200-299 throws (and its body is let go). */
 export async function fetchOk(url: string, who: string, init?: RequestInit): Promise<Response> {
   const res = await fetch(url, init)
-  if (!res.ok) throw new Error(`${who}: fetch ${url} failed: HTTP ${res.status}`)
+  if (!res.ok) {
+    discard(res)
+    throw new Error(`${who}: fetch ${url} failed: HTTP ${res.status}`)
+  }
   return res
 }
 
@@ -43,8 +50,10 @@ const initOf = (o: ReadOptions): RequestInit | undefined => (o.signal ? { signal
  *  single-page-app fallback serving index.html for a file that is not there. */
 export async function fetchJson(url: string, who: string, o: ReadOptions & { rejectHtml?: boolean } = {}): Promise<unknown> {
   const res = await fetchOk(url, who, initOf(o))
-  if (o.rejectHtml && (res.headers.get('content-type') ?? '').includes('text/html'))
+  if (o.rejectHtml && (res.headers.get('content-type') ?? '').includes('text/html')) {
+    discard(res)
     throw new Error(`${who}: ${url} returned HTML, not JSON (a SPA fallback is probably serving index.html for missing model files)`)
+  }
   return res.json()
 }
 
@@ -58,12 +67,19 @@ export async function fetchBytes(url: string, who: string, o: ReadOptions & { on
   const reader = res.body.getReader()
   const chunks: Uint8Array[] = []
   let loaded = 0
-  for (;;) {
-    const { done, value } = await reader.read()
-    if (done) break
-    chunks.push(value)
-    loaded += value.byteLength
-    o.onProgress?.(loaded, total)
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      chunks.push(value)
+      loaded += value.byteLength
+      o.onProgress?.(loaded, total)
+    }
+  } catch (e) {
+    // a read that failed, or an onProgress that threw: stop the download (up to 0.30.0 it went
+    // on in the background, the stream locked to a reader no one read)
+    reader.cancel().catch(() => {})
+    throw e
   }
   const out = new Uint8Array(loaded)
   let p = 0
@@ -89,6 +105,13 @@ export async function fetchStream(url: string, who: string, o: ReadOptions & { n
  *  range (status 200, the whole file) is read only up to the bytes needed and then cancelled, so
  *  the rest of the file is never downloaded. Fewer bytes come back when the file ends first. */
 export async function fetchRange(url: string, off: number, len: number, who: string, o: ReadOptions = {}): Promise<ArrayBuffer> {
+  if (!Number.isSafeInteger(off) || !Number.isSafeInteger(len) || off < 0 || len < 0) throw new RangeError(`${who}: invalid byte range ${off} + ${len} of ${url}`)
+  // Nothing to read: no request (up to 0.30.0 this sent the header "bytes=<off>-<off - 1>",
+  // which is not a valid range; a server answered 416, which threw)
+  if (len === 0) {
+    o.signal?.throwIfAborted()
+    return new ArrayBuffer(0)
+  }
   const res = await fetchOk(url, who, { headers: { Range: `bytes=${off}-${off + len - 1}` }, ...(o.signal ? { signal: o.signal } : {}) })
   if (res.status === 206) return res.arrayBuffer()
   // Range ignored: take the first off+len bytes off the stream, then cancel the rest.
@@ -97,20 +120,25 @@ export async function fetchRange(url: string, off: number, len: number, who: str
   const out = new Uint8Array(len)
   let seen = 0 // bytes of the FILE consumed so far
   let filled = 0 // bytes of `out` filled so far
-  for (;;) {
-    const { done, value } = await reader.read()
-    if (done) break
-    const start = Math.max(off - seen, 0)
-    if (value.byteLength > start) {
-      const take = Math.min(value.byteLength - start, len - filled)
-      out.set(value.subarray(start, start + take), filled)
-      filled += take
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      const start = Math.max(off - seen, 0)
+      if (value.byteLength > start) {
+        const take = Math.min(value.byteLength - start, len - filled)
+        out.set(value.subarray(start, start + take), filled)
+        filled += take
+      }
+      seen += value.byteLength
+      if (filled >= len) {
+        reader.cancel().catch(() => {})
+        break
+      }
     }
-    seen += value.byteLength
-    if (filled >= len) {
-      reader.cancel().catch(() => {})
-      break
-    }
+  } catch (e) {
+    reader.cancel().catch(() => {}) // (see fetchBytes)
+    throw e
   }
   return out.buffer.slice(0, filled) as ArrayBuffer
 }
