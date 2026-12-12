@@ -164,7 +164,13 @@ parameter's VALUE is constrained by its own schema: a `number`/`integer`/`boolea
 `object` parameter is forced to be exactly that (JSON grammar, including integer bounds and
 array item schemas), a string `enum` is forced onto one of its literals, and a plain string is
 free text held to its `minLength` / `maxLength` - the model cannot hand your tool `abc` where a
-number belongs.
+number belongs. A parameter schema without `type` is JSON when it has object or array keywords
+(`properties`, `required`, `additionalProperties`, `items`, `minItems`, `maxItems`) and free
+text otherwise. A `>` cannot stand in a tool or parameter name in this format (it ends the name):
+such a tools list throws when the turn starts. A call is surfaced only once its `</function>` is
+written; the text `<tool_call>` opens a call only as the marker token, never spelled from
+ordinary tokens (such a spelling is refused like any token the grammar does not allow, in both
+formats).
 
 ```ts
 const tools = [{

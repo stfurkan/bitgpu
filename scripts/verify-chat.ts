@@ -18,7 +18,7 @@
 import { readFileSync, existsSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { BONSAI2_SAMPLING, BONSAI_27B_SAMPLING, createChat, ChatTokenizer, ThinkSplitter, ThinkBudget, ToolBodyMachine, ToolBodyMachineXml, ToolCallSplitter, parseToolCall, parseToolCallXml, validateTools, type ChatMessage, type ChatTool } from '../src/chat/index'
+import { BONSAI2_SAMPLING, BONSAI_27B_SAMPLING, createChat, ChatTokenizer, StopScanner, ThinkSplitter, ThinkBudget, ToolBodyMachine, ToolBodyMachineXml, ToolCallSplitter, parseToolCall, parseToolCallXml, validateTools, type ChatMessage, type ChatTool } from '../src/chat/index'
 import { JsonMachine, TokenByteTable, validateJsonSchema, type JsonSchema } from '../src/chat/json'
 import type { Engine, GenerateOptions, GenerateResult } from '../src/types'
 
@@ -2311,6 +2311,276 @@ await (async () => {
     let e: unknown = null
     try { await chat.send([U('a')]) } catch (x) { e = x }
     check('dispose(): releases the parts, later calls reject, a loss after it recovers nothing', engines[0].disposed === 1 && /was disposed/.test((e as Error)?.message ?? '') && engines.length === 1)
+  }
+})()
+
+// ── (S) 0.30.1 audit regressions ───────────────────────────────────────────────────────────
+console.log('\n(S) 0.30.1 audit regressions')
+await (async () => {
+  const { resolveJsonSchema, isNullable } = await import('../src/chat/json')
+  const U = (content: string): ChatMessage => ({ role: 'user', content })
+  const errOf = (f: () => unknown): string => { try { f(); return '' } catch (e) { return `${(e as Error).name}: ${(e as Error).message}` } }
+
+  // empty stop strings and tags (an empty stop matched before the first character: the reply was
+  // empty; empty splitter tags looped forever)
+  {
+    const sc = new StopScanner(['', 'STOP'])
+    const a = sc.push('ab') + sc.push('cST')
+    check("StopScanner ignores '' (other stops still work)", a === 'abc' && !sc.matched && sc.push('OPx') === '' && sc.matched)
+    const s0 = new StopScanner([''])
+    check("StopScanner(['']) stops nothing", s0.push('hello') === 'hello' && !s0.matched && s0.flush() === '')
+    check("ThinkSplitter / ToolCallSplitter refuse an empty tag (no endless loop)", /TypeError: ThinkSplitter/.test(errOf(() => new ThinkSplitter('', ''))) && /TypeError: ThinkSplitter/.test(errOf(() => new ThinkSplitter('<think>', ''))) && /TypeError: ToolCallSplitter/.test(errOf(() => new ToolCallSplitter('', '</tool_call>'))))
+    const { json, config } = miniTokenizer()
+    const tk = new ChatTokenizer(json, config)
+    const engine = mockEngine(tk)
+    const chat = await createChat(engine, { tokenizer: { json, config } })
+    engine.script(['a whole reply', 'next'])
+    const r = await chat.send([U('x')], { stopSequences: [''] })
+    const r2 = await chat.send([U('x'), { role: 'assistant', content: r.text }, U('y')])
+    check("chat: stopSequences [''] leaves the reply whole and the cache kept", r.text === 'a whole reply' && r.finishReason === 'stop' && r2.reusedCache, JSON.stringify(r.text))
+  }
+
+  // DecoderStream: a decoder that rewrites text across tokens (here Fuse then Replace 'xy' -> '')
+  // can shorten the decoded text; the stream must not move back and emit the regrown text twice
+  {
+    const json = { version: '1.0', truncation: null, padding: null, added_tokens: [{ id: 4, content: '<eos>', single_word: false, lstrip: false, rstrip: false, normalized: false, special: true }], normalizer: null, pre_tokenizer: null, post_processor: null,
+      decoder: { type: 'Sequence', decoders: [{ type: 'Fuse' }, { type: 'Replace', pattern: { String: 'xy' }, content: '' }] },
+      model: { type: 'BPE', dropout: null, unk_token: null, continuing_subword_prefix: null, end_of_word_suffix: null, fuse_unk: false, byte_fallback: false, vocab: { a: 0, x: 1, y: 2, b: 3 }, merges: [] } }
+    const tk = new ChatTokenizer(json, { eos_token: '<eos>' })
+    const st = tk.createDecoderStream(true)
+    let s = ''
+    for (const id of [0, 1, 2, 1]) s += st.push(id)
+    s += st.flush()
+    check('DecoderStream never moves back when the decoded text shrinks (no text emitted twice)', tk.decode([0, 1, 2]) === 'a' && s === 'ax' && s === tk.decode([0, 1, 2, 1]), JSON.stringify(s))
+  }
+
+  // parseToolCallXml: one linear pass instead of the regexes
+  {
+    const T: ChatTool[] = [
+      { type: 'function', function: { name: 'f', parameters: { type: 'object', properties: { s: { type: 'string' }, n: { type: 'integer' }, b: { type: 'boolean' }, ns: { type: ['string', 'null'] }, arr: { type: 'array', items: { type: 'integer' } }, obj: { type: 'object' } } } } },
+      { type: 'function', function: { name: 'g', parameters: { type: 'object', required: ['q'], additionalProperties: false, properties: { q: { type: 'string' } } } } },
+      { type: 'function', function: { name: 'h' } },
+    ]
+    // the parser of 0.30.0 (its two regexes and its coercion), and where its last parameter ended
+    const fail = (raw: string) => ({ name: '', arguments: {}, raw })
+    const oldParse = (raw: string): { call: { name: string; arguments: Record<string, unknown>; raw: string }; end: number } => {
+      const fn = /<function=([^>]*)>/.exec(raw)
+      if (!fn) return { call: fail(raw), end: -1 }
+      const found = T.find((t) => t.function.name === fn[1])
+      if (!found) return { call: fail(raw), end: -1 }
+      const schema = found.function.parameters && resolveJsonSchema(found.function.parameters)
+      const props = schema?.properties ?? {}
+      const args: Record<string, unknown> = {}
+      const re = /<parameter=([^>]*)>([\s\S]*?)<\/parameter>/g
+      let end = 0
+      for (let m = re.exec(raw); m !== null; m = re.exec(raw)) {
+        end = re.lastIndex
+        const key = m[1]
+        const valText = m[2].replace(/^\n/, '').replace(/\n$/, '')
+        const ps = Object.hasOwn(props, key) ? (props[key] as JsonSchema) : undefined
+        if (isNullable(ps) && valText === 'null') { Object.defineProperty(args, key, { value: null, enumerable: true, writable: true, configurable: true }); continue }
+        if (ps?.oneOf !== undefined || (ps?.type !== undefined && ps.type !== 'string')) {
+          try { Object.defineProperty(args, key, { value: JSON.parse(valText), enumerable: true, writable: true, configurable: true }) } catch { return { call: fail(raw), end } }
+        } else Object.defineProperty(args, key, { value: valText, enumerable: true, writable: true, configurable: true })
+      }
+      if (schema) {
+        for (const req of schema.required ?? []) if (!Object.hasOwn(args, req)) return { call: fail(raw), end }
+        if (schema.additionalProperties === false) for (const k of Object.keys(args)) if (!Object.hasOwn(props, k)) return { call: fail(raw), end }
+      }
+      return { call: { name: fn[1], arguments: args, raw }, end }
+    }
+    const same = (a: object, b: object): boolean => JSON.stringify(a) === JSON.stringify(b)
+    let seed = 7
+    const rnd = (n: number): number => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed % n }
+    const pick = <X>(xs: readonly X[]): X => xs[rnd(xs.length)]
+    // well-formed calls: every one parses exactly as before
+    const str = (): string => Array.from({ length: rnd(12) }, () => pick(['a', 'b', ' ', '\n', '<', '>', '/', '=', 'é', '"', '{', 'parameter', 'function'])).join('')
+    const values: Record<string, () => string> = { s: str, n: () => String(rnd(2000) - 1000), b: () => pick(['true', 'false']), ns: () => (rnd(3) ? str() : 'null'), arr: () => JSON.stringify(Array.from({ length: rnd(4) }, () => rnd(9))), obj: () => JSON.stringify({ k: str() }), q: str, zz: str }
+    let wrong: string[] = []
+    let n = 0
+    for (let i = 0; i < 3000; i++) {
+      const name = pick(['f', 'g', 'h', 'nope'])
+      const keys = name === 'g' ? (rnd(4) ? ['q'] : ['q', 'zz']) : Object.keys(values).filter(() => rnd(2))
+      const body = keys.map((k) => `<parameter=${k}>\n${values[k]()}\n</parameter>\n`).join('')
+      const raw = `${pick(['', '\n', ' '])}<function=${name}>\n${body}</function>${pick(['', '\n'])}`
+      if (raw.split('</parameter>').length - 1 !== keys.length) continue // a value spelled the closer: not well-formed
+      n++
+      const a = parseToolCallXml(raw, T), b = oldParse(raw).call
+      if (!same(a, b)) wrong.push(`${JSON.stringify(raw)}: ${JSON.stringify(a)} vs ${JSON.stringify(b)}`)
+    }
+    check(`parseToolCallXml: ${n} generated well-formed calls parse exactly as with the 0.30.0 regexes`, wrong.length === 0 && n > 2500, wrong.slice(0, 2).join(' | '))
+    // any text: the same as before where the call is closed, a failed parse where it is not
+    wrong = []
+    const frags = ['<function=', '<function=f>', '<function=g>', '<parameter=', '<parameter=s>', '<parameter=n>', '<parameter=q>', '>', '</parameter>', '</function>', 'a', '\n', '1', '"x"', '<', '/', 'null', '[1]',
+      '<parameter=s>\nhi\n</parameter>\n', '<parameter=n>\n5\n</parameter>\n', '<parameter=q>\nq\n</parameter>\n', '<parameter=ns>\nnull\n</parameter>\n', '<parameter=b>\nyes\n</parameter>\n']
+    let closedN = 0
+    for (let i = 0; i < 20000; i++) {
+      const raw = pick(['', '<function=f>\n', '<function=g>\n', '<function=h>']) + Array.from({ length: 1 + rnd(10) }, () => pick(frags)).join('') + pick(['', '</function>'])
+      const o = oldParse(raw)
+      const rest = o.end >= 0 ? raw.slice(o.end) : ''
+      const closed = o.end >= 0 && rest.includes('</function>') && !rest.includes('<parameter=')
+      if (closed) closedN++
+      const want = closed ? o.call : fail(raw)
+      const got = parseToolCallXml(raw, T)
+      if (!same(got, want)) wrong.push(`${JSON.stringify(raw)}: ${JSON.stringify(got)} vs ${JSON.stringify(want)}`)
+    }
+    check(`parseToolCallXml on 20000 random texts: as before when the call is closed (${closedN}), name '' otherwise`, wrong.length === 0, wrong.slice(0, 2).join(' | '))
+    // texts that made the regexes quadratic (0.30.0 on this machine: 15.3 s, 2.5 s, 16.5 s)
+    const big = ['<function='.repeat(32000), '<function=f>' + '<parameter=a>'.repeat(32000), '<function=f>' + '<parameter='.repeat(32000)]
+    const t0 = performance.now()
+    const outs = big.map((r) => parseToolCallXml(r, T).name)
+    const ms = performance.now() - t0
+    check('parseToolCallXml reads 320-420 KB texts of unclosed openers in linear time', outs.every((x) => x === '') && ms < 250, `${ms.toFixed(1)} ms for 3 texts`)
+    // a call cut short is never a call
+    const full = '<function=f>\n<parameter=n>\n5\n</parameter>\n<parameter=s>\nhi\n</parameter>\n</function>\n'
+    const cutOk = Array.from({ length: full.length }, (_, k) => full.slice(0, k)).filter((p) => !p.includes('</function>')).every((p) => parseToolCallXml(p, T).name === '')
+    check('every prefix of a call without its </function> parses to name \'\' (0.30.0 surfaced one with the parameters so far)', cutOk && oldParse(full.slice(0, full.indexOf('</function>'))).call.name === 'f' && parseToolCallXml(full, T).name === 'f')
+    check("an unclosed <parameter= before </function> is not a call", parseToolCallXml('<function=f>\n<parameter=n>\n5\n</parameter>\n<parameter=s>\nx</function>', T).name === '' && oldParse('<function=f>\n<parameter=n>\n5\n</parameter>\n<parameter=s>\nx</function>').call.name === 'f')
+  }
+})()
+
+// (S2) XML tool grammar: truncated calls, empty strings, '>' in names, untyped container
+// parameters, '<tool_call>' spelled from ordinary tokens
+await (async () => {
+  const { makeToolFilter } = await import('../src/chat/tools')
+  const U = (content: string): ChatMessage => ({ role: 'user', content })
+  const enc = new TextEncoder()
+  const bo = ToolBodyMachine.bytesOf
+  const errOf = async (f: () => Promise<unknown>): Promise<string> => { try { await f(); return '' } catch (e) { return (e as Error).message } }
+  const { json, config } = miniTokenizer(QWEN35_XML_TEMPLATE)
+  const tk = new ChatTokenizer(json, config)
+  const id = (ch: string): number => tk.encode(ch, false)[0]
+  const OPEN = tk.tokenToId('<tool_call>') as number, CLOSE = tk.tokenToId('</tool_call>') as number
+  // a candidate-driven engine: each step offers ranked candidates, the first permitted is taken
+  const cand = (steps: number[][]): Engine => ({
+    async generate(_ids: number[], o: GenerateOptions = {}): Promise<GenerateResult> {
+      const tokens: number[] = []
+      for (const step of steps) {
+        if (tokens.length >= (o.maxTokens ?? 512)) break
+        const perm = o.candidateFilter ? o.candidateFilter(Uint32Array.from(step), new Float32Array(step.length)) : step
+        const chosen = step.find((b) => perm.includes(b))
+        if (chosen === undefined) throw new Error('no permitted token')
+        if (o.stopTokens?.includes(chosen)) break
+        tokens.push(chosen)
+        o.onToken?.(chosen)
+      }
+      return { tokens, prefillMs: 1, decodeMs: 1, tokensPerSecond: 1, timing: { recordMs: 0, gpuMs: 0, readbackMs: 0 } }
+    },
+    async prefill() { return { prefillMs: 1 } },
+    resetCache() {},
+  }) as never
+  const chars = (s: string): number[][] => [...s].map((c) => [id(c)])
+
+  // a call cut by maxTokens after its last parameter, before </function>: not a call
+  {
+    const T: ChatTool[] = [{ type: 'function', function: { name: 'get', parameters: { type: 'object', properties: { q: { type: 'string' } } } } }]
+    const body = '\n<function=get>\n<parameter=q>\nParis\n</parameter>\n</function>\n'
+    const steps = [[OPEN], ...chars(body), [CLOSE], [tk.eosTokenId]]
+    const cutAt = 1 + body.indexOf('</function>')
+    let fired = 0
+    const r = await (await createChat(cand(steps), { tokenizer: { json, config } })).send([U('x')], { tools: T, maxTokens: cutAt, onToolCall: () => fired++ })
+    check('xml: a call cut before </function> has name \'\', fires no onToolCall, finishReason length', r.finishReason === 'length' && r.toolCalls.length === 1 && r.toolCalls[0].name === '' && fired === 0, JSON.stringify(r.toolCalls))
+    let fired2 = 0
+    const r2 = await (await createChat(cand(steps), { tokenizer: { json, config } })).send([U('x')], { tools: T, onToolCall: () => fired2++ })
+    check('xml: ... the whole call still parses and fires', r2.toolCalls[0]?.name === 'get' && r2.toolCalls[0].arguments.q === 'Paris' && fired2 === 1 && r2.finishReason === 'tool_calls')
+  }
+
+  // { type: 'string', maxLength: 0 }: the forced scaffold newline is accepted as the closer's
+  // start (0.30.0 forced '\n', the machine refused it, and the turn wrote '\n' until maxTokens)
+  {
+    const T: ChatTool[] = [{ type: 'function', function: { name: 'f', parameters: { type: 'object', required: ['e'], properties: { e: { type: 'string', maxLength: 0 } } } } }]
+    const props = new Map([[bo('f'), { keys: [bo('e')], required: [bo('e')], schemas: new Map([[bo('e'), T[0].function.parameters!.properties!.e as JsonSchema]]) }]])
+    const m = new ToolBodyMachineXml([bo('f')], props)
+    const head = m.feed(enc.encode('\n<function=f>\n<parameter=e>\n'))
+    const forced = m.forcedNext()
+    const took = m.feed(Uint8Array.of(forced))
+    const rest = m.feed(enc.encode('</parameter>\n</function>'))
+    check('maxLength 0: the forced byte is taken and the value closes empty', head && forced === 0x0a && took && rest && m.complete && !m.clone().feed(enc.encode('x')))
+    const m2 = new ToolBodyMachineXml([bo('f')], props)
+    m2.feed(enc.encode('\n<function=f>\n<parameter=e>\n\n'))
+    check('maxLength 0: no character may follow the newline but the closer', !m2.clone().feed(enc.encode('a')) && !m2.clone().feed(enc.encode('\n')) && m2.clone().feed(enc.encode('</parameter>')))
+    // end to end: inside the value the "model" ranks another newline first, else the canonical text
+    const NL = id('\n')
+    const target = '\n<function=f>\n<parameter=e>\n\n</parameter>\n</function>\n'
+    const nlEngine: Engine = {
+      async generate(_ids: number[], o: GenerateOptions = {}): Promise<GenerateResult> {
+        const tokens: number[] = []
+        let text = ''
+        let state = 0 // 0 before the call, 1 in the body, 2 after
+        while (tokens.length < (o.maxTokens ?? 512)) {
+          const inValue = text.startsWith(target.slice(0, target.indexOf('<parameter=e>\n') + 14))
+          const next = state === 0 ? [OPEN] : state === 2 ? [tk.eosTokenId] : text === target ? [CLOSE] : target.startsWith(text) ? (inValue ? [NL, id(target[text.length])] : [id(target[text.length])]) : [NL]
+          const perm = o.candidateFilter!(Uint32Array.from(next), new Float32Array(next.length))
+          const chosen = next.find((b) => perm.includes(b))
+          if (chosen === undefined) throw new Error('no permitted token')
+          if (o.stopTokens?.includes(chosen)) break
+          tokens.push(chosen)
+          o.onToken?.(chosen)
+          if (chosen === OPEN) state = 1
+          else if (chosen === CLOSE) state = 2
+          else text += tk.decode([chosen], false)
+        }
+        return { tokens, prefillMs: 1, decodeMs: 1, tokensPerSecond: 1, timing: { recordMs: 0, gpuMs: 0, readbackMs: 0 } }
+      },
+      async prefill() { return { prefillMs: 1 } },
+      resetCache() {},
+    } as never
+    const r = await (await createChat(nlEngine, { tokenizer: { json, config } })).send([U('x')], { tools: T, toolChoice: { name: 'f' }, maxTokens: 200 })
+    check('maxLength 0 end to end: the call completes with an empty string (0.30.0: newlines until maxTokens)', r.finishReason === 'tool_calls' && r.toolCalls.length === 1 && r.toolCalls[0].name === 'f' && r.toolCalls[0].arguments.e === '' && r.tokens.length < 60, `${r.tokens.length} tokens, ${r.finishReason}, ${JSON.stringify(r.toolCalls[0]?.arguments)}`)
+  }
+
+  // '>' in a tool or parameter name cannot be written in the XML protocol (it ends the name): in
+  // 0.30.0 the grammar accepted no byte after '<function=a' for a tool 'a>b' (nor after
+  // '<parameter=k' for a key 'k>v'), so a turn that opened such a call threw 'no token permitted'
+  {
+    const engine = cand([[OPEN]])
+    const chat = await createChat(engine, { tokenizer: { json, config } })
+    const e1 = await errOf(() => chat.send([U('x')], { tools: [{ type: 'function', function: { name: 'a>b' } }], toolChoice: { name: 'a>b' } }))
+    const e2 = await errOf(() => chat.send([U('x')], { tools: [{ type: 'function', function: { name: 'f', parameters: { type: 'object', properties: { 'k>v': { type: 'string' } } } } }] }))
+    check("xml: '>' in a tool name or a parameter name is refused up front", /tool name "a>b" contains '>'/.test(e1) && /parameter name "k>v" of tool 'f' contains '>'/.test(e2), `${e1} | ${e2}`)
+    const { json: jj, config: jc } = miniTokenizer()
+    const jtk = new ChatTokenizer(jj, jc)
+    const je = mockEngine(jtk)
+    je.script([`<tool_call>\n{"name": "a>b", "arguments": {}}\n</tool_call>`])
+    const r = await (await createChat(je, { tokenizer: { json: jj, config: jc } })).send([U('x')], { tools: [{ type: 'function', function: { name: 'a>b' } }] })
+    check("json protocol: a '>' in a tool name still works", r.toolCalls[0]?.name === 'a>b')
+  }
+
+  // a parameter schema without `type` but with object / array keywords is JSON, in the grammar
+  // and in the parse (0.30.0 took free text and returned it as a string)
+  {
+    const T: ChatTool[] = [{ type: 'function', function: { name: 'f', parameters: { type: 'object', required: ['o', 'a'], properties: { o: { properties: { x: { type: 'integer' } }, required: ['x'] }, a: { items: { type: 'integer' } }, any: { description: 'anything' } } } } }]
+    const p = parseToolCallXml('<function=f>\n<parameter=o>\n{"x": 3}\n</parameter>\n<parameter=a>\n[1, 2]\n</parameter>\n<parameter=any>\nfree text\n</parameter>\n</function>', T)
+    check('untyped object / array parameters parse as JSON; a schema with no such keyword stays raw text', p.name === 'f' && JSON.stringify(p.arguments) === '{"o":{"x":3},"a":[1,2],"any":"free text"}', JSON.stringify(p.arguments))
+    check('... and text that is not JSON is not a call', parseToolCallXml('<function=f>\n<parameter=o>\nhello\n</parameter>\n<parameter=a>\n[1]\n</parameter>\n</function>', T).name === '')
+    const props = new Map([[bo('f'), { keys: ['o', 'a', 'any'], required: ['o', 'a'], schemas: new Map(Object.entries(T[0].function.parameters!.properties!).map(([k, v]) => [k, v as JsonSchema])) }]])
+    const m = new ToolBodyMachineXml([bo('f')], props)
+    m.feed(enc.encode('<function=f>\n<parameter=o>\n'))
+    check('the grammar holds an untyped object parameter to its schema', !m.clone().feed(enc.encode('h')) && m.clone().feed(enc.encode('{"x": 1}')) && !m.clone().feed(enc.encode('{"x": "s"')))
+  }
+
+  // '<tool_call>' spelled from ordinary tokens would open a block the grammar and maxToolCalls
+  // never see: the filter refuses the token that completes that text
+  {
+    const T: ChatTool[] = [{ type: 'function', function: { name: 'ping' } }]
+    const real = [[OPEN], ...chars('\n<function=ping>\n</function>\n'), [CLOSE]]
+    const spelled = [...chars('<tool_call'), [id('>'), id('!')], ...chars('\n<function=ping>\n</function>\n'), [CLOSE, id('.')], [tk.eosTokenId]]
+    const r = await (await createChat(cand([...real, ...spelled]), { tokenizer: { json, config } })).send([U('x')], { tools: T, maxToolCalls: 1 })
+    check("a '<tool_call>' spelled from byte tokens cannot open a call (maxToolCalls 1 holds)", r.toolCalls.length === 1 && r.text.startsWith('<tool_call!') && !r.text.includes('<tool_call>'), JSON.stringify([r.text.slice(0, 40), r.toolCalls.length]))
+    const r2 = await (await createChat(cand([...chars('Hi '), ...real, [tk.eosTokenId]]), { tokenizer: { json, config } })).send([U('x')], { tools: T })
+    check('... a call through the marker token still works, and text with > elsewhere is untouched', r2.toolCalls.length === 1 && r2.text === 'Hi ')
+    const r3 = await (await createChat(cand([...chars('a <b> <tool_cal> x>y'), [tk.eosTokenId]]), { tokenizer: { json, config } })).send([U('x')], { tools: T })
+    check('... near misses are left alone', r3.text === 'a <b> <tool_cal> x>y', JSON.stringify(r3.text))
+    // the real vocabulary: '<', 'tool', '_call', '>' are ordinary tokens that decode to the tag
+    const dir = ['examples/model-1.7b-gguf', 'examples/model-t2-2b-gguf'].map((d) => join(root, d)).find((d) => existsSync(join(d, 'tokenizer.json')))
+    if (dir) {
+      const rj = JSON.parse(readFileSync(join(dir, 'tokenizer.json'), 'utf8')), rc = JSON.parse(readFileSync(join(dir, 'tokenizer_config.json'), 'utf8'))
+      const rtk = new ChatTokenizer(rj, rc)
+      const pieces = ['<', 'tool', '_call', '>'].flatMap((p) => rtk.encode(p))
+      const f = makeToolFilter(new TokenByteTable(rtk), { tools: T, ids: { open: rtk.tokenToId('<tool_call>')!, close: rtk.tokenToId('</tool_call>')!, eos: rtk.eosTokenId }, forced: null, format: 'json' })
+      for (const t of pieces.slice(0, -1)) f.advance(t)
+      check(`real vocabulary (${dir.split('/').pop()}): ${JSON.stringify(pieces)} decode to '<tool_call>' and the last one is refused after the others`, pieces.length === 4 && rtk.decode(pieces) === '<tool_call>' && !f.filter([pieces[3]]).includes(pieces[3]) && f.filter([rtk.tokenToId('<tool_call>')!]).length === 1)
+    } else console.log('  [skip] no staged real tokenizer')
   }
 })()
 

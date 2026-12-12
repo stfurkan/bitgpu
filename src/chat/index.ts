@@ -106,7 +106,7 @@ export interface ChatSendOptions {
   /** Stop STRINGS: generation ends when the visible reply contains one (matched across token
    *  boundaries); the stop text and anything after it is never emitted, and `finishReason` is
    *  'stop'. A stop-sequence turn drops the KV cache afterwards (the cache holds a short token
-   *  overrun past the cut). */
+   *  overrun past the cut). Empty strings are ignored. */
   stopSequences?: string[]
   /** Called when the prompt alone exceeds the engine's KV window (maxSeqLen). Return a trimmed
    *  message list to retry ONCE with (a clean full prefill), or null to rethrow the error. Pair
@@ -653,7 +653,8 @@ export async function createChat(engine: Engine, options: ChatOptions): Promise<
     // Stop sequences scan the VISIBLE channel; on a match the engine is aborted via an internal
     // signal (a few overrun tokens may generate before the per-step abort check lands - the text
     // is cut exactly, and the cache is dropped afterwards so the overrun can never be reused).
-    const stops = o.stopSequences?.length ? new StopScanner(o.stopSequences) : null
+    const stopList = o.stopSequences?.filter((st) => st !== '') ?? [] // an empty stop string would match at once: ignored
+    const stops = stopList.length ? new StopScanner(stopList) : null
     const stopCtl = stops ? new AbortController() : null
     const signal = stopCtl ? (o.signal ? AbortSignal.any([o.signal, stopCtl.signal]) : stopCtl.signal) : o.signal
     let text = ''

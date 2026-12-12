@@ -27,6 +27,9 @@ export class ThinkSplitter {
      *  (e.g. Qwen3.5 thinking mode), so the opening tag is in the prompt, not the generated stream. */
     startInside = false,
   ) {
+    // an empty tag matches at every position: the split would loop forever (both empty) or route
+    // text at random
+    if (!open || !close) throw new TypeError('ThinkSplitter: the open and close tags must be non-empty strings')
     this.inside = startInside
   }
 
@@ -74,11 +77,15 @@ export class ThinkSplitter {
 
 /** Stream-safe stop-sequence scanner: emits visible text up to (excluding) the earliest match of
  *  any stop string, holding back chunk-edge suffixes that could begin one (stops can straddle
- *  token boundaries). Once matched, everything further is swallowed. */
+ *  token boundaries). Once matched, everything further is swallowed. Empty stop strings are
+ *  ignored (an empty string would match before the first character). */
 export class StopScanner {
   matched = false
   private hold = ''
-  constructor(private readonly stops: readonly string[]) {}
+  private readonly stops: readonly string[]
+  constructor(stops: readonly string[]) {
+    this.stops = stops.filter((st) => st !== '')
+  }
 
   push(text: string): string {
     if (this.matched) return ''

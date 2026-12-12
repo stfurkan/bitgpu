@@ -150,14 +150,16 @@ export class ChatTokenizer {
         let safe = text.length
         while (safe > emitted && text.charCodeAt(safe - 1) === 0xfffd) safe-- // hold back an incomplete trailing char
         const out = text.slice(emitted, safe)
-        emitted = safe
+        // Never back: a decoder that rewrites text across tokens can shorten the decoded text,
+        // and moving `emitted` back would emit the regrown part a second time.
+        emitted = Math.max(emitted, safe)
         return out
       },
       flush: (): string => {
         if (ids.length === 0) return '' // an aborted turn can flush before its first token
         const text = decodeAll()
         const out = text.slice(emitted)
-        emitted = text.length
+        emitted = Math.max(emitted, text.length)
         return out
       },
     }

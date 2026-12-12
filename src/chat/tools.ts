@@ -220,6 +220,13 @@ const X_FCLOSE = utf8.encode('</function>')
 const X_PCLOSE = utf8.encode('</parameter>')
 const X_NLPCLOSE = utf8.encode('\n</parameter>') // a raw value's canonical ending: the scaffold newline, then the closer
 const NULL_TEXT = utf8.encode('null')
+/** Whether an XML parameter's value is JSON text (else raw text): a type other than string, a
+ *  union, or - type omitted - the keywords of an object or array (`properties`, `items`, ...),
+ *  whose values only JSON can carry. The machine (value grammar) and parseToolCallXml (coercion)
+ *  both decide by this. */
+const XML_CONTAINER_KEYS = ['properties', 'required', 'additionalProperties', 'items', 'minItems', 'maxItems'] as const
+const xmlJsonValued = (sch: JsonSchema | undefined): boolean =>
+  !!sch && (sch.oneOf !== undefined || (sch.type !== undefined ? sch.type !== 'string' : XML_CONTAINER_KEYS.some((k) => sch[k] !== undefined)))
 /** Length of the longest suffix of `buf` that is a prefix of `lit`. */
 const suffixPrefix = (buf: readonly number[], lit: Uint8Array): number => {
   for (let k = Math.min(buf.length, lit.length); k > 0; k--) {
@@ -398,8 +405,7 @@ export class ToolBodyMachineXml implements ToolBody {
           // (a nullable parameter: json mode reads the literal null itself; enum and raw mode
           // take the text `null` as null, see parseToolCallXml)
           const sch = this.props.get(this.name)?.schemas?.get(this.keyBuf)
-          const t = sch?.type
-          if (sch && (sch.oneOf !== undefined || (t !== undefined && t !== 'string'))) {
+          if (xmlJsonValued(sch)) {
             this.valMode = 'json'; this.valJson = new JsonMachine(sch)
           } else if (sch?.enum?.length) {
             this.valMode = 'enum'; this.valBuf = ''; this.valEnum = (sch.enum as string[]).map(ToolBodyMachine.bytesOf)
@@ -429,7 +435,9 @@ export class ToolBodyMachineXml implements ToolBody {
         // the near-tie logit flip would otherwise land on '\n\n' - legal text, but off-canonical
         // token-wise, and the model degenerates from there. Values may contain newlines later.
         if (!this.valStarted) {
-          if (b === 0x0a) return false
+          // (a string held to maxLength 0 is empty: its only form is the closer on its own line,
+          // '\n</parameter>', as the template writes an empty value)
+          if (b === 0x0a && !(this.valMode === 'raw' && this.valMax === 0)) return false
           this.valStarted = true
         }
         if (this.valMode === 'json') {
@@ -541,14 +549,18 @@ export function makeToolFilter(table: TokenByteTable, prep: PreparedTools, start
     }),
   )
   if (prep.format === 'xml')
-    for (const t of tools)
+    for (const t of tools) {
+      // '>' ends a name or key in the XML protocol: such a tool or parameter could never be written
+      if (t.function.name.includes('>')) throw new Error(`bitgpu/chat: tool name ${JSON.stringify(t.function.name)} contains '>', which the XML tool protocol cannot represent (it ends the name)`)
       for (const [k, s] of Object.entries(t.function.parameters?.properties ?? {})) {
+        if (k.includes('>')) throw new Error(`bitgpu/chat: parameter name ${JSON.stringify(k)} of tool '${t.function.name}' contains '>', which the XML tool protocol cannot represent (it ends the key)`)
         const sch = s as JsonSchema
         if (sch.enum?.some((v) => v === ''))
           throw new Error(`bitgpu/chat: enum on parameter '${t.function.name}.${k}' contains an empty string, which the XML tool protocol cannot represent (the value scaffold newline would be ambiguous)`)
         if (isNullable(sch) && sch.enum?.includes('null'))
           throw new Error(`bitgpu/chat: the nullable enum on parameter '${t.function.name}.${k}' lists the string 'null', which the XML tool protocol cannot tell from null`)
       }
+    }
   const newBody = (): ToolBody => (prep.format === 'xml' ? new ToolBodyMachineXml(cands, props) : new ToolBodyMachine(cands, schemas))
   // The token-level grammar gates the close-marker TOKEN, but ToolCallSplitter closes blocks on
   // the decoded TEXT - so a value spelling out '</tool_call>' byte-by-byte would truncate the
@@ -556,6 +568,12 @@ export function makeToolFilter(table: TokenByteTable, prep: PreparedTools, start
   // the body text contain the marker (values always have alternative spellings, no dead ends).
   const CLOSE_TEXT = ToolBodyMachine.bytesOf('</tool_call>')
   let bodyTail = ''
+  // The same between calls: ToolCallSplitter opens a block on the TEXT '<tool_call>', which
+  // ordinary tokens can spell too ('<', 'tool', '_call', '>' in the Qwen vocabularies). Such a
+  // block would bypass the body grammar and maxToolCalls, so a token that completes that text is
+  // refused; a call opens only through the marker token. (Only a token holding '>' can complete it.)
+  const OPEN_TEXT = ToolBodyMachine.bytesOf('<tool_call>')
+  let textTail = ''
   const enum S {
     TEXT, // auto mode outside a call: everything permitted
     OPEN, // forced mode start: only <tool_call>
@@ -571,9 +589,17 @@ export function makeToolFilter(table: TokenByteTable, prep: PreparedTools, start
     filter: (candidates: Uint32Array | number[]): number[] => {
       if (inThink) return Array.from(candidates, Number)
       if (state === S.TEXT) {
-        if (opened < limit) return Array.from(candidates, Number)
         const out: number[] = []
-        for (const id of candidates) if (Number(id) !== ids.open) out.push(Number(id))
+        for (const id of candidates) {
+          const n = Number(id)
+          if (n === ids.open) {
+            if (opened < limit) out.push(n)
+            continue
+          }
+          const bytes = table.bytes(n)
+          if (bytes && bytes.includes(0x3e) && (textTail + String.fromCharCode(...bytes)).includes(OPEN_TEXT)) continue // would spell '<tool_call>' as text
+          out.push(n)
+        }
         return out
       }
       const out: number[] = []
@@ -626,12 +652,18 @@ export function makeToolFilter(table: TokenByteTable, prep: PreparedTools, start
             body = newBody()
             bodyTail = ''
             opened++
+          } else {
+            // (an added token has no bytes: the tail is kept, as for a special token, which the
+            // visible text does not show)
+            const bytes = table.bytes(id)
+            if (bytes) textTail = (textTail + String.fromCharCode(...bytes)).slice(1 - OPEN_TEXT.length)
           }
           return
         case S.BODY:
           if (id === ids.close) {
             state = forced ? S.EOS : S.TEXT
             body = null
+            textTail = ''
             return
           }
           {
@@ -668,7 +700,9 @@ export class ToolCallSplitter {
   constructor(
     private readonly open = '<tool_call>',
     private readonly close = '</tool_call>',
-  ) {}
+  ) {
+    if (!open || !close) throw new TypeError('ToolCallSplitter: the open and close tags must be non-empty strings')
+  }
 
   push(chunk: string): { text: string; blocks: string[] } {
     let s = this.hold + chunk
@@ -735,11 +769,18 @@ export function parseToolCall(raw: string): ToolCall {
  *  Values are coerced by the tool's schema - string params keep their raw text, everything else is
  *  JSON.parse'd; for a nullable parameter the text `null` is null, also when the parameter is a
  *  string (such a parameter cannot carry the string "null"). Returns name '' if the block names an unknown tool/property, a required property is
- *  missing, or a non-string value is not valid JSON (so a surfaced call always conforms). */
+ *  missing, or a non-string value is not valid JSON (so a surfaced call always conforms), and when
+ *  the block is not closed: no `</function>` after the last parameter, or a `<parameter=` that
+ *  never closes (a call cut short). Reads the text in one pass (time linear in its length). */
 export function parseToolCallXml(raw: string, tools: readonly ChatTool[]): ToolCall {
-  const fn = /<function=([^>]*)>/.exec(raw)
-  if (!fn) return { name: '', arguments: {}, raw }
-  const name = fn[1]
+  // The scan finds what /<function=([^>]*)>/ and then /<parameter=([^>]*)>([\s\S]*?)<\/parameter>/g
+  // found, without their quadratic backtracking on text with many openers and no closer: a
+  // start that has no '>' (or no '</parameter>') after it has none after any later start either.
+  const FN = '<function=', PO = '<parameter=', PC = '</parameter>'
+  const f0 = raw.indexOf(FN)
+  const f1 = f0 < 0 ? -1 : raw.indexOf('>', f0 + FN.length)
+  if (f1 < 0) return { name: '', arguments: {}, raw }
+  const name = raw.slice(f0 + FN.length, f1)
   const found = tools.find((t) => t.function.name === name)
   if (!found) return { name: '', arguments: {}, raw }
   const tool = resolveTool(found)
@@ -750,16 +791,24 @@ export function parseToolCallXml(raw: string, tools: readonly ChatTool[]): ToolC
   const propOf = (k: string): JsonSchema | undefined => (Object.hasOwn(props, k) ? (props[k] as JsonSchema) : undefined)
   const args: Record<string, unknown> = {}
   const put = (k: string, v: unknown): void => void Object.defineProperty(args, k, { value: v, enumerable: true, writable: true, configurable: true })
-  const re = /<parameter=([^>]*)>([\s\S]*?)<\/parameter>/g
-  for (let m = re.exec(raw); m !== null; m = re.exec(raw)) {
-    const key = m[1]
-    const valText = m[2].replace(/^\n/, '').replace(/\n$/, '') // strip the template's scaffolding newlines
+  let at = 0 // where the next parameter is looked for (the end of the last one)
+  for (;;) {
+    const p0 = raw.indexOf(PO, at)
+    const p1 = p0 < 0 ? -1 : raw.indexOf('>', p0 + PO.length)
+    const p2 = p1 < 0 ? -1 : raw.indexOf(PC, p1 + 1)
+    if (p2 < 0) break
+    at = p2 + PC.length
+    const key = raw.slice(p0 + PO.length, p1)
+    let valText = raw.slice(p1 + 1, p2)
+    // strip the template's scaffolding newlines
+    if (valText.startsWith('\n')) valText = valText.slice(1)
+    if (valText.endsWith('\n')) valText = valText.slice(0, -1)
     const pschema = propOf(key)
     if (isNullable(pschema) && valText === 'null') {
       put(key, null) // a nullable parameter: the text `null` is null (also for strings)
       continue
     }
-    if (pschema?.oneOf !== undefined || (pschema?.type !== undefined && pschema.type !== 'string')) {
+    if (xmlJsonValued(pschema)) {
       try {
         put(key, JSON.parse(valText))
       } catch {
@@ -769,6 +818,9 @@ export function parseToolCallXml(raw: string, tools: readonly ChatTool[]): ToolC
       put(key, valText)
     }
   }
+  // a complete call: '</function>' after the last parameter, and no parameter left open
+  const rest = raw.slice(at)
+  if (!rest.includes('</function>') || rest.includes(PO)) return { name: '', arguments: {}, raw }
   if (schema) {
     for (const req of schema.required ?? []) if (!Object.hasOwn(args, req)) return { name: '', arguments: {}, raw }
     if (schema.additionalProperties === false) for (const k of Object.keys(args)) if (!Object.hasOwn(props, k)) return { name: '', arguments: {}, raw }
