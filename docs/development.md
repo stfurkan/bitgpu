@@ -112,6 +112,8 @@ npm run test:lost                            # device loss, no weights needed (a
                                              #   while generate / prefill / saveCache, chat and vision calls run; every call
                                              #   must fail with DeviceLostError within 5 s, dispose() must not count as a
                                              #   loss, and a fresh engine must give the same tokens (the 1.7B too when staged);
+                                             #   the device lost during a load once the weights are in, with its waits never
+                                             #   settling as WebKit can leave them (createEngine must reject at once);
                                              #   then createRecoverableChat: losses while idle, before and after output,
                                              #   repeated up to maxRecoveries, with a vision encoder, on a hidden page.
                                              #   BROWSER=firefox runs it in Firefox. The greedy and sampled in-flight cases

@@ -198,6 +198,35 @@ const pageRun = async ({ base, ids, dense }) => {
     check('vision: createVision while the device is lost does not hang', !r.timeout, say(r))
   }
 
+  // the device lost while the load waits on it after the weights are in, with the lost device's
+  // popErrorScope / onSubmittedWorkDone / mapAsync never settling, as WebKit can leave them:
+  // createEngine rejects with DeviceLostError at once (0.30.2 waited for good)
+  {
+    const P = { pop: GPUDevice.prototype.popErrorScope, done: GPUQueue.prototype.onSubmittedWorkDone, map: GPUBuffer.prototype.mapAsync, req: GPUAdapter.prototype.requestDevice }
+    const never = new Promise(() => {})
+    let dev = null, pops = 0, hang = false, at = ''
+    const kill = () => { hang = true; dev.destroy(); return never }
+    GPUAdapter.prototype.requestDevice = async function (...a) { dev = await P.req.apply(this, a); return dev }
+    GPUDevice.prototype.popErrorScope = function () { return hang || (at === 'scope' && pops === 0 && ++pops) ? kill() : (pops++, P.pop.call(this)) }
+    GPUQueue.prototype.onSubmittedWorkDone = function () { return hang || (at === 'check' && pops >= 2) ? kill() : P.done.call(this) }
+    GPUBuffer.prototype.mapAsync = function (...a) { return hang || (at === 'check' && pops >= 2) ? kill() : P.map.apply(this, a) }
+    try {
+      for (const [name, where] of [['at its error scope, once the weights are in', 'scope'], ['in its load-time check of integer decode', 'check']]) {
+        pops = 0
+        hang = false
+        at = where
+        const r = await settle(createEngine({ modelUrl: synthUrl, tune: false }))
+        check(`load: the device lost ${name}, its waits never settling: createEngine rejects with DeviceLostError at once`, isLost(r) && r.ms < 1000 && hang, say(r))
+      }
+    } finally {
+      at = ''
+      GPUAdapter.prototype.requestDevice = P.req
+      GPUDevice.prototype.popErrorScope = P.pop
+      GPUQueue.prototype.onSubmittedWorkDone = P.done
+      GPUBuffer.prototype.mapAsync = P.map
+    }
+  }
+
   // bitgpu/chat
   {
     const tokenizer = miniTokenizer()

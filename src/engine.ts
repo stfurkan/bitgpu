@@ -232,7 +232,10 @@ export async function createEngine(options: EngineOptions | string): Promise<Eng
   // in errors.ts, since the retry contends with the dead engine's VRAM.
   const holder: LoadHolder = {}
   try {
-    return await createEngineInner(options, holder)
+    // A device lost during the load fails it with the DeviceLostError at once, wherever the load
+    // waits: WebKit can leave a lost device's mapAsync, onSubmittedWorkDone and popErrorScope
+    // pending for good (up to 0.30.2 a loss after the weights were in left createEngine waiting).
+    return await Promise.race([createEngineInner(options, holder), new Promise<never>((_, reject) => (holder.die = reject))])
   } catch (e) {
     holder.cancelData?.() // the weights request starts early (see createEngineInner): stop the download
     holder.failed = true // the device destroyed here is not a device loss to report
@@ -245,6 +248,7 @@ interface LoadHolder {
   device?: GPUDevice
   cancelData?: () => void
   failed?: boolean
+  die?: (e: Error) => void
 }
 async function createEngineInner(options: EngineOptions | string, holder: LoadHolder): Promise<Engine> {
   const opts: EngineOptions = typeof options === 'string' ? { modelUrl: options } : options
@@ -396,6 +400,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
     if (!disposed && !holder.failed) {
       deadErr = new DeviceLostError(li)
       markDead(deadErr)
+      holder.die!(deadErr)
       opts.onDeviceLost?.(li)
     }
     return li
