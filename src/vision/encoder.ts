@@ -24,6 +24,13 @@ const isGecko = (): boolean => /\bFirefox\//.test(userAgent())
 const S_ = 0x80 /* STORAGE */, CD = 0x8 /* COPY_DST */, CS = 0x4 /* COPY_SRC */
 const ROWS = 512 // rows per block of a row-local stage: the scratch buffers hold this many
 const QR = 64 // blocks are cut at multiples of this many rows: the tile height of vit_lintq and vit_flash
+/** The AbortErrors an encode throws itself on its signal (not a device loss: see createVision). */
+export const aborts = new WeakSet<object>()
+export const aborted = (): DOMException => {
+  const e = new DOMException('aborted', 'AbortError')
+  aborts.add(e)
+  return e
+}
 
 export interface EncodeStats {
   /** GPU submissions and the longest one, in ms */
@@ -72,7 +79,7 @@ export async function createEncoder(device: GPUDevice, W: VisionWeights): Promis
   const hooks = globalThis as { __VIT_BUDGET_MS?: number; __VIT_LOG?: number[]; __VIT_LINEAR?: string }
 
   async function run(img: Rgb, signal?: AbortSignal): Promise<{ rows: Float32Array; grid: [number, number]; stats: EncodeStats }> {
-    if (signal?.aborted) throw new DOMException('aborted', 'AbortError') // (during the preprocessing)
+    if (signal?.aborted) throw aborted() // (during the preprocessing)
     const gw = img.width / patch, gh = img.height / patch
     if (!Number.isInteger(gw / merge) || !Number.isInteger(gh / merge)) throw new Error(`bitgpu/vision: internal - image ${img.width}x${img.height} is not a multiple of ${patch * merge}`)
     const T = gw * gh
@@ -222,7 +229,7 @@ export async function createEncoder(device: GPUDevice, W: VisionWeights): Promis
         stats.slowestMs = Math.max(stats.slowestMs, ms)
         hooks.__VIT_LOG?.push(ms)
         pending = 0
-        if (signal?.aborted) throw new DOMException('aborted', 'AbortError')
+        if (signal?.aborted) throw aborted()
         enc = device.createCommandEncoder()
         pass = enc.beginComputePass()
       }
@@ -244,7 +251,7 @@ export async function createEncoder(device: GPUDevice, W: VisionWeights): Promis
       }
       pass.end()
       // (an abort during the last submission's recording, or with everything in one submission)
-      if (signal?.aborted) throw new DOMException('aborted', 'AbortError')
+      if (signal?.aborted) throw aborted()
       const nOut = (T / 4) * cfg.proj
       const rb = device.createBuffer({ size: nOut * 4, usage: 0x1 /* MAP_READ */ | CD })
       temps.push(rb) // destroyed in `finally` also when the map fails

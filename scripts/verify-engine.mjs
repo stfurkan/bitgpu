@@ -139,11 +139,14 @@ const pageRun = async ({ synthIds, denseIds, knownGood, dense }) => {
     const base = (await e.generate(ids, { maxTokens: 6 })).tokens
     const cont = (await e.generate(delta, { maxTokens: 6, reuseCache: true })).tokens
     e.resetCache()
-    // each refused call leaves the conversation as it was: a reuse turn after it gives `cont`
+    // each refused call leaves the conversation as it was: a reuse turn after it gives `cont`;
+    // and it rejects at once (0.30.1 waited LOST_GRACE_MS, 250 ms, for a device loss first)
+    const waits = []
     const refused = async (name, call, re) => {
       e.resetCache()
       await e.generate(ids, { maxTokens: 6 })
       const r = await settle(call())
+      waits.push([name, r.ms])
       const after = await settle(e.generate(delta, { maxTokens: 6, reuseCache: true }))
       check(`refused: ${name}`, !!r.error && re.test(String(r.error.message)) && after.value && same(after.value.tokens, cont), `${say(r)} | reuse after: ${after.value ? (same(after.value.tokens, cont) ? 'same' : `[${after.value.tokens}]`) : say(after)}`)
     }
@@ -163,6 +166,34 @@ const pageRun = async ({ synthIds, denseIds, knownGood, dense }) => {
     await refused('seed Infinity', G({ maxTokens: 4, temperature: 0.7, seed: Infinity }), /seed/)
     await refused('prefill with an id past the vocabulary', () => e.prefill([...ids, 300]), /token id 300/)
     await refused('forward with -1', () => e.forward([1, -1]), /token id -1/)
+    await refused('generate with no tokens', () => e.generate([], { maxTokens: 4 }), /no tokens/)
+    await refused('prefill with no tokens', () => e.prefill([]), /no tokens/)
+    await refused('saveCache with a delta on the hybrid', () => e.saveCache({ from: 3 }), /delta/)
+    await refused('restoreCache of version 9', () => e.restoreCache({ version: 9 }), /version/)
+    {
+      const worst = waits.reduce((a, b) => (b[1] > a[1] ? b : a))
+      check(`refused calls reject at once, not after the wait for a device loss (${waits.length} calls, under 100 ms each)`, worst[1] < 100, `slowest: ${worst[0]} ${worst[1].toFixed(1)} ms`)
+    }
+    // what the caller's callbacks throw reaches the caller at once, as the same error
+    for (const [name, o] of [['greedy', {}], ['sampled on the GPU', { temperature: 0.7, seed: 1 }], ['sampled on the CPU', { temperature: 0.7, seed: 1, penaltyLastN: 8, repetitionPenalty: 1.1 }]]) {
+      const mine = new Error('from onToken')
+      let n = 0, t = 0
+      e.resetCache()
+      const r = await settle(e.generate(ids, { maxTokens: 20, ...o, onToken: () => { if (++n === 3) { t = performance.now(); throw mine } } }))
+      const since = performance.now() - t
+      check(`an onToken that throws (${name}): the call rejects with that error within 100 ms`, r.error === mine && since < 100, `${say(r)}; ${since.toFixed(1)} ms after the throw`)
+    }
+    {
+      const mine = new Error('from candidateFilter')
+      let n = 0, t = 0
+      e.resetCache()
+      const r = await settle(e.generate(ids, { maxTokens: 20, candidateFilter: (c) => { if (++n === 3) { t = performance.now(); throw mine } return Array.from(c) } }))
+      const since = performance.now() - t
+      check('a candidateFilter that throws: the call rejects with that error within 100 ms', r.error === mine && since < 100, `${say(r)}; ${since.toFixed(1)} ms after the throw`)
+      e.resetCache()
+      const g = await settle(e.generate(ids, { maxTokens: 6, candidateFilter: (c) => Array.from(c), onToken: () => {} }))
+      check('callbacks that do not throw: the same tokens', g.value && same(g.value.tokens, base), g.value ? `[${g.value.tokens}]` : say(g))
+    }
     // still accepted, with the tokens 0.30.0 gave (or, where 0.30.0 threw, those of the whole count)
     const toks = async (o, p = ids) => {
       e.resetCache()
@@ -195,6 +226,9 @@ const pageRun = async ({ synthIds, denseIds, knownGood, dense }) => {
       const r2 = await settle(e.profileDecode(ids, NaN))
       const scope = await settle(e.device.popErrorScope())
       check('profileDecode with NaN tokens fails and leaves no error scope pushed', !!r1.error && !!r2.error && !!scope.error, `${say(r1)}; ${say(r2)}; popErrorScope after: ${say(scope)}`)
+      // an error from the GPU side (a buffer of that size) is not one the engine can tell from a
+      // device loss's first symptom: it still waits for a loss before it is thrown
+      check('an error from the GPU side still waits for a device loss (250 ms)', r1.ms >= 240 && r2.ms >= 240, `${r1.ms.toFixed(1)} / ${r2.ms.toFixed(1)} ms`)
     }
     // snapshots: a Uint8Array or Float32Array view of the bytes restores like the ArrayBuffer
     e.resetCache()

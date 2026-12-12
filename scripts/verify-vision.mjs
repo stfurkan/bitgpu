@@ -203,8 +203,13 @@ async function inPage({ params }) {
     try { await createVision(await createEngine({ modelUrl: '/examples/model-synth-qwen35', overflow: 'sinks' }).catch((e) => { throw new Error('ENGINE ' + e.message) }), { mmprojUrl: `${dir}/mmproj-synth.gguf` }); out.errors.sinks = 'no error' } catch (e) { out.errors.sinks = String(e.message) }
     try { await engine.generate([1, 2, 3], { embeds: [{ at: 1, rows: new Float32Array(params.hidden * 4), grid: [2, 2] }] }); out.errors.fit = 'no error' } catch (e) { out.errors.fit = String(e.message) }
     try { await createVision(engine); out.errors.noUrl = 'no error' } catch (e) { out.errors.noUrl = String(e.message) }
+    // refusals reject at once, not after the engine's wait for a device loss (0.30.1: 250 ms)
+    const ms = async (p) => { const t0 = performance.now(); try { await p; return 'no error' } catch (e) { return `${e.name} ${(performance.now() - t0).toFixed(1)}` } }
+    const rawC = await rawImage('c.raw')
+    out.quick = { aborted: await ms(vision.encode(rawC, { signal: AbortSignal.abort() })), range: await ms(vision.encode(rawC, { maxTokens: NaN })), fit: await ms(engine.generate([1, 2, 3], { embeds: [{ at: 1, rows: new Float32Array(params.hidden * 4), grid: [2, 2] }] })) }
     vision.dispose()
     try { await vision.encode(await rawImage('c.raw')); out.errors.disposed = 'no error' } catch (e) { out.errors.disposed = String(e.message) }
+    out.quick.disposed = await ms(vision.encode(rawC))
     out.ok = true
   } catch (e) { out.err = String((e && e.stack) || e) }
   return out
@@ -241,5 +246,9 @@ check("createVision refuses overflow: 'sinks'", /hybrid|sinks/.test(out.errors.s
 check('embeds that do not fit the prompt are refused', /does not fit/.test(out.errors.fit))
 check('createVision without a URL or a manifest entry says so', /mmprojUrl/.test(out.errors.noUrl))
 check('encode after dispose is refused', /dispose/.test(out.errors.disposed))
+{
+  const q = out.quick, at = (v, name) => new RegExp(`^${name} (\\d+\\.\\d)$`).exec(v ?? '')?.[1] < 100
+  check('refusals reject at once (under 100 ms; 0.30.1 waited 250 ms for a device loss): an aborted encode, a NaN token limit, embeds that do not fit, encode after dispose', at(q.aborted, 'AbortError') && at(q.range, 'RangeError') && at(q.fit, 'Error') && at(q.disposed, 'Error'), JSON.stringify(q))
+}
 console.log(fail ? `\nVISION GATE: ${fail} FAILED` : '\nVISION GATE PASS')
 process.exit(fail ? 1 : 0)

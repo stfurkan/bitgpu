@@ -15,7 +15,7 @@
 // The computation follows llama.cpp's for these towers (preprocessing, patch order, position
 // handling, GELU form), so a picture gives the same tokens there and here up to float rounding.
 import type { Engine } from '../types'
-import { createEncoder, type EncodeStats } from './encoder'
+import { aborted, aborts, createEncoder, type EncodeStats } from './encoder'
 import { loadMmproj, type VisionCfg } from './mmproj'
 import { resizeBicubic, targetSize, toRgb, type ImageSource } from './preprocess'
 
@@ -74,8 +74,9 @@ interface Host {
     ok: boolean
     /** throws the engine's DeviceLostError once its device is lost (engines from 0.29 on) */
     alive?(): void
-    /** `p`, or that error when the device is lost while `p` runs */
-    guard?<R>(p: Promise<R>): Promise<R>
+    /** `p`, or that error when the device is lost while `p` runs; an error `notLoss` accepts is
+     *  thrown without the engine's wait for a loss (engines from 0.30.2 on) */
+    guard?<R>(p: Promise<R>, notLoss?: (e: unknown) => boolean): Promise<R>
   }
 }
 
@@ -89,7 +90,7 @@ export async function createVision(engine: Engine, options: VisionOptions = {}):
   // device is lost, and rejected with it when the loss happens while they run.
   const vh = host.visionHost
   vh.alive?.()
-  const guard = <R>(p: Promise<R>): Promise<R> => (vh.guard ? vh.guard(p) : p)
+  const guard = <R>(p: Promise<R>, notLoss?: (e: unknown) => boolean): Promise<R> => (vh.guard ? vh.guard(p, notLoss) : p)
   // The download stops on the caller's signal and also when the guard gives up on it (the device
   // was lost): up to 0.30.0 it went on reading the file into buffers of the lost device.
   const ac = new AbortController()
@@ -132,20 +133,25 @@ export async function createVision(engine: Engine, options: VisionOptions = {}):
     } catch (e) {
       return Promise.reject(e)
     }
+    // Until the tower runs, an error is about the call (dispose, abort, the picture, the token
+    // range), never a device loss: the engine reports it at once instead of after its wait for
+    // a loss (up to 0.30.1 every error waited), as it does the encode's own aborts.
+    let gpu = false
     const job = chain.then(async () => {
       if (dead) throw new Error('bitgpu/vision: encode after dispose')
-      if (o?.signal?.aborted) throw new DOMException('aborted', 'AbortError') // before any work
+      if (o?.signal?.aborted) throw aborted() // before any work
       const t0 = performance.now()
       const rgb = await toRgb(image)
       const p = plan(rgb.width, rgb.height, o)
       const sized = resizeBicubic(rgb, p.width, p.height)
       const hook = globalThis as { __VIT_KEEP_RGB?: boolean; __VIT_RGB?: unknown } // test hook: the pixels the tower sees
       if (hook.__VIT_KEEP_RGB) hook.__VIT_RGB = sized
+      gpu = true
       const r = await enc.run(sized, o?.signal)
       return { rows: r.rows, grid: r.grid, tokens: p.tokens, width: p.width, height: p.height, ms: performance.now() - t0, stats: r.stats }
     })
     chain = job.catch(() => undefined)
-    return guard(job)
+    return guard(job, (e) => !gpu || aborts.has(e as object))
   }
   return {
     encode,

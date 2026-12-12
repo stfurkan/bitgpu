@@ -165,7 +165,12 @@ After a loss:
   `DeviceLostError` as well, instead of waiting for GPU work that will never finish (in Chrome on
   an M1, within 1-7 ms of the loss in `npm run test:lost`; Firefox 162 reports a loss about 95 ms
   after it happens, and a call that fails in between waits up to 250 ms for that report before it
-  gives its own error).
+  gives its own error). Errors that cannot come from a loss skip that wait since 0.30.2: a call's
+  refusal of its inputs (the [input checks](#one-call-at-a-time-and-inputs), a prompt past `maxSeqLen`, a
+  snapshot that does not fit), what the call's `onToken` or `candidateFilter` throws, and in
+  `bitgpu/vision` an encode refused before the tower runs (aborted, disposed, a picture or token
+  range it cannot use) or aborted on its signal while it runs. They reject at once (0.30.1:
+  251-253 ms later in Chrome on an M1, for every one of them).
 - `err.info` holds the browser's `reason` and `message`. Test `err.name === 'DeviceLostError'`:
   the name holds for an error from any entry, from `bitgpu/worker` and from a copy of the
   classes a CDN gave another entry, where `instanceof` would not.

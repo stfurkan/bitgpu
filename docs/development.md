@@ -80,7 +80,8 @@ npm run test:vision                          # picture input, no weights needed 
                                              #   the real format against numpy and Pillow (resize, embeddings, a prompt with
                                              #   two pictures), the same bits from vit_linear, vit_lintq and vit_lintq16 and
                                              #   under another time budget, the conversation state checks (reuse,
-                                             #   snapshots, reset, abort), and that the engine bundle holds no vision code
+                                             #   snapshots, reset, abort), refusals rejecting at once, and that the engine
+                                             #   bundle holds no vision code
 npm run test:vision:live                     # picture input on the real Ternary-Bonsai-2 2B against numpy and llama.cpp
                                              #   (embeddings, greedy text, a two-turn conversation); needs the Q2_0 weights
                                              #   and the mmproj-Q8_0 file beside the staged model, python3 with numpy and
@@ -117,7 +118,9 @@ npm run test:lost                            # device loss, no weights needed (a
 npm run test:engine                          # engine calls at their edges (also in CI): dispose() during and before calls (the
                                              #   disposed error, not a device loss), resetCache() taking its place in the call
                                              #   queue, the inputs 0.30.0 crashed on or turned into garbage (refused, the
-                                             #   conversation untouched) and those it ran (the same tokens), bad stored tuning
+                                             #   conversation untouched, the call rejecting at once, as a throwing onToken or
+                                             #   candidateFilter does, while a GPU-side error still waits for a device loss)
+                                             #   and those it ran (the same tokens), bad stored tuning
                                              #   records replaced, a tiny maxSeqLen storing no failed check, pooled buffers
                                              #   released; with the 1.7B staged also prompt lookup and first-token stops under a
                                              #   rolling window and integer decode's check inside prompt lookup. ENGINE_DENSE=0
