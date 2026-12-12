@@ -304,10 +304,14 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   // Any other loss kills the engine: `dead` rejects with a DeviceLostError, which every public
   // call made afterwards throws, and which the calls running or queued at that moment reject
   // with (they race it: a mapAsync or onSubmittedWorkDone on a lost device may never settle).
-  // The checks are per call, not per dispatch.
+  // The checks are per call, not per dispatch. dispose() rejects `dead` too, with a plain Error
+  // (not a device loss): the calls running or queued then reject with it at once, and later
+  // calls are refused with it (up to 0.30.0 they ran on the destroyed device: a generate failed
+  // with a mapAsync AbortError, a prefill or restoreCache "succeeded" without doing anything).
   let disposed = false
+  const disposedError = (): Error => new Error('bitgpu: this engine was disposed')
   let deadErr: DeviceLostError | null = null
-  let markDead: (e: DeviceLostError) => void = () => {}
+  let markDead: (e: Error) => void = () => {}
   const dead = new Promise<never>((_, reject) => (markDead = reject))
   dead.catch(() => {}) // observed by the calls that race it
   const lost: Promise<DeviceLostInfo> = device.lost.then((info) => {
@@ -2072,10 +2076,8 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
     // itself must still fit the window - prompt-side trimming stays the caller's job).
     let posBase = reuse ? (roll ? cacheLen : fullHistory.length - 1) : 0 // reuse: the prior last token (uncached) is re-fed, then the delta
     const prefillTokens = reuse ? [fullHistory[fullHistory.length - 1], ...promptTokenIds] : promptTokenIds
-    // Captured BEFORE any await: a resetCache() landing inside the roll-eviction await below swaps
-    // the module-level fullHistory, and a reuse turn must then complete against the ORPHANED array
-    // (discarded with it) - never splice its delta onto the freshly reset history. A non-reuse turn
-    // legitimately starts a new conversation either way.
+    // The conversation this turn extends (resetCache waits in the queue behind a running call,
+    // so it cannot swap fullHistory under the turn).
     const hist = reuse ? fullHistory : [...promptTokenIds]
     if (prefillTokens.length === 0) throw new Error('generate: no tokens to process')
     // this call's embedding blocks, at their cache rows (a reuse turn's delta starts at history.length)
@@ -2452,15 +2454,30 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   // instead of interleaving (npm consumers do not all have the app's single-flight worker).
   // After a device loss a call rejects at once (see `dead`), and a call running or queued races
   // the loss: whichever settles first, the loss wins once it is known.
+  // resetCache() is synchronous, and it is queued too: with nothing queued or running it clears
+  // the conversation at once (as it always did); otherwise the clear happens at its place in the
+  // queue, after the calls made before it, so it can no longer land inside one (up to 0.30.0 a
+  // reset during the await of a reuse turn's state rebuild or a snapshot's readback gave that
+  // call an empty history half way: a reuse turn fed token 0 at position -1, a snapshot came
+  // back with no tokens). `queued` counts the calls and resets in the queue.
   let opChain: Promise<unknown> = Promise.resolve()
+  let queued = 0
+  let resetPending = 0 // queued resets not yet run: contextTokens reads 0 meanwhile, as it did at once before
+  const gone = (): Error | null => deadErr ?? (disposed ? disposedError() : null)
   const serialize = <Args extends unknown[], R>(fn: (...args: Args) => Promise<R>): ((...args: Args) => Promise<R>) => {
     return (...args: Args) => {
-      if (deadErr) return Promise.reject(deadErr)
-      const run = opChain.then(
-        () => fn(...args),
-        () => fn(...args), // a failed predecessor must not poison the queue
+      const g = gone()
+      if (g) return Promise.reject(g)
+      const start = (): Promise<R> => {
+        const g2 = gone() // the engine went away while this call waited
+        return g2 ? Promise.reject(g2) : fn(...args)
+      }
+      queued++
+      const run = opChain.then(start, start) // a failed predecessor must not poison the queue
+      opChain = run.then(
+        () => void queued--,
+        () => void queued--,
       )
-      opChain = run.catch(() => undefined)
       return guard(run)
     }
   }
@@ -2469,10 +2486,20 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   // mapAsync rejects first): wait briefly for the loss before reporting the call's own error.
   const lostOr = async (e: unknown): Promise<never> => {
     if (!deadErr && !disposed) await Promise.race([lost, new Promise((r) => setTimeout(r, LOST_GRACE_MS))])
-    throw deadErr ?? e
+    throw deadErr ?? (disposed ? disposedError() : e)
   }
   const alive = (): void => {
     if (deadErr) throw deadErr
+  }
+  const resetQueued = (): void => {
+    if (queued === 0) return resetCache()
+    queued++
+    resetPending++
+    opChain = opChain.then(() => {
+      resetCache()
+      resetPending--
+      queued--
+    })
   }
 
   // qwen3_5 plain RMSNorm is (1 + weight), but the 1-bit GGUF ships those five norm types
@@ -2488,17 +2515,23 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
     restoreCache: serialize(restoreCache),
     resetCache: () => {
       alive()
-      resetCache()
+      resetQueued()
     },
     capabilities,
     get contextTokens(): number {
-      // (a rolled window never holds more than the history; a turn that stopped on its first
-      // token leaves cacheLen one past the usual last-token slot)
-      return fullHistory.length === 0 ? 0 : roll ? Math.min(cacheLen + 1, maxSeqLen, fullHistory.length) : fullHistory.length
+      // (a rolled window never holds more than the history; snapshots saved by 0.30.0 after a
+      // turn that stopped on its first token hold a cacheLen one past the last-token slot)
+      if (resetPending > 0 || fullHistory.length === 0) return 0
+      return roll ? Math.min(cacheLen + 1, maxSeqLen, fullHistory.length) : fullHistory.length
     },
     lost,
     dispose: () => {
-      disposed = !deadErr // a dispose after a loss changes nothing; before one, the loss it causes is not reported
+      // a dispose after a loss changes nothing; before one, the loss it causes is not reported
+      // and the calls running or queued reject with the disposed error at once
+      if (!deadErr && !disposed) {
+        disposed = true
+        markDead(disposedError())
+      }
       device.destroy()
     },
     device,
