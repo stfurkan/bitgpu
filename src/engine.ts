@@ -119,14 +119,14 @@ const SEG_PROBE = 4 // first segment under a time budget: small, so even a slow 
 // of 32 is less evenly filled; with 7 planes the worst projection measured 37.7 dB on the 1.7B
 // gate prompt, under the 38 dB bar. A plane costs no measurable time (the matmul is memory-bound).
 const POP_MB_B1 = 8
-/** NVIDIA: up to how many cached positions a query takes the two-kernel short attention form (see createEngine). */
+// NVIDIA: up to how many cached positions a query takes the two-kernel short attention form (see createEngine).
 const ATT_SHORT_NVIDIA = 1024
 const POP_SELFCHECK_ROWS_COS = 0.9999 // integer prefill vs integer decode steps on the same tokens: the same arithmetic, so 1 up to float summation order
 const POP_SELFCHECK_COS = 0.995 // integer vs float logits at load: 20 dB; measured values are far above, broken kernels far below
-/** How long a call that failed waits for a device loss to be reported before throwing its own
- *  error (a mapAsync on a lost device can reject before device.lost resolves). Error paths only.
- *  Firefox 162 (M1) resolves device.lost 92-96 ms after destroy() while a pending mapAsync rejects
- *  at once ("Buffer unmapped"); Chrome within 1 ms. */
+// How long a call that failed waits for a device loss to be reported before throwing its own
+// error (a mapAsync on a lost device can reject before device.lost resolves). Error paths only.
+// Firefox 162 (M1) resolves device.lost 92-96 ms after destroy() while a pending mapAsync rejects
+// at once ("Buffer unmapped"); Chrome within 1 ms.
 const LOST_GRACE_MS = 250
 // Errors that cannot be a device loss skip that wait: a call's refusal of its own inputs or of
 // the engine's state for them, and what the caller's onToken / candidateFilter throw (up to
@@ -136,7 +136,7 @@ const refuse = <E>(e: E): E => {
   if (e instanceof Object) notLost.add(e)
   return e
 }
-/** An input refusal (see refuse). */
+// An input refusal (see refuse).
 const no = (m: string, T: ErrorConstructor = Error): Error => refuse(new T(m))
 const SINKS_ = " under overflow 'sinks'"
 const HYB = ' the qwen3_5 hybrid backbone'
@@ -169,11 +169,11 @@ interface GpuSample {
   /** the whole conversation up to this turn's prompt (the penalty set's seed) */
   history: number[]
 }
-/** Whether a sampled (or penalized greedy) turn can take the GPU draw: only when every option
- *  it sets is implemented there identically. Anything else - a full-vocabulary draw (topK
- *  outside 1..256), a penalty window (penaltyLastN), no-repeat n-grams, DRY, top-n-sigma - keeps
- *  the per-step CPU path; candidateFilter and logprobs are ruled out by the caller.
- *  globalThis.__GPU_SAMPLE = false: the CPU path always. */
+// Whether a sampled (or penalized greedy) turn can take the GPU draw: only when every option it
+// sets is implemented there identically. Anything else - a full-vocabulary draw (topK outside
+// 1..256), a penalty window (penaltyLastN), no-repeat n-grams, DRY, top-n-sigma - keeps the
+// per-step CPU path; candidateFilter and logprobs are ruled out by the caller.
+// globalThis.__GPU_SAMPLE = false: the CPU path always.
 function gpuSampleOk(o: GenerateOptions): boolean {
   if ((globalThis as { __GPU_SAMPLE?: boolean }).__GPU_SAMPLE === false) return false
   const k = o.topK
