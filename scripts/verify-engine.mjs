@@ -1,0 +1,379 @@
+// Engine calls at their edges, in a browser (0.30.1): what dispose() does to the calls running,
+// queued and made after it; resetCache() taking its place in the call queue; the inputs that
+// 0.30.0 crashed on or turned into garbage (refused now, without touching the conversation) and
+// the ones it ran (still run, with the same tokens); integer decode's stored tuning records
+// (bad ones replaced, a tiny maxSeqLen no longer stores a failed check); pooled buffers
+// released when a decode step's buffers change. With Bonsai-1.7B staged, also: prompt lookup
+// under a rolling window that evicts during the probation, a turn that stops on its first
+// token under a rolling window followed by a reuse turn, integer decode's check inside prompt
+// lookup, and fractional prompt-lookup sizes.
+//
+//   python3 tools/gen-synth-qwen35.py && npm run build && node scripts/verify-engine.mjs
+//   (== npm run test:engine; BROWSER=firefox / safari run the same page there; ENGINE_DENSE=0
+//   leaves out the 1.7B; DIST=<dir> serves another build's dist/ in place of this one, to see
+//   which of the checks an earlier release fails)
+import { existsSync, readFileSync } from 'node:fs'
+import { join, resolve } from 'node:path'
+import { REPO, blankPage, browserName, runInBrowser, serveRepo } from './lib/harness.mjs'
+
+const SYNTH = join(REPO, 'examples', 'model-synth-qwen35')
+if (!existsSync(join(SYNTH, 'manifest.json'))) { console.log('stage the model first: python3 tools/gen-synth-qwen35.py'); process.exit(1) }
+const DIST = process.env.DIST ? resolve(process.env.DIST) : join(REPO, 'dist')
+if (!existsSync(join(DIST, 'index.js'))) { console.log('build first: npm run build'); process.exit(1) }
+const dense = process.env.ENGINE_DENSE !== '0' && existsSync(join(REPO, 'examples', 'model-1.7b-gguf', 'manifest.json'))
+const synthIds = JSON.parse(readFileSync(join(REPO, 'test-fixtures', 'forward-synth-qwen35', 'params.json'), 'utf8')).ids
+const fx = JSON.parse(readFileSync(join(REPO, 'test-fixtures', 'forward-1.7b-gguf', 'params.json'), 'utf8'))
+const server = await serveRepo({ pages: { '/': blankPage('engine') }, mounts: { '/dist/': DIST + '/' } })
+
+// Runs in the page. Returns [name, ok, detail] rows.
+const pageRun = async ({ synthIds, denseIds, knownGood, dense }) => {
+  const rows = []
+  const check = (name, ok, detail = '') => rows.push([name, !!ok, detail])
+  const { createEngine, DeviceLostError } = await import('/dist/index.js')
+  const synth = '/examples/model-synth-qwen35'
+  const settle = async (p, ms = 8000) => {
+    const t0 = performance.now()
+    let timer
+    const r = await Promise.race([Promise.resolve(p).then((value) => ({ value }), (error) => ({ error })), new Promise((res) => (timer = setTimeout(() => res({ timeout: true }), ms)))])
+    clearTimeout(timer)
+    return { ...r, ms: performance.now() - t0 }
+  }
+  const say = (r) => (r.timeout ? `TIMEOUT after ${Math.round(r.ms)} ms` : r.error ? `${r.error.name}: ${String(r.error.message).slice(0, 110)} (${r.ms.toFixed(1)} ms)` : `resolved (${r.ms.toFixed(1)} ms)`)
+  const same = (a, b) => a.length === b.length && a.every((v, i) => v === b[i])
+  // a section that throws is one failed row (an earlier build fails some of these by throwing)
+  const section = async (name, fn) => {
+    try {
+      await fn()
+    } catch (err) {
+      check(`${name}: runs without throwing`, false, String(err?.stack ?? err).slice(0, 300))
+    }
+  }
+  const disposedErr = (r) => !!r.error && !(r.error instanceof DeviceLostError) && /disposed/.test(String(r.error.message))
+  const ids = synthIds.slice(0, 12)
+  const delta = synthIds.slice(12, 18)
+
+  // ── dispose ──
+  await section('dispose', async () => {
+    const lostCb = []
+    const e = await createEngine({ modelUrl: synth, tune: false, onDeviceLost: (i) => lostCb.push(i) })
+    await e.generate(ids, { maxTokens: 3 })
+    const snap = await e.saveCache()
+    e.dispose()
+    for (const [name, call] of [
+      ['generate', () => e.generate(ids, { maxTokens: 3 })],
+      ['generate, sampled', () => e.generate(ids, { maxTokens: 3, temperature: 0.7, seed: 1 })],
+      ['prefill', () => e.prefill(ids)],
+      ['forward', () => e.forward(ids.slice(0, 3))],
+      ['saveCache', () => e.saveCache()],
+      ['restoreCache', () => e.restoreCache(snap)],
+    ]) {
+      const r = await settle(call())
+      check(`dispose: a later ${name} rejects with the disposed error at once (not a device loss)`, disposedErr(r) && r.ms < 100, say(r))
+    }
+    let threw = null
+    try { e.resetCache() } catch (err) { threw = err }
+    check('dispose: resetCache afterwards does not throw (as in 0.30.0)', threw === null, String(threw))
+    const li = await settle(e.lost)
+    check("dispose: engine.lost resolves 'destroyed', onDeviceLost not called", li.value?.reason === 'destroyed' && lostCb.length === 0, JSON.stringify(li.value))
+    for (const mode of ['greedy', 'sampled']) {
+      const e2 = await createEngine({ modelUrl: synth, tune: false })
+      let n = 0, tD = 0
+      const p = e2.generate(ids, { maxTokens: 400, ...(mode === 'sampled' ? { temperature: 0.7, seed: 1 } : {}), onToken: () => { if (++n === 3) { tD = performance.now(); e2.dispose() } } })
+      const q = e2.generate(ids, { maxTokens: 4 })
+      const q2 = e2.prefill(ids)
+      const r = await settle(p)
+      const since = performance.now() - tD
+      check(`dispose during a ${mode} generate: it rejects with the disposed error`, disposedErr(r), say(r))
+      check(`dispose during a ${mode} generate: within 100 ms of dispose()`, since < 100, `${since.toFixed(1)} ms`)
+      const rq = await settle(q), rq2 = await settle(q2)
+      check(`dispose during a ${mode} generate: the queued generate and prefill reject with it`, disposedErr(rq) && disposedErr(rq2), `${say(rq)}; ${say(rq2)}`)
+    }
+    {
+      const e3 = await createEngine({ modelUrl: synth, tune: false })
+      const long = Array.from({ length: 300 }, (_, i) => synthIds[i % synthIds.length])
+      const p = e3.prefill(long)
+      setTimeout(() => e3.dispose(), 2)
+      const r = await settle(p)
+      check('dispose during a prefill: it rejects with the disposed error (0.30.0 resolved as if done)', disposedErr(r), say(r))
+    }
+  })
+
+  // ── resetCache in the queue ──
+  await section('resetCache in the queue', async () => {
+    const e = await createEngine({ modelUrl: synth, tune: false })
+    const cold = (await e.generate([...ids, ...delta], { maxTokens: 6 })).tokens
+    e.resetCache()
+    const first = (await e.generate(ids, { maxTokens: 1 })).tokens[0]
+    e.resetCache()
+    // a turn that stops on its first token on the hybrid: the next reuse turn rebuilds the
+    // recurrent state first (an await inside the call); a reset made meanwhile waits for it
+    const t1 = await e.generate(ids, { maxTokens: 6, stopTokens: [first] })
+    check('reset race: the first turn stops on its first token', t1.tokens.length === 0)
+    const p = e.generate(delta, { maxTokens: 6, reuseCache: true })
+    setTimeout(() => e.resetCache(), 0)
+    const r = await settle(p)
+    check('reset race: a reset during a reuse turn\'s state rebuild waits; the turn continues the conversation', r.value && same(r.value.tokens, cold), r.value ? `[${r.value.tokens}] vs cold [${cold}]` : say(r))
+    check('reset race: the reset lands after it (empty conversation)', e.contextTokens === 0 && (await e.saveCache()) === null, `contextTokens ${e.contextTokens}`)
+    await e.generate(ids, { maxTokens: 4 })
+    const want = e.contextTokens
+    const s = e.saveCache()
+    setTimeout(() => e.resetCache(), 0)
+    const snap = (await settle(s)).value
+    check('reset race: a reset during a snapshot\'s readback waits; the snapshot holds the conversation', snap && snap.ids.length === want, snap ? `${snap.ids.length} ids, ${snap.data.byteLength} bytes` : 'no snapshot')
+    // program order: restoreCache, then resetCache (not awaited in between) ends empty
+    const rr = e.restoreCache(snap)
+    e.resetCache()
+    check('reset right after an unawaited restoreCache: contextTokens reads 0 at once', e.contextTokens === 0)
+    await settle(rr)
+    check('reset right after an unawaited restoreCache: empty once both ran', e.contextTokens === 0 && (await e.saveCache()) === null)
+    // a reset followed by a prefill behaves as before
+    e.resetCache()
+    await e.prefill(ids)
+    check('a reset followed by a prefill: the prefilled conversation', e.contextTokens === ids.length, String(e.contextTokens))
+    e.dispose()
+  })
+
+  // ── inputs ──
+  await section('inputs', async () => {
+    const e = await createEngine({ modelUrl: synth, tune: false })
+    const base = (await e.generate(ids, { maxTokens: 6 })).tokens
+    const cont = (await e.generate(delta, { maxTokens: 6, reuseCache: true })).tokens
+    e.resetCache()
+    // each refused call leaves the conversation as it was: a reuse turn after it gives `cont`
+    const refused = async (name, call, re) => {
+      e.resetCache()
+      await e.generate(ids, { maxTokens: 6 })
+      const r = await settle(call())
+      const after = await settle(e.generate(delta, { maxTokens: 6, reuseCache: true }))
+      check(`refused: ${name}`, !!r.error && re.test(String(r.error.message)) && after.value && same(after.value.tokens, cont), `${say(r)} | reuse after: ${after.value ? (same(after.value.tokens, cont) ? 'same' : `[${after.value.tokens}]`) : say(after)}`)
+    }
+    const G = (o, p = ids) => () => e.generate(p, o)
+    await refused('ids with -1', G({ maxTokens: 4 }, [...delta, -1]), /token id -1/)
+    await refused('ids with the vocabulary size', G({ maxTokens: 4 }, [...delta, 256]), /token id 256/)
+    await refused('ids with NaN', G({ maxTokens: 4 }, [...delta, NaN]), /token id NaN/)
+    await refused('ids with null', G({ maxTokens: 4 }, [...delta, null]), /token id null/)
+    await refused('ids undefined', () => e.generate(undefined, { maxTokens: 4 }), /must be an array/)
+    await refused('ids as a string', () => e.generate('1,2,3', { maxTokens: 4 }), /must be an array/)
+    await refused('maxTokens NaN', G({ maxTokens: NaN }), /maxTokens/)
+    await refused('topK 10.5 when sampling', G({ maxTokens: 4, temperature: 0.7, seed: 1, topK: 10.5 }), /topK/)
+    await refused('topK NaN when sampling', G({ maxTokens: 4, temperature: 0.7, seed: 1, topK: NaN }), /topK/)
+    await refused('repetitionPenalty 0', G({ maxTokens: 4, repetitionPenalty: 0 }), /repetitionPenalty/)
+    await refused('repetitionPenalty -1', G({ maxTokens: 4, temperature: 0.7, repetitionPenalty: -1 }), /repetitionPenalty/)
+    await refused('repetitionPenalty NaN', G({ maxTokens: 4, temperature: 0.7, repetitionPenalty: NaN }), /repetitionPenalty/)
+    await refused('seed Infinity', G({ maxTokens: 4, temperature: 0.7, seed: Infinity }), /seed/)
+    await refused('prefill with an id past the vocabulary', () => e.prefill([...ids, 300]), /token id 300/)
+    await refused('forward with -1', () => e.forward([1, -1]), /token id -1/)
+    // still accepted, with the tokens 0.30.0 gave (or, where 0.30.0 threw, those of the whole count)
+    const toks = async (o, p = ids) => { e.resetCache(); const r = await e.generate(p, o); return r.tokens }
+    const eq = async (name, a, b) => { const x = await a, y = await b; check(`accepted: ${name}`, same(x, y), `[${x}] vs [${y}]`) }
+    await eq('ids as a Uint32Array', toks({ maxTokens: 6 }, Uint32Array.from(ids)), toks({ maxTokens: 6 }))
+    await eq('an id of 1.5 reads as 1', toks({ maxTokens: 6 }, [...ids, 1.5]), toks({ maxTokens: 6 }, [...ids, 1]))
+    await eq('an id as a numeric string', toks({ maxTokens: 6 }, [...ids.slice(0, -1), String(ids.at(-1))]), toks({ maxTokens: 6 }))
+    await eq('maxTokens 10.5 = 11 (greedy; 0.30.0 threw)', toks({ maxTokens: 10.5 }), toks({ maxTokens: 11 }))
+    await eq('maxTokens 10.5 = 11 (sampled on the GPU; 0.30.0 threw)', toks({ maxTokens: 10.5, temperature: 0.7, seed: 3 }), toks({ maxTokens: 11, temperature: 0.7, seed: 3 }))
+    await eq('maxTokens 10.5 = 11 (sampled on the CPU; 0.30.0 gave garbage)', toks({ maxTokens: 10.5, temperature: 0.7, seed: 3, penaltyLastN: 8, repetitionPenalty: 1.1 }), toks({ maxTokens: 11, temperature: 0.7, seed: 3, penaltyLastN: 8, repetitionPenalty: 1.1 }))
+    await eq('maxTokens 0.5 prefills only (as 0)', toks({ maxTokens: 0.5 }), Promise.resolve([]))
+    await eq('maxTokens -3 prefills only', toks({ maxTokens: -3 }), Promise.resolve([]))
+    {
+      const r = await toks({ maxTokens: Infinity })
+      check('accepted: maxTokens Infinity fills the window', r.length > 100, `${r.length} tokens`)
+    }
+    await eq('topK 10.5 when greedy (unused)', toks({ maxTokens: 6, topK: 10.5 }), Promise.resolve(base))
+    await eq('topK Infinity when sampling = any topK past the vocabulary', toks({ maxTokens: 6, temperature: 0.7, seed: 3, topK: Infinity }), toks({ maxTokens: 6, temperature: 0.7, seed: 3, topK: 1e6 }))
+    await eq('seed NaN = seed 0', toks({ maxTokens: 6, temperature: 0.7, seed: NaN }), toks({ maxTokens: 6, temperature: 0.7, seed: 0 }))
+    await eq('temperature 1e-39 = greedy (0.30.0: the last candidate every step)', toks({ maxTokens: 6, temperature: 1e-39, seed: 3 }), Promise.resolve(base))
+    await eq('noRepeatNgramSize 0.5 bans nothing', toks({ maxTokens: 6, noRepeatNgramSize: 0.5 }), Promise.resolve(base))
+    // snapshots: a Uint8Array or Float32Array view of the bytes restores like the ArrayBuffer
+    e.resetCache()
+    await e.generate(ids, { maxTokens: 6 })
+    const snap = await e.saveCache()
+    const after = async () => (await e.generate(delta, { maxTokens: 6, reuseCache: true })).tokens
+    await e.restoreCache(snap)
+    const ref = await after()
+    await e.restoreCache({ ...snap, data: new Uint8Array(snap.data) })
+    await eq('restoreCache with the data as a Uint8Array', after(), Promise.resolve(ref))
+    await e.restoreCache({ ...snap, data: new Float32Array(snap.data) })
+    await eq('restoreCache with the data as a Float32Array (0.30.0 read it at the wrong offsets)', after(), Promise.resolve(ref))
+    await refused('restoreCache without data', () => e.restoreCache({ ...snap, data: undefined }), /must be an ArrayBuffer/)
+    await refused('restoreCache with an id past the vocabulary', () => e.restoreCache({ ...snap, ids: [...snap.ids.slice(0, -1), 999] }), /token id 999/)
+    e.dispose()
+    for (const [name, o, re] of [['syncSteps 2.5', { syncSteps: 2.5 }, /syncSteps/], ['syncSteps NaN', { syncSteps: NaN }, /syncSteps/], ['syncSteps Infinity', { syncSteps: Infinity }, /syncSteps/], ['maxSeqLen NaN', { maxSeqLen: NaN }, /maxSeqLen/]]) {
+      const r = await settle(createEngine({ modelUrl: synth, tune: false, ...o }))
+      if (r.value) r.value.dispose()
+      check(`createEngine refuses ${name} before loading`, !!r.error && re.test(String(r.error.message)), say(r))
+    }
+    {
+      const e2 = await createEngine({ modelUrl: synth, tune: false, maxSeqLen: 100.5, syncSteps: 0 })
+      const g = await e2.generate(ids, { maxTokens: 200 })
+      check('createEngine: maxSeqLen 100.5 is a window of 100; syncSteps 0 runs as 1', e2.capabilities.maxSeqLen === 100 && g.tokens.length === 100 - ids.length, `maxSeqLen ${e2.capabilities.maxSeqLen}, ${g.tokens.length} tokens`)
+      e2.dispose()
+    }
+  })
+
+  // ── stored tuning records ──
+  await section('stored tuning records', async () => {
+    const idb = () => new Promise((res, rej) => { const r = indexedDB.open('bitgpu', 1); r.onupgradeneeded = () => r.result.createObjectStore('tune'); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error) })
+    const op = async (mode, fn) => { const db = await idb(); try { return await new Promise((res, rej) => { const tx = db.transaction('tune', mode); const q = fn(tx.objectStore('tune')); tx.oncomplete = () => res(q?.result); tx.onerror = () => rej(tx.error) }) } finally { db.close() } }
+    const synthKeys = async () => (await op('readonly', (s) => s.getAllKeys())).filter((k) => /\|w1\|g128\|mb8\|h256\|i512\|v256\|L4$/.test(k))
+    const valid = (v) => !!v && typeof v === 'object' && typeof v.checked === 'boolean' && v.shapes && typeof v.shapes === 'object' && Object.values(v.shapes).every((s) => Array.isArray(s) && s.length === 2 && s.every((x) => Number.isInteger(x) && x >= 1 && x <= 16))
+    for (const k of await synthKeys()) await op('readwrite', (s) => s.delete(k)) // (Safari keeps its profile: records of other browser versions)
+    let e = await createEngine({ modelUrl: synth })
+    await new Promise((res) => setTimeout(res, 200)) // the record is stored after the load returns
+    const int8 = e.capabilities.activation
+    const want = (await e.generate(ids, { maxTokens: 8 })).tokens
+    e.dispose()
+    const [key, ...more] = await synthKeys()
+    check('tuning: the synthetic model has integer decode and one stored record', int8 === 'int8' && !!key && more.length === 0, `${int8}; ${key ? 1 + more.length : 0} records`)
+    if (key) {
+      const good = await op('readonly', (s) => s.get(key))
+      for (const [name, rec] of [
+        ['shapes of strings', { shapes: { head: ['a', 'b'] }, checked: true, rows: true }],
+        ['a shape with NaN', { shapes: { head: [NaN, 4] }, checked: true, rows: true }],
+        ['a shape with a huge number', { shapes: { '0:256': [1e9, 1e9] }, checked: true, rows: true }],
+        ['checked missing', { shapes: good.shapes, rows: true }],
+        ['shapes missing', { checked: true, rows: true }],
+        ['a mode that does not exist', { shapes: { '7:256': [1, 4] }, checked: true, rows: true }],
+        ['a string', 'pop3'],
+      ]) {
+        await op('readwrite', (s) => s.put(rec, key))
+        const r = await settle(createEngine({ modelUrl: synth }), 30000)
+        const g = r.value ? (await r.value.generate(ids, { maxTokens: 8 })).tokens : []
+        const act = r.value?.capabilities.activation
+        r.value?.dispose()
+        await new Promise((res) => setTimeout(res, 200))
+        const now = await op('readonly', (s) => s.get(key))
+        check(`tuning: a stored record with ${name} is replaced and the load works`, r.value && act === 'int8' && same(g, want) && valid(now), r.value ? `${act}; stored now ${JSON.stringify(now).slice(0, 80)}` : say(r))
+      }
+      await op('readwrite', (s) => s.put({ ...good, note: 'extra' }, key))
+      e = await createEngine({ modelUrl: synth })
+      check('tuning: a record with an extra field is read (integer decode, the same tokens)', e.capabilities.activation === 'int8' && same((await e.generate(ids, { maxTokens: 8 })).tokens, want))
+      e.dispose()
+      // maxSeqLen under the self-check's 5 tokens: no failed check stored for the model
+      await op('readwrite', (s) => s.delete(key))
+      e = await createEngine({ modelUrl: synth, maxSeqLen: 2 })
+      const small = e.capabilities.activation
+      const g2 = (await e.generate(ids.slice(0, 1), { maxTokens: 1 })).tokens
+      e.dispose()
+      await new Promise((res) => setTimeout(res, 200))
+      const stored = await op('readonly', (s) => s.get(key))
+      e = await createEngine({ modelUrl: synth })
+      const next = e.capabilities.activation
+      e.dispose()
+      await new Promise((res) => setTimeout(res, 200))
+      check('tuning: maxSeqLen 2 loads with integer decode and stores no record', small === 'int8' && g2.length === 1 && stored === undefined, `${small}; stored ${JSON.stringify(stored)}`)
+      check('tuning: the next load (default maxSeqLen) checks, stores a passed check and runs integer decode', next === 'int8' && (await op('readonly', (s) => s.get(key)))?.checked === true, next)
+    }
+  })
+
+  // ── pooled buffers ──
+  await section('pooled buffers', async () => {
+    let live = 0
+    const cb0 = GPUDevice.prototype.createBuffer
+    const d0 = GPUBuffer.prototype.destroy
+    const dead = new WeakSet()
+    GPUDevice.prototype.createBuffer = function (...a) { live++; return cb0.apply(this, a) }
+    GPUBuffer.prototype.destroy = function () { if (!dead.has(this)) { dead.add(this); live-- } return d0.call(this) }
+    try {
+      const e = await createEngine({ modelUrl: synth, tune: false })
+      const step = async (pop) => { e.debugPop(pop); e.resetCache(); await e.generate(ids, { maxTokens: 12 }) }
+      await step(true)
+      await step(false)
+      const l0 = live
+      for (let i = 0; i < 4; i++) { await step(true); await step(false) }
+      check('pooled buffers: switching integer decode off and on four times leaves no buffer behind', live === l0, `${live - l0} more live buffers`)
+      e.dispose()
+    } finally {
+      GPUDevice.prototype.createBuffer = cb0
+      GPUBuffer.prototype.destroy = d0
+    }
+  })
+
+  if (!dense) return rows
+
+  // ── Bonsai-1.7B ──
+  const url = '/examples/model-1.7b-gguf'
+  const P = denseIds.concat(knownGood) // "The capital of France is Paris. ..." with its known-good continuation
+  await section('1.7B: prompt lookup under a rolling window', async () => {
+    // prompt lookup under a rolling window that evicts during the probation: 'auto' runs 24
+    // tokens of prompt lookup, then continues (with or without it) from the last one, which is
+    // what a reuse turn does from where the probation stopped. 0.30.0 continued at the slot the
+    // turn would have reached without the eviction, past the window.
+    const e = await createEngine({ modelUrl: url, overflow: 'sinks', maxSeqLen: 128 })
+    const prompt = [...P, ...P, ...P.slice(0, 22)]
+    e.resetCache()
+    const r = await e.generate(prompt, { maxTokens: 60, promptLookup: 'auto' })
+    e.resetCache()
+    const a = (await e.generate(prompt, { maxTokens: 24, promptLookup: true })).tokens
+    const b = (await e.generate([], { maxTokens: 36, reuseCache: true, promptLookup: !r.speculation.bailed })).tokens
+    check(`sinks window of 128, ${prompt.length}-token prompt: promptLookup 'auto' = 24 tokens with it, then a reuse turn ${r.speculation.bailed ? 'without' : 'with'} it`, same(r.tokens, [...a, ...b]), `first difference at ${r.tokens.findIndex((t, i) => t !== [...a, ...b][i])} of ${r.tokens.length}`)
+    const rf = await settle(e.generate(P, { maxTokens: Infinity }))
+    check("refused: maxTokens Infinity under overflow 'sinks' (0.30.0 threw a GPU buffer error)", !!rf.error && /maxTokens/.test(rf.error.message), say(rf))
+    e.resetCache()
+    await e.generate(P, { maxTokens: 4 })
+    const snap = await e.saveCache()
+    const rb = await settle(e.restoreCache({ ...snap, base: 3 }))
+    check("refused: a delta snapshot under overflow 'sinks'", !!rb.error && /delta/.test(rb.error.message), say(rb))
+    const rc = await settle(e.restoreCache({ ...snap, roll: { ...snap.roll, cacheLen: 10.5 } }))
+    check('refused: a snapshot whose roll.cacheLen is not a whole number', !!rc.error && /cacheLen/.test(rc.error.message), say(rc))
+    e.dispose()
+  })
+  await section('1.7B: first-token stops under a rolling window', async () => {
+    // a turn that stops on its first token under a rolling window, then a reuse turn: the same
+    // tokens as a cold turn of the whole conversation (0.30.0 fed the prompt's last token twice)
+    const e = await createEngine({ modelUrl: url, overflow: 'sinks', maxSeqLen: 256 })
+    const D = knownGood.slice(0, 9)
+    for (const [name, o] of [['greedy', {}], ['sampled on the GPU', { temperature: 0.7, seed: 2 }], ['sampled on the CPU', { temperature: 0.7, seed: 2, penaltyLastN: 16, repetitionPenalty: 1.1 }], ['promptLookup', { promptLookup: true }]]) {
+      e.resetCache()
+      const cold = (await e.generate([...denseIds, ...D], { maxTokens: 12, ...o })).tokens
+      e.resetCache()
+      const first = (await e.generate(denseIds, { maxTokens: 1, ...o })).tokens[0]
+      e.resetCache()
+      const t1 = await e.generate(denseIds, { maxTokens: 12, stopTokens: [first], ...o })
+      const ctx = e.contextTokens
+      const t2 = (await e.generate(D, { maxTokens: 12, reuseCache: true, ...o })).tokens
+      check(`sinks, ${name}: a turn stopped on its first token, then a reuse turn = the cold turn`, t1.tokens.length === 0 && ctx === denseIds.length && same(t2, cold), `contextTokens ${ctx}; [${t2.slice(0, 8)}...] vs [${cold.slice(0, 8)}...]`)
+    }
+    e.dispose()
+  })
+  await section('1.7B: integer decode check in prompt lookup', async () => {
+    // prompt lookup with integer prefill: integer decode's per-token check now runs inside it
+    const prompt = [...P, ...P.slice(0, 20)]
+    const ref = await createEngine({ modelUrl: url, tune: false })
+    const i1 = (await ref.generate(prompt, { maxTokens: 12 })).tokens
+    const pl = await ref.generate(prompt, { maxTokens: 12, promptLookup: true })
+    check('promptLookup with integer prefill: plain decoding\'s tokens, with drafts accepted', ref.capabilities.activation === 'int8' && ref.popPrefill && same(pl.tokens, i1) && pl.speculation.accepted > 0, `${pl.speculation.accepted} accepted`)
+    const fr = await ref.generate(prompt, { maxTokens: 12, promptLookup: { ngramSize: 2.5, maxDraft: 2.5 } })
+    check('promptLookup { ngramSize: 2.5, maxDraft: 2.5 }: plain decoding\'s tokens (0.30.0: every token 0)', same(fr.tokens, i1), `[${fr.tokens}]`)
+    ref.dispose()
+    // a failing check (the test hook fails the k-th one) inside prompt lookup gives what it gives
+    // in plain decoding: the tokens before it, then the float kernels from that state on
+    const faulted = async (k, o) => {
+      globalThis.__POP_FAULT = k
+      const eT = await createEngine({ modelUrl: url, tune: false })
+      delete globalThis.__POP_FAULT
+      const g = (await eT.generate(prompt, { maxTokens: 12, ...o })).tokens
+      const act = eT.capabilities.activation
+      eT.dispose()
+      return { g, act }
+    }
+    for (const k of [1, 4, 6]) {
+      const pl = await faulted(k, { promptLookup: true })
+      const plain = await faulted(k, {})
+      check(`promptLookup, integer decode's check failing at token ${k}: the earlier tokens, then the float kernels, as in plain decoding`, pl.act === 'f32' && plain.act === 'f32' && same(pl.g, plain.g) && same(pl.g.slice(0, k - 1), i1.slice(0, k - 1)), `[${pl.g}] vs plain [${plain.g}]`)
+    }
+  })
+  return rows
+}
+
+let fail = 0
+console.log(`===== ${browserName()} =====`)
+const rows = await runInBrowser(server, pageRun, { synthIds, denseIds: fx.ids, knownGood: fx.known_good, dense }, { timeoutMs: 30 * 60000 })
+server.close()
+const list = Array.isArray(rows) ? rows : [['the page ran and returned its result', false, rows?.err ?? JSON.stringify(rows)]]
+for (const [name, ok, detail] of list) {
+  console.log(`  [${ok ? 'PASS' : 'FAIL'}] ${name}${detail ? '  ' + detail : ''}`)
+  if (!ok) fail++
+}
+if (!dense) console.log(`  [skip] the 1.7B cases: ${process.env.ENGINE_DENSE === '0' ? 'ENGINE_DENSE=0' : 'examples/model-1.7b-gguf is not staged'}`)
+console.log(fail ? `\nENGINE EDGE GATE FAIL (${fail})` : '\nENGINE EDGE GATE PASS')
+process.exit(fail ? 1 : 0)

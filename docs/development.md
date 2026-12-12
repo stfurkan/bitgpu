@@ -110,6 +110,15 @@ npm run test:lost                            # device loss, no weights needed (a
                                              #   wait 5 s plus twice the 300-token prefill they run before their kill point,
                                              #   timed in that browser (5.2 s on the 1.7B in Firefox 162); the call must still
                                              #   reject within a second of the loss. LOST_DENSE=0 leaves out the 1.7B
+npm run test:engine                          # engine calls at their edges (also in CI): dispose() during and before calls (the
+                                             #   disposed error, not a device loss), resetCache() taking its place in the call
+                                             #   queue, the inputs 0.30.0 crashed on or turned into garbage (refused, the
+                                             #   conversation untouched) and those it ran (the same tokens), bad stored tuning
+                                             #   records replaced, a tiny maxSeqLen storing no failed check, pooled buffers
+                                             #   released; with the 1.7B staged also prompt lookup and first-token stops under a
+                                             #   rolling window and integer decode's check inside prompt lookup. ENGINE_DENSE=0
+                                             #   leaves out the 1.7B; DIST=<dir> runs it against another build's dist/;
+                                             #   BROWSER=firefox / safari
 npm run test:worker                          # bitgpu/worker + bitgpu/worker/host (also in CI), not isolated and under COOP +
                                              #   COEP require-corp: the worker's tokens against bitgpu/chat on the main thread
                                              #   (synthetic model, and the 1.7B when staged; greedy, seeded, stream, tools,

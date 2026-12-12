@@ -57,6 +57,35 @@ await engine.generate(promptTokenIds, { repetitionPenalty: 1.15, noRepeatNgramSi
 engine.dispose()
 ```
 
+### One call at a time, and inputs
+
+The engine has one KV cache, so its calls run one at a time in the order they are made:
+`generate`, `prefill`, `forward`, `saveCache` and `restoreCache` wait for the call before them.
+`resetCache()` returns at once and takes its place in that order too: with no call running or
+waiting it clears the conversation immediately, as before; otherwise the clear happens after the
+calls made before it (and before the ones made after it), and `bitgpu/chat`'s `contextTokens`
+reads 0 meanwhile. Up to 0.30.0 it cleared at once even under a running call, which could land
+in the middle of it (a reuse turn on a hybrid model fed token 0 at position -1, a snapshot came
+back without its tokens). So `engine.restoreCache(snap); engine.resetCache()` without an `await`
+between them now ends with an empty conversation, and `engine.resetCache(); engine.prefill(ids)`
+ends with the prefilled one, as it always did.
+
+Calls check their inputs before they change anything, and refuse what 0.30.0 crashed on or
+turned into garbage, with a `RangeError` or `TypeError` that names the input: token ids that
+are not numbers in `[0, vocab)` (an id past the vocabulary, a negative one, NaN or null read a
+wrong embedding row), a `maxTokens` that is NaN (or `Infinity` under `overflow: 'sinks'`), a
+`topK` that is NaN or not a whole number when it is used (sampling, penalties, a
+`candidateFilter`, `logprobs`), a `repetitionPenalty` that is not above 0, `seed: Infinity`,
+and in `restoreCache` a snapshot whose ids, `data` or `roll.cacheLen` are not what `saveCache`
+writes, or a delta snapshot under `overflow: 'sinks'`. `createEngine` refuses a `syncSteps` that
+is not a whole number and a `maxSeqLen` that is NaN before it loads anything. What 0.30.0 ran
+still runs, with the same tokens: typed arrays of ids, an id that is not a whole number (read as
+its whole part), a `maxTokens` below 1 (prefill only) or `Infinity` (until the window is full), a
+`topK` past the vocabulary or one that greedy decoding does not use, seeds that are NaN or
+negative (seeded as 0). A fractional `maxTokens` of 1 or more is rounded up (0.30.0 gave that many
+tokens with `promptLookup` and threw elsewhere), a fractional `maxSeqLen` is its whole part, and
+the sizes in `promptLookup: { ngramSize, maxDraft }` are taken as whole numbers.
+
 ### Before loading: `checkWebGPU()` and `checkModelFit()`
 
 `checkWebGPU()` asks for an adapter the way `createEngine` does, without creating a device, and
@@ -161,8 +190,11 @@ try {
 ```
 
 `dispose()` is not a loss: it resolves `engine.lost` with reason `'destroyed'` without calling
-`onDeviceLost`, and calls made after it fail as they did before (on the destroyed device, not
-with `DeviceLostError`).
+`onDeviceLost`. Since 0.30.1 the calls running or queued when it is called, and every call made
+after it, reject at once with a plain `Error` ("bitgpu: this engine was disposed"), not
+`DeviceLostError`; `resetCache()` after it does nothing and does not throw. (Up to 0.30.0 those
+calls ran on the destroyed device: a `generate` failed with a `mapAsync` AbortError, while a
+`prefill` or `restoreCache` resolved as if it had done its work.)
 
 ### Rows in place of tokens (`embeds`)
 
