@@ -375,7 +375,8 @@
       $('prog').hidden = true;
       status(['err', 'The browser took the GPU away from this page, so the model stopped. Reload the page to continue.']);
     };
-    const dropSession = () => { if (sessKey) idbOp('readwrite', (s) => s.delete(sessKey)).catch(() => {}); };
+    // the key as it is now: the store opens later, by when a load may have cleared sessKey
+    const dropSession = () => { const k = sessKey; if (k) idbOp('readwrite', (s) => s.delete(k)).catch(() => {}); };
 
     // ── load ──
     // chat: a Chat from createRecoverableChat; chat.engine is the engine under it now.
