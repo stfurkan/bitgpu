@@ -46,9 +46,10 @@ export interface RecoverableChatOptions {
   retry?: 'before-output' | 'never'
   /** Recoveries in a row without a call completing in between (default 3). The first starts at
    *  once, later ones wait 250, 500, 1000 ... ms (at most 4 s). A `create()` that fails with a
-   *  DeviceLostError, or with a WebGPUUnavailableError (no adapter yet, as Safari gives for a
-   *  while after its GPU process restarts), counts as one and is tried again. Past the cap the
-   *  DeviceLostError reaches the call, and every later call. */
+   *  DeviceLostError, or with a WebGPUUnavailableError (no adapter: requestAdapter() can give
+   *  none after the GPU process ended; Safari 27.2 gave none until the page was reloaded),
+   *  counts as one and is tried again. Past the cap the DeviceLostError reaches the call, and
+   *  every later call. */
   maxRecoveries?: number
   /** Wait until the page is visible again before creating the new engine (default true; there
    *  is no document in a worker, so it does not wait there). */
@@ -170,8 +171,8 @@ export async function createRecoverableChat(o: RecoverableChatOptions): Promise<
         try {
           next = await o.create()
         } catch (e) {
-          // Lost again while loading, or no adapter yet (WebKit's requestAdapter() gives none
-          // for a while after its GPU process died; up to 0.30.2 that reached the call at once):
+          // Lost again while loading, or no adapter (requestAdapter() can give none after the GPU
+          // process ended; up to 0.30.2 that reached the call at once):
           // try again, after the next wait. A load that fails for another reason: the caller
           // hears it.
           if (isLost(e)) {
