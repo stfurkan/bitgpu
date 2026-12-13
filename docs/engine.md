@@ -148,7 +148,11 @@ switches over `phase` with no default branch now also sees `'aux'`.
 A browser can take the GPU device away from a page: a driver reset, a crash of the browser's GPU
 process, the system reclaiming the GPU, and on some platforms a tab moved to the background.
 Safari also loses it when one submission runs for about 3 seconds (the engine sizes its work to
-stay well under that, see [WebKit](#webkit)), and it has lost it on very heavy pages: the full
+stay well under that, see [WebKit](#webkit)), time spent waiting for memory the system swapped out
+included (see [the buffer wake](#an-idle-engine-under-memory-pressure-the-buffer-wake)); such a
+loss of Safari's GPU process can be reported with reason `'destroyed'`, which the engine reports
+as a `DeviceLostError` like any loss it did not cause by `dispose()`. It has also lost it on very
+heavy pages: the full
 verify page (`examples/verify.html`) loses the device in its q8 section on Safari 27.2 on an M1,
 since 0.24.1 at least.
 
@@ -171,6 +175,9 @@ After a loss:
   `bitgpu/vision` an encode refused before the tower runs (aborted, disposed, a picture or token
   range it cannot use) or aborted on its signal while it runs. They reject at once (0.30.1:
   251-253 ms later in Chrome on an M1, for every one of them).
+- A loss while `createEngine` runs rejects it with `DeviceLostError` at once, wherever the load
+  is waiting (up to 0.30.2 a loss after the weights were in could leave it waiting for good where
+  the lost device never settles its GPU promises, as Safari can).
 - `err.info` holds the browser's `reason` and `message`. Test `err.name === 'DeviceLostError'`:
   the name holds for an error from any entry, from `bitgpu/worker` and from a copy of the
   classes a CDN gave another entry, where `instanceof` would not.
@@ -697,6 +704,62 @@ candidates at the first load: with the loops written out the best shape moved, a
 was too noisy there to find it (its picks decoded 3-10% slower). The load-time self-check
 still runs once and is stored. A record stored by 0.24 is not read (the key changed), so an
 upgrade runs that check once more.
+
+##### An idle engine under memory pressure: the buffer wake
+
+When the system runs short of memory, macOS compresses or swaps out the memory of GPU buffers
+that have not been used for a while: the weights and caches of an engine that sits idle (a chat
+waiting for its user, a page in the background while other tabs or apps load). The next
+submission that uses one of those buffers waits until all of it is back, however little of it
+the kernels read: reading one word of a buffer pages in the whole buffer. In Safari that wait
+counts toward the 3 second limit, so the first prefill segment after a pause can lose the
+device although its own GPU work takes milliseconds. On a MacBook Air M1 with 8 GB, Safari 27.2,
+with eight Bonsai-8B engines loaded and used one after another while a 1.7B engine sat idle for
+about 45 s (swap at 12.7-13.2 GB), that first segment took 1.4 to 5.9 s and lost the device in
+5 of 12 runs of 0.30.2. Weights just uploaded behave the same way: an 8B's first prefill there
+took 1.0 to 7.2 s.
+
+Since 0.30.3 the engine first reads one word of each of its buffers (weights, KV cache,
+recurrent state), in small submissions it waits for one at a time, before the first call, before
+the load-time check, and before any call that follows a pause of 2 s or more. In Safari only:
+other browsers do not have the limit. The submissions are sized by time: the first takes at most
+4 MB of buffers, each next one as many bytes as the one before managed in 0.5 s, at most twice
+as many and never more than 16 MB (a buffer larger than that goes alone). Under the pressure
+above, 16 MB took up to 0.7 s and 64 MB took 2.9 to 6.6 s (one of those lost the device), hence
+the cap. The calls and their results are unchanged: the wake reads, it writes nothing, and
+`npm run test:engine` forces it on every call in Chrome and Firefox and compares tokens, logits
+and snapshot bytes with it off.
+
+Measured on the same machine (swap 10.7-14.4 GB when the timed call started):
+
+| idle engine, while other engines load and run | 0.30.2 | 0.30.3 |
+| --- | --- | --- |
+| Bonsai 1.7B, eight Bonsai-8B engines | first submission 2.1-3.3 s; device lost in 1 of 6 runs | wake: 23 submissions (351 MB), 1.5-3.7 s in all, the longest 0.19-2.1 s; first submission of the call 54-71 ms; no device lost in 6 runs (in one, Safari ended the page during the wake) |
+| Bonsai 8B, ten Bonsai-4B engines | first submission 3.1-3.2 s; device lost in 3 of 3 runs | wake: 86-88 submissions (1250 MB), 8.7-11.9 s in all, the longest 0.55-0.73 s; first submission of the call 0.37, 0.39 and 2.9 s; no device lost in 3 runs |
+
+Decode and prefill speed do not change (1.7B: 78.0 and 76.9 tok/s, a 512-token prefill 1.47 and
+1.49 s; ternary 2B: 53.8 and 55.5 tok/s, 2.31 and 2.30 s; three interleaved rounds).
+
+What it does not prevent:
+
+- **One very large buffer.** A buffer is the smallest unit that pages in, so a submission that
+  reads one is as long as that buffer's page-in (binding only a range of it does not help: one
+  word at each 16 MB of the 8B's 74 MB buffer took 477, 1, 1, 0 and 1 ms). Under the pressure
+  above the 1.7B's 37 MB embedding took up to 2.1 s alone, and an 8B's 74 MB embedding or head,
+  just loaded, 4.2-7.3 s, which lost every device of the page. The largest buffers are the
+  embedding and LM head matrices (37 MB on the 1.7B, 74 MB each on the 8B, 121-152 MB on the ternary 2B and 4B,
+  242 MB each on the ternary 9B, 152-303 MB on the 27B models), and on the 27B models some fused
+  weight matrices of 17-43 MB. Splitting them into smaller buffers at load would bound this; it
+  is not done.
+- **Memory swapped out again during the wake.** On the 8B the wake took 9-12 s under that
+  pressure, and in one run the call's first submission still took 2.9 s: what was read first
+  had been swapped out again by the time the call ran.
+- **Safari ending the page itself.** Under the same pressure Safari has also ended the page's
+  web process (the automation session reports "invalid session id"; no device loss is
+  reported). Nothing in the page can prevent that.
+- **The cost.** A call after a pause pays for the wake even when nothing was paged out
+  (Safari 27.2, M1, a call of 8 tokens after a 3 s pause: 1.7B 217 -> 293 ms, ternary 2B
+  298 -> 468 ms, three interleaved rounds each); a call within 2 s of the previous one does not wake.
 
 #### On NVIDIA
 

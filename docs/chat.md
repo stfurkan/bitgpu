@@ -346,7 +346,10 @@ What it guarantees:
   `WebGPUUnavailableError` (no adapter yet: Safari's `requestAdapter()` can give none for a
   while after its GPU process restarts; up to 0.30.2 that error reached the call at once) is
   tried again after the next wait. Past the cap the `DeviceLostError` reaches the call and every
-  later one.
+  later one. In Safari 27.2 (M1) a loss caused by WebKit's 3 s limit left the page with no
+  adapter at all: `requestAdapter()` gave none for the 120 s it was asked, and gave one 1 s after
+  the page was reloaded. There no recovery inside the page can succeed; when the error reaches
+  your calls, offer a reload.
 - **Snapshots**: a `ChatSnapshot` saved before the loss is plain data and `restore()`s into the
   new engine. `save()` right after a recovery returns `null` (the new engine holds no
   conversation until a turn runs); a prewarm is not replayed, so call `prewarm()` again if you

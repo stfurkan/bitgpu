@@ -212,6 +212,10 @@ reply had started rejects with `DeviceLostError` and the next call works; `onRec
 info })` is called on the page after each replacement. The new engine also gets the vision
 encoder when one was loaded. Recovery runs in the worker because the engine, the chat and the
 encoder are all there; `createRecoverableChat` on the page does not apply to a `RemoteChat`.
+Since 0.30.3 a new engine that finds no adapter yet is tried again within `maxRecoveries`, as a
+lost one is ([chat.md](chat.md#surviving-a-lost-gpu-device-createrecoverablechat)); after Safari's
+3 s limit ended its GPU process, a page got no adapter until it was reloaded (Safari 27.2, measured
+on the page itself, not in a worker).
 
 ## The protocol
 
