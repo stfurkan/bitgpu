@@ -287,6 +287,23 @@ in `raw`; the calls before it are complete, and the turn is not kept in the cach
 removed from the candidates, so the model continues with text or ends. `0` keeps the tools in
 the prompt but allows no call; with a forced tool or `'required'` it must be at least 1.
 
+Once no further call may open, models often keep writing: stray closing tags such as
+`</function> </tool_call>` until they stop. `stopAtMaxToolCalls: true` (0.31.0) ends the reply
+right after the `n`-th call has closed instead: only the end-of-turn token is allowed there, so
+`text` holds what came before and between the calls and nothing after them:
+
+```ts
+const r = await chat.send(messages, { tools, maxToolCalls: 1, stopAtMaxToolCalls: true })
+// r.finishReason === 'tool_calls', r.toolCalls.length === 1, nothing written after the call
+```
+
+The turn ends as any reply with calls does (`finishReason: 'tool_calls'`; `'length'` if
+`maxTokens` cut it first) and stays in the KV cache, so the next turn with the tool results
+extends it. With fewer calls than `n` the reply goes on as usual; without `maxToolCalls`, or with
+`0`, the option does nothing. The default is `false`: replies continue as in 0.30.4.
+`createRecoverableChat` and `bitgpu/worker` pass it through; a worker host from 0.30.x ignores it
+(its chat does not know the option), so the reply then continues as before.
+
 ### Nullable and `$ref` parameters
 
 Tool `parameters` take the same schema forms as `format` (`$ref` with `$defs`, nullable values,

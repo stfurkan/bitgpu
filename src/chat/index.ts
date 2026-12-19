@@ -167,6 +167,14 @@ export interface ChatSendOptions {
    *  opened, no further one may open (the model continues with text or ends). A non-negative
    *  integer; at least 1 with toolChoice { name } or 'required'. Unset: no limit. */
   maxToolCalls?: number
+  /** With `maxToolCalls` (1 or more): end the reply right after that many calls have closed,
+   *  at the model's end-of-turn token, instead of letting it go on (once no further call may
+   *  open, models often write stray closing tags such as `</function> </tool_call>` until they
+   *  stop). The turn ends as any reply that made calls does (`finishReason: 'tool_calls'`, the
+   *  text before and between the calls in `text`) and stays in the KV cache, so giving back the
+   *  results extends it. Default false (the reply continues as before). No effect without
+   *  `maxToolCalls`, with `maxToolCalls: 0`, or when fewer calls are made. */
+  stopAtMaxToolCalls?: boolean
   /** Fired as each completed tool call is parsed during streaming. */
   onToolCall?: (call: ToolCall) => void
   /** Constrained decoding. `'json'` guarantees the reply is one complete, valid JSON value with
@@ -584,7 +592,7 @@ export async function createChat(engine: Engine, options: ChatOptions): Promise<
     const fixed = msgs.map((m) => (m.role === 'assistant' && m.tool_calls?.length ? { ...m, tool_calls: m.tool_calls.map((c) => ({ ...c, arguments: fix(c.arguments) as Record<string, unknown> })) } : m))
     return tk.applyChatTemplate(fixed, o)
   }
-  function prepareTools(tools: ChatTool[], choice: ToolChoice, maxCalls?: number): PreparedTools {
+  function prepareTools(tools: ChatTool[], choice: ToolChoice, maxCalls?: number, stopAtMax?: boolean): PreparedTools {
     validateTools(tools, choice)
     if (maxCalls !== undefined) {
       if (!Number.isSafeInteger(maxCalls) || maxCalls < 0) throw new Error(`bitgpu/chat: maxToolCalls must be a non-negative integer (got ${maxCalls})`)
@@ -602,6 +610,7 @@ export async function createChat(engine: Engine, options: ChatOptions): Promise<
       forced: typeof choice === 'object' ? choice.name : null,
       ...(choice === 'required' ? { required: true } : {}),
       ...(maxCalls !== undefined ? { maxCalls } : {}),
+      ...(maxCalls !== undefined && stopAtMax ? { stopAtMax: true } : {}),
       format: toolFormat,
       ids: { open, close, eos: tk.eosTokenId, thinkOpen: tk.tokenToId('<think>'), thinkClose: tk.tokenToId('</think>') },
     }
@@ -655,7 +664,7 @@ export async function createChat(engine: Engine, options: ChatOptions): Promise<
       throw new Error(`bitgpu/chat: toolChoice ${JSON.stringify(o.toolChoice)} needs tools, and none were given`)
     const toolsGiven = o.tools !== undefined && o.tools.length > 0 && o.toolChoice !== 'none'
     if (toolsGiven && json) throw new Error('bitgpu/chat: tools cannot be combined with format (a constrained-JSON reply has no room for tool calls)')
-    const prep = toolsGiven ? prepareTools(o.tools as ChatTool[], o.toolChoice ?? 'auto', o.maxToolCalls) : null
+    const prep = toolsGiven ? prepareTools(o.tools as ChatTool[], o.toolChoice ?? 'auto', o.maxToolCalls, o.stopAtMaxToolCalls) : null
     const toolsKey = prep ? JSON.stringify(prep.tools) : null
     // format wins over think (a think block cannot be valid JSON); a FORCED or required tool
     // call also implies think: false (the reply opens with the enforced call).

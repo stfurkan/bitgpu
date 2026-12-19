@@ -545,6 +545,8 @@ export interface PreparedTools {
   required?: boolean
   /** no further <tool_call> may open after this many calls (unset: no limit) */
   maxCalls?: number
+  /** with maxCalls (1 or more): once that many calls have closed, only eos may follow */
+  stopAtMax?: boolean
 }
 
 /** Per-step candidate filter for tool turns. Auto mode: free text (everything permitted) until
@@ -552,7 +554,8 @@ export interface PreparedTools {
  *  text again (another call, prose, or eos). Forced mode: the FIRST token must be <tool_call>,
  *  the body is constrained to the named tool, and after </tool_call> only eos is permitted.
  *  Required mode: the first token must be <tool_call> (any tool), then auto. With `maxCalls`,
- *  <tool_call> is removed from the candidates once that many calls have opened.
+ *  <tool_call> is removed from the candidates once that many calls have opened, and with
+ *  `stopAtMax` too only eos is permitted once the last of them has closed.
  *  Call advance() with each emitted token to move the real machine. */
 export function makeToolFilter(table: TokenByteTable, prep: PreparedTools, startInThink = false): {
   filter: (ids: Uint32Array | number[]) => number[]
@@ -685,7 +688,9 @@ export function makeToolFilter(table: TokenByteTable, prep: PreparedTools, start
           return
         case S.BODY:
           if (id === ids.close) {
-            state = forced ? S.EOS : S.TEXT
+            // (stopAtMax: the last call allowed has closed, so the reply ends here, at eos, instead
+            // of going on with text the model often fills with stray closing tags)
+            state = forced || (prep.stopAtMax && opened >= limit) ? S.EOS : S.TEXT
             body = null
             textTail = ''
             return

@@ -18,7 +18,7 @@
 import { readFileSync, existsSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { BONSAI2_SAMPLING, BONSAI_27B_SAMPLING, createChat, ChatTokenizer, StopScanner, ThinkSplitter, ThinkBudget, ToolBodyMachine, ToolBodyMachineXml, ToolCallSplitter, parseToolCall, parseToolCallXml, validateTools, type ChatMessage, type ChatTool } from '../src/chat/index'
+import { BONSAI2_SAMPLING, BONSAI_27B_SAMPLING, createChat, ChatTokenizer, StopScanner, ThinkSplitter, ThinkBudget, ToolBodyMachine, ToolBodyMachineXml, ToolCallSplitter, parseToolCall, parseToolCallXml, validateTools, type Chat, type ChatMessage, type ChatResult, type ChatSendOptions, type ChatTool } from '../src/chat/index'
 import { JsonMachine, TokenByteTable, validateJsonSchema, type JsonSchema } from '../src/chat/json'
 import type { Engine, GenerateOptions, GenerateResult } from '../src/types'
 
@@ -3037,6 +3037,100 @@ await (async () => {
       try { await chat.save({ delta: true }) } catch (x) { se = (x as Error).message }
       check(`${c.label}: save({ delta: true }) after a system-only prewarm`, se === '', se)
     }
+  }
+})()
+
+// (T3) stopAtMaxToolCalls: the reply ends at eos right after the last call maxToolCalls allows
+// has closed (the "model" would go on with stray closing tags); default unchanged
+await (async () => {
+  const U = (content: string): ChatMessage => ({ role: 'user', content })
+  const T: ChatTool[] = [
+    { type: 'function', function: { name: 'get', parameters: { type: 'object', required: ['q'], properties: { q: { type: 'string' } } } } },
+    { type: 'function', function: { name: 'ping' } },
+  ]
+  const jcall = (name: string, args: Record<string, unknown>): string => `\n{"name": "${name}", "arguments": ${JSON.stringify(args)}}\n`
+  const xcall = (name: string, args: Record<string, unknown>): string => `\n<function=${name}>\n${Object.entries(args).map(([k, v]) => `<parameter=${k}>\n${v}\n</parameter>\n`).join('')}</function>\n`
+  for (const { fmt, template, body } of [{ fmt: 'json', template: CHATML_TEMPLATE, body: jcall }, { fmt: 'xml', template: QWEN35_XML_TEMPLATE, body: xcall }] as const) {
+    const { json, config } = miniTokenizer(template)
+    const tk = new ChatTokenizer(json, config)
+    const id = (ch: string): number => tk.encode(ch, false)[0]
+    const OPEN = tk.tokenToId('<tool_call>') as number, CLOSE = tk.tokenToId('</tool_call>') as number, EOS = tk.eosTokenId
+    const chars = (s: string): number[][] => [...s].map((c) => [id(c)])
+    // after each close the "model" ranks stray text first and eos second
+    const junk = [...' </function> </tool_call>'].map((c) => [id(c), EOS])
+    const callSteps = (name: string, args: Record<string, unknown>): number[][] => [[OPEN], ...chars(body(name, args)), [CLOSE]]
+    const run = async (steps: number[][], o: ChatSendOptions, chat?: Chat): Promise<{ r: ChatResult; chat: Chat; generated: number[][] }> => {
+      const generated: number[][] = []
+      const eng = {
+        async generate(ids: number[], g: GenerateOptions = {}): Promise<GenerateResult> {
+          generated.push(ids)
+          const tokens: number[] = []
+          for (const step of steps) {
+            if (tokens.length >= (g.maxTokens ?? 512)) break
+            const perm = g.candidateFilter ? g.candidateFilter(Uint32Array.from(step), new Float32Array(step.length)) : step
+            const chosen = step.find((b) => perm.includes(b))
+            if (chosen === undefined) throw new Error('no permitted token')
+            if (g.stopTokens?.includes(chosen)) break
+            tokens.push(chosen)
+            g.onToken?.(chosen)
+          }
+          return { tokens, prefillMs: 1, decodeMs: 1, tokensPerSecond: 1, timing: { recordMs: 0, gpuMs: 0, readbackMs: 0 } }
+        },
+        async prefill() { return { prefillMs: 1 } },
+        resetCache() {},
+      } as never as Engine
+      const c = chat ?? (await createChat(eng, { tokenizer: { json, config } }))
+      return { r: await c.send([U('go')], o), chat: c, generated }
+    }
+    const one = [...chars('Checking.'), ...callSteps('get', { q: 'x' }), ...junk, [EOS]]
+    const off = await run(one, { tools: T, maxToolCalls: 1 })
+    check(`${fmt}: without stopAtMaxToolCalls the reply goes on past the last call (as in 0.30.4)`, off.r.text === 'Checking. </function> </tool_call>' && off.r.toolCalls.length === 1 && off.r.finishReason === 'tool_calls', JSON.stringify(off.r.text))
+    const on = await run(one, { tools: T, maxToolCalls: 1, stopAtMaxToolCalls: true })
+    check(`${fmt}: with it the reply ends at eos right after the call closes: no trailing text, 'tool_calls'`, on.r.text === 'Checking.' && on.r.toolCalls.length === 1 && on.r.toolCalls[0].name === 'get' && on.r.tokens[on.r.tokens.length - 1] === CLOSE && on.r.finishReason === 'tool_calls', JSON.stringify([on.r.text, on.r.tokens.slice(-2)]))
+    // two calls allowed: text after the first, the end after the second
+    const two = [...callSteps('ping', {}), ...chars(' then'), ...callSteps('get', { q: 'y' }), ...junk, [EOS]]
+    const t2 = await run(two, { tools: T, maxToolCalls: 2, stopAtMaxToolCalls: true })
+    check(`${fmt}: maxToolCalls 2: text after the first call, the end right after the second`, t2.r.text === ' then' && t2.r.toolCalls.map((c) => c.name).join() === 'ping,get' && t2.r.tokens[t2.r.tokens.length - 1] === CLOSE, JSON.stringify(t2.r.text))
+    // fewer calls than allowed: the reply continues as usual
+    const few = await run([...callSteps('ping', {}), ...chars(' done'), [EOS]], { tools: T, maxToolCalls: 2, stopAtMaxToolCalls: true })
+    check(`${fmt}: fewer calls than maxToolCalls: the reply goes on and ends at its own eos`, few.r.text === ' done' && few.r.toolCalls.length === 1)
+    // 'required' and maxToolCalls 1
+    const req = await run([...callSteps('get', { q: 'z' }), ...junk, [EOS]], { tools: T, toolChoice: 'required', maxToolCalls: 1, stopAtMaxToolCalls: true })
+    check(`${fmt}: toolChoice 'required' + maxToolCalls 1: one call, then the end`, req.r.text === '' && req.r.toolCalls.length === 1 && req.r.finishReason === 'tool_calls')
+    // no effect without maxToolCalls, or with 0
+    const none = await run(one, { tools: T, stopAtMaxToolCalls: true })
+    check(`${fmt}: no effect without maxToolCalls`, none.r.text === off.r.text)
+    const zero = await run([...chars('No calls'), ...junk, [EOS]], { tools: T, maxToolCalls: 0, stopAtMaxToolCalls: true })
+    check(`${fmt}: no effect with maxToolCalls 0 (the reply is text until its eos)`, zero.r.text === 'No calls </function> </tool_call>' && zero.r.toolCalls.length === 0)
+    // the turn is kept: giving back the result extends the cache with the tool message only
+    const keep = await run(one, { tools: T, maxToolCalls: 1, stopAtMaxToolCalls: true })
+    const next = await keep.chat.send([U('go'), { role: 'assistant', content: keep.r.text, tool_calls: keep.r.toolCalls }, { role: 'tool', content: 'RESULT' }], { tools: T })
+    const delta = tk.decode(next.inputTokenIds, false)
+    check(`${fmt}: the stopped turn stays in the cache: the tool result extends it (eos re-inserted, then the result)`, next.reusedCache && delta.startsWith(`${tk.eosToken}\n`) && delta.includes('RESULT') && !delta.includes('go'), JSON.stringify(delta.slice(0, 60)))
+    // createRecoverableChat passes the option through
+    const { createRecoverableChat } = await import('../src/chat/index')
+    const steps = one
+    const eng = {
+      async generate(_ids: number[], g: GenerateOptions = {}): Promise<GenerateResult> {
+        const tokens: number[] = []
+        for (const step of steps) {
+          const perm = g.candidateFilter ? g.candidateFilter(Uint32Array.from(step), new Float32Array(step.length)) : step
+          const chosen = step.find((b) => perm.includes(b)) as number
+          if (g.stopTokens?.includes(chosen)) break
+          tokens.push(chosen)
+          g.onToken?.(chosen)
+        }
+        return { tokens, prefillMs: 1, decodeMs: 1, tokensPerSecond: 1, timing: { recordMs: 0, gpuMs: 0, readbackMs: 0 } }
+      },
+      async prefill() { return { prefillMs: 1 } },
+      resetCache() {},
+      dispose() {},
+      lost: new Promise(() => {}),
+    } as never as Engine
+    const rc = await createRecoverableChat({ create: async () => ({ engine: eng, chat: await createChat(eng, { tokenizer: { json, config } }) }) })
+    const rr = await rc.send([U('go')], { tools: T, maxToolCalls: 1, stopAtMaxToolCalls: true })
+    check(`${fmt}: createRecoverableChat passes stopAtMaxToolCalls through`, rr.text === 'Checking.' && rr.toolCalls.length === 1, JSON.stringify(rr.text))
+    rc.dispose()
   }
 })()
 

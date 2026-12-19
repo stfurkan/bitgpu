@@ -260,6 +260,12 @@ async function pageRun(a) {
     out.tool = await chat.send([{ role: 'user', content: 'Weather in Paris?' }], { maxTokens: 120, tools, toolChoice: { name: 'get_weather' }, onToolCall: (c) => calls.push(c) })
     out.toolCallsSeen = calls
     out.json = await chat.send([{ role: 'user', content: 'Give JSON.' }], { maxTokens: 48, format: { json: { schema } } })
+    // stopAtMaxToolCalls (0.31.0): the reply ends right after the one call allowed
+    // (one declared one-digit parameter: the grammar closes the call within a few tokens even on
+    // this random model; a tool without declared parameters takes any key, which it could write forever)
+    const ping = [{ type: 'function', function: { name: 'ping', description: 'Check the connection', parameters: { type: 'object', properties: { n: { type: 'integer', minimum: 0, maximum: 9 } } } } }]
+    out.toolGo = await chat.send([{ role: 'user', content: 'Are you there?' }], { maxTokens: 120, tools: ping, toolChoice: 'required', maxToolCalls: 1 })
+    out.toolStop = await chat.send([{ role: 'user', content: 'Are you there?' }], { maxTokens: 120, tools: ping, toolChoice: 'required', maxToolCalls: 1, stopAtMaxToolCalls: true })
     // restore the snapshot taken after turn 2 and go on from it
     await chat.restore(snap)
     const conv3 = [...conv, { role: 'assistant', content: out.r2.text }, { role: 'user', content: 'Thanks.' }]
@@ -300,6 +306,12 @@ async function pageRun(a) {
     check('stream(): the same tokens, the deltas make the text', eq(got.stream.tokens, ref.stream.tokens) && got.stream.ok)
     check('tools, forced call (XML format): the same tokens and calls; onToolCall on the page', eq(got.tool.tokens, ref.tool.tokens) && eq(got.tool.toolCalls, ref.tool.toolCalls) && eq(got.toolCallsSeen, ref.tool.toolCalls.filter((c) => c.name)), JSON.stringify(got.tool.toolCalls).slice(0, 120))
     check('format with $ref and a nullable member (resolved in the worker): the same tokens', eq(got.json.tokens, ref.json.tokens) && got.json.text === ref.json.text, JSON.stringify(got.json.text).slice(0, 80))
+    {
+      const CLOSE = 245 // </tool_call> in this tokenizer
+      const st = ref.toolStop, go = ref.toolGo
+      check('stopAtMaxToolCalls through the worker: the main thread\'s tokens and call', eq(got.toolStop.tokens, st.tokens) && eq(got.toolStop.toolCalls, st.toolCalls) && got.toolStop.text === st.text && eq(got.toolGo.tokens, go.tokens), `${st.tokens.length} vs ${go.tokens.length} tokens`)
+      check('stopAtMaxToolCalls: the reply ends right after </tool_call> (no text, \'tool_calls\'); without it the same call is followed by more tokens', st.tokens[st.tokens.length - 1] === CLOSE && st.text === '' && st.toolCalls.length === 1 && st.toolCalls[0].name === 'ping' && st.finishReason === 'tool_calls' && eq(go.tokens.slice(0, st.tokens.length), st.tokens) && go.tokens.length > st.tokens.length, JSON.stringify([st.tokens.length, go.tokens.length, st.text, go.text.slice(0, 40)]))
+    }
     check('restore() then a clean append: the same tokens as the main thread', eq(got.r3.tokens, ref.r3.tokens) && got.r3.reusedCache === ref.r3.reusedCache, `reused ${got.r3.reusedCache}`)
     check('a second restore() of the same snapshot is refused (its buffer was transferred)', got.restoreTwice.error && /transferred/.test(got.restoreTwice.error.message), say(got.restoreTwice))
     {
