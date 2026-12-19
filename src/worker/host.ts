@@ -199,6 +199,8 @@ export function serveWorker(o: ServeWorkerOptions = {}): void {
             inc.vision
               ? inc.vision.encode(image, eo)
               : Promise.reject(fail(o.vision ? 'a message holds a picture but no vision encoder is loaded: call loadVision() on the chat first, or pass vision to load()' : "a message holds a picture but this worker serves no pictures: serveWorker({ vision: createVision }) with createVision from 'bitgpu/vision'")),
+          // countTokens of a picture not encoded yet (nothing to plan with until loadVision)
+          plan: (w: number, h: number) => inc.vision?.plan(w, h),
         }
         const [chat] = await Promise.all([
           createChat(engine, { ...chatOpts, fetchJson: tokenizerFetch, vision: visionProxy }),

@@ -3134,5 +3134,74 @@ await (async () => {
   }
 })()
 
+// (T4) countTokens with pictures not encoded yet: the encoder's plan for the size the source
+// states (what send() then uses), or imageTokens; encoded pictures count exactly as before
+await (async () => {
+  const tmpl = readFileSync(join(root, 'test-fixtures', 'templates', 'ternary-bonsai-2.jinja'), 'utf8')
+  const { json, config } = miniTokenizer(tmpl)
+  const tk = new ChatTokenizer(json, config)
+  const HID = 4, ALIGN = 32
+  // a stand-in encoder: a picture of w x h pixels gets ceil(w/32) x ceil(h/32) tokens (at least 2 x 2)
+  const planOf = (w: number, h: number): { tokens: number; grid: [number, number] } => {
+    const g: [number, number] = [Math.max(2, Math.ceil(w / ALIGN)), Math.max(2, Math.ceil(h / ALIGN))]
+    return { grid: g, tokens: g[0] * g[1] }
+  }
+  let encodes = 0
+  const size = (im: Record<string, unknown>): [number, number] => ('naturalWidth' in im ? [im.naturalWidth as number, im.naturalHeight as number] : 'size' in im ? (im.decoded as [number, number]) : [im.width as number, im.height as number])
+  const vision = {
+    encode: async (im: Record<string, unknown>) => { encodes++; const p = planOf(...size(im)); return { rows: new Float32Array(p.tokens * HID).fill(1), grid: p.grid } },
+    plan: (w: number, h: number) => planOf(w, h),
+  }
+  const mk = async (v: unknown = vision) => {
+    const engine = mockEngine(tk)
+    return { engine, chat: await createChat(engine, { tokenizer: { json, config }, ...(v ? { vision: v as never } : {}) }) }
+  }
+  const pic = (image: unknown, text = 'What is this?'): ChatMessage => ({ role: 'user', content: [{ type: 'image', image }, { type: 'text', text }] })
+  const errOf = (f: () => unknown): string => { try { f(); return '' } catch (e) { return `${(e as Error).name}: ${(e as Error).message}` } }
+  const { engine, chat } = await mk()
+  // sources by kind: raw pixels / ImageData / canvas / ImageBitmap (width, height), an <img> (natural size)
+  const sources: Array<[string, Record<string, unknown>]> = [
+    ['raw pixels', { width: 100, height: 70, data: new Uint8Array(100 * 70 * 4) }],
+    ['a canvas or ImageBitmap (width, height)', { width: 333, height: 129 }],
+    ['an <img> (naturalWidth, naturalHeight; its CSS width ignored)', { naturalWidth: 640, naturalHeight: 480, width: 64, height: 48 }],
+  ]
+  for (const [label, src] of sources) {
+    const before = encodes
+    const counted = chat.countTokens([pic(src)])
+    engine.script(['ok'])
+    const r = await chat.send([pic(src)])
+    check(`countTokens with a picture not encoded yet (${label}): the encoder's plan, = the tokens send() then uses, nothing encoded by the count`, counted === r.inputTokenIds.length && encodes === before + 1, `${counted} vs ${r.inputTokenIds.length}`)
+    check(`... and once encoded, the same exact count`, chat.countTokens([pic(src)]) === r.inputTokenIds.length)
+    chat.reset()
+  }
+  // a Blob-like source (no size without decoding it): imageTokens, or the error
+  const blob = { size: 1234, type: 'image/png', decoded: [200, 200] }
+  check('a source whose size cannot be read: throws without imageTokens (as 0.30.4 did for every unencoded picture)', /cannot count a picture that is not encoded yet.*already encoded/.test(errOf(() => chat.countTokens([pic(blob)]))))
+  const withFallback = chat.countTokens([pic(blob)], { imageTokens: 2116 })
+  const textOnly = tk.encode(tk.applyChatTemplate([pic(blob)], { addGenerationPrompt: true, enableThinking: false }), false).length
+  check('... counts imageTokens with it (an estimate: the placeholder counts as those tokens)', withFallback === textOnly - 1 + 2116, `${withFallback}`)
+  check('imageTokens must be a positive integer', ['0', '1.5', 'NaN', '-3'].every((v) => /RangeError: .*imageTokens/.test(errOf(() => chat.countTokens([pic(blob)], { imageTokens: Number(v) })))))
+  check('imageTokens does not change the count of a picture whose size is known, or of an encoded one', chat.countTokens([pic(sources[0][1])], { imageTokens: 5 }) === chat.countTokens([pic(sources[0][1])]))
+  check('an <img> not loaded yet (natural size 0) counts imageTokens', chat.countTokens([pic({ naturalWidth: 0, naturalHeight: 0, width: 10, height: 10 })], { imageTokens: 7 }) === textOnly - 1 + 7)
+  // two pictures, one encoded and one not
+  const enc = await vision.encode({ width: 64, height: 64 })
+  const two: ChatMessage = { role: 'user', content: [{ type: 'image', image: enc }, { type: 'text', text: ' and ' }, { type: 'image', image: { width: 96, height: 32 } }] }
+  const c2 = chat.countTokens([two])
+  engine.script(['ok'])
+  const r2 = await chat.send([two])
+  check('an encoded and a planned picture in one message: = the tokens send() uses', c2 === r2.inputTokenIds.length, `${c2} vs ${r2.inputTokenIds.length}`)
+  // no encoder, or one without plan: imageTokens or the error, as before
+  const bare = await mk(null)
+  check('no encoder: an unencoded picture throws without imageTokens, counts it with', /already encoded/.test(errOf(() => bare.chat.countTokens([pic({ width: 64, height: 64 })]))) && bare.chat.countTokens([pic({ width: 64, height: 64 })], { imageTokens: 9 }) === textOnly - 1 + 9)
+  const noPlan = await mk({ encode: vision.encode })
+  check('an encoder without plan: the same', /already encoded/.test(errOf(() => noPlan.chat.countTokens([pic({ width: 64, height: 64 })]))))
+  const undef = await mk({ encode: vision.encode, plan: () => undefined })
+  check('a plan that gives nothing (a worker with no encoder loaded yet): imageTokens or the error', undef.chat.countTokens([pic({ width: 64, height: 64 })], { imageTokens: 3 }) === textOnly - 1 + 3 && /already encoded/.test(errOf(() => undef.chat.countTokens([pic({ width: 64, height: 64 })]))))
+  const { createRecoverableChat } = await import('../src/chat/index')
+  const rc = await createRecoverableChat({ create: async () => { const m = await mk(); return { engine: Object.assign(m.engine, { lost: new Promise(() => {}), dispose() {} }) as never, chat: m.chat } } })
+  check('createRecoverableChat passes imageTokens through', rc.countTokens([pic(blob)], { imageTokens: 2116 }) === withFallback && rc.countTokens([pic(sources[1][1])]) === chat.countTokens([pic(sources[1][1])]))
+  rc.dispose()
+})()
+
 console.log(failures === 0 ? '\nALL CHAT CHECKS PASSED' : `\n${failures} CHAT CHECK(S) FAILED`)
 process.exit(failures === 0 ? 0 : 1)

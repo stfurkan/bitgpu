@@ -47,6 +47,9 @@ export interface WorkerCountOptions {
   tools?: ChatTool[]
   reasoningEffort?: ReasoningEffort
   preserveThinking?: boolean
+  /** As in Chat.countTokens: the count of a picture not encoded yet whose size the worker cannot
+   *  read or plan (a Blob, or no encoder loaded yet). A worker host from 0.30.x ignores it. */
+  imageTokens?: number
 }
 
 /** Options for {@link WorkerClient.load}. */

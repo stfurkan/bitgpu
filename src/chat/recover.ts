@@ -279,7 +279,7 @@ export async function createRecoverableChat(o: RecoverableChatOptions): Promise<
     // the same pump as Chat.stream, over this wrapper's send (which retries before output)
     stream: (messages: ChatMessage[], options: ChatSendOptions = {}): AsyncGenerator<string, ChatResult> => streamOf(send, messages, options),
     prewarm: (messages: ChatMessage[], opts?: { tools?: ChatTool[] }) => call((c) => c.prewarm(messages, opts), () => false),
-    countTokens: (messages: ChatMessage[], opts?: { addGenerationPrompt?: boolean; think?: boolean; tools?: ChatTool[]; reasoningEffort?: ReasoningEffort; preserveThinking?: boolean }) => {
+    countTokens: (messages: ChatMessage[], opts?: { addGenerationPrompt?: boolean; think?: boolean; tools?: ChatTool[]; reasoningEffort?: ReasoningEffort; preserveThinking?: boolean; imageTokens?: number }) => {
       if (disposed) throw disposedError()
       return cur.chat.countTokens(messages, opts)
     },

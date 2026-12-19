@@ -419,7 +419,8 @@ What it guarantees:
   counts toward `maxRecoveries`; past it the `DeviceLostError` is what calls get.
 - A send whose `signal` aborts while it waits for a recovery (on a hidden page that can be a
   long wait) rejects at once with the signal's reason; the recovery goes on for later calls.
-- After `dispose()` every method, `countTokens` included, throws.
+- After `dispose()` every method, `countTokens` included, throws. `countTokens` (with its
+  `imageTokens`) and `stopAtMaxToolCalls` pass through to the current chat.
 
 The result is a `Chat` with three more members: `engine` (the current one), `recoveries`
 (recoveries since the last completed call) and `dispose()` (release the current parts and
@@ -458,7 +459,22 @@ await chat.send([first, { role: 'assistant', content: r.text }, { role: 'user', 
   the list. System messages cannot hold pictures (the template refuses).
 - `chat.save()` keeps the encoded pictures in the snapshot, and `chat.restore()` brings them
   back: a restored conversation continues without the encoder being loaded at all.
-- `chat.countTokens()` counts a picture's image tokens once it has been encoded.
+- `chat.countTokens()` counts a picture's image tokens: exactly once it has been encoded, and
+  before that (since 0.31.0; 0.30.4 threw) what the encoder plans for the picture's size, which
+  is what the turn then uses. The size is read from the source without decoding it: an `<img>`'s
+  `naturalWidth` / `naturalHeight`, the `width` / `height` of an ImageBitmap, a canvas, ImageData
+  or raw pixels. A Blob or File (no size until decoded), an `<img>` that has not loaded, or a chat
+  whose encoder has no `plan` (none given, or in a worker before `loadVision()`) counts
+  `imageTokens` if you pass it, and throws otherwise:
+
+  ```ts
+  chat.countTokens(messages)                          // planned for pictures of known size
+  chat.countTokens(messages, { imageTokens: 2116 })   // a Blob counts 2116 (the default maxTokens: an upper bound)
+  ```
+
+  `imageTokens` is an estimate you choose; it does not change the count of an encoded picture or
+  of one whose size is known. To count a File exactly, decode it first
+  (`await createImageBitmap(file)`) and send the bitmap.
 - The message text must not contain the placeholder token `<|image_pad|>` itself.
 
 Without `vision`, only already encoded pictures are accepted. `bitgpu/chat` contains no vision

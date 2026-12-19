@@ -432,6 +432,26 @@ async function pageRun(a) {
       const refB = await mc.send([...pic(rawObj), { role: 'assistant', content: refA.text }, { role: 'user', content: 'More?' }], { maxTokens: 8 })
       const refBlob = await mc.send(pic(blob), { maxTokens: 12 })
       const refCount = mc.countTokens(pic(rawObj))
+      // countTokens of pictures not encoded yet (0.31.0): the encoder's plan for the size the
+      // source states, equal to the tokens the turn then uses; a Blob needs imageTokens
+      const planned = []
+      {
+        const img = new Image()
+        img.src = URL.createObjectURL(blob)
+        await img.decode()
+        const big = new OffscreenCanvas(500, 260)
+        big.getContext('2d').fillRect(0, 0, 500, 260)
+        for (const [label, src] of [['raw pixels', raw()], ['ImageData', new ImageData(new Uint8ClampedArray(rgba), w, h)], ['a canvas', canvas()], ['a larger canvas', big], ['an ImageBitmap', await createImageBitmap(big)], ['an <img>', img]]) {
+          const n = mc.countTokens(pic(src))
+          const r = await mc.send(pic(src), { maxTokens: 2 })
+          planned.push([label, n, r.inputTokenIds.length])
+        }
+      }
+      check('main thread: countTokens of a picture not encoded yet = the tokens its turn uses (raw pixels, ImageData, canvases, an ImageBitmap, an <img>)', planned.every(([, a, b]) => a === b) && planned[3][1] > planned[0][1], JSON.stringify(planned))
+      let blobErr = ''
+      try { mc.countTokens(pic(new Blob([blob]))) } catch (e) { blobErr = e.message }
+      const blobN = mc.countTokens(pic(new Blob([blob])), { imageTokens: 2116 })
+      check('main thread: a Blob not encoded yet needs imageTokens (its size is not read without decoding)', /imageTokens/.test(blobErr) && blobN === mc.countTokens(pic(new Blob([blob])), { imageTokens: 1 }) + 2115, `${blobN}`)
       mv.dispose()
       me.dispose()
       check('reference: raw pixels and the PNG of them give the same tokens on the main thread', eq(refRaw.tokens, refBlob.tokens))
@@ -460,12 +480,28 @@ async function pageRun(a) {
       check('a transferred ImageBitmap in a later turn is named by reference', tBmp.tokens.length > 0)
       const wCount = await eager.countTokens(pic(wObj))
       check('countTokens with a picture sent before: the main thread\'s count', wCount === refCount, `${wCount} vs ${refCount}`)
+      {
+        const fresh = raw()
+        const wc = await eager.countTokens(pic(fresh))
+        const big = new OffscreenCanvas(500, 260)
+        big.getContext('2d').fillRect(0, 0, 500, 260)
+        const wcBig = await eager.countTokens(pic(big)) // becomes an ImageBitmap on the page
+        const ws = await eager.send(pic(fresh), { maxTokens: 2 })
+        check('worker: countTokens of pictures not encoded yet = the main thread\'s plan (raw pixels, a canvas sent as an ImageBitmap)', wc === refCount && wc === ws.inputTokenIds.length && wcBig === planned[3][1], `${wc} / ${wcBig} vs ${refCount} / ${planned[3][1]}`)
+        const wb = await settle(eager.countTokens(pic(new Blob([blob]))))
+        const wbN = await eager.countTokens(pic(new Blob([blob])), { imageTokens: 2116 })
+        check('worker: a Blob needs imageTokens there too', wb.error && /imageTokens/.test(wb.error.message) && wbN === blobN, `${wbN} vs ${blobN}`)
+      }
       // lazy
       const lazy = await c2.load({ engine: ENG, chat: CHAT })
       const early = await settle(lazy.send(pic(raw()), { maxTokens: 12 }))
       check('lazy: a picture before loadVision() rejects clearly', early.error && /loadVision/.test(early.error.message), say(early))
+      const ec = await settle(lazy.countTokens(pic(raw())))
+      const ecN = await lazy.countTokens(pic(raw()), { imageTokens: 2116 })
+      check('lazy: before loadVision() a picture not encoded yet counts imageTokens (nothing to plan with), and rejects without', ec.error && /imageTokens/.test(ec.error.message) && ecN === blobN, `${ecN}`)
       const lp = []
       await lazy.loadVision({ mmprojUrl, onProgress: (l, t) => lp.push([l, t]) })
+      check('lazy: after loadVision() the plan counts it', (await lazy.countTokens(pic(raw()))) === refCount)
       await lazy.loadVision({ mmprojUrl })
       check('lazy: loadVision() reports the download; a second call resolves at once', lp.length > 0 && lp.at(-1)[0] === lp.at(-1)[1])
       const sLazy = await lazy.send(pic(raw()), { maxTokens: 12 })

@@ -92,7 +92,7 @@ be sent to a worker).
 | `send(messages, o?)` | as `Chat.send` |
 | `stream(messages, o?)` | as `Chat.stream` |
 | `prewarm(messages, o?)` | as `Chat.prewarm` |
-| `countTokens(messages, o?)` | as `Chat.countTokens`, but asynchronous |
+| `countTokens(messages, o?)` | as `Chat.countTokens`, but asynchronous; a picture not encoded yet is planned in the worker once its encoder is loaded (a canvas or `<img>` crosses as an ImageBitmap, so its size is known; a Blob needs `imageTokens`) |
 | `save(o?)` | as `Chat.save`; the KV buffer is transferred from the worker |
 | `restore(snapshot)` | as `Chat.restore`; the KV buffer is transferred to the worker |
 | `reset()` | as `Chat.reset`, but asynchronous |
@@ -119,6 +119,11 @@ one long-lived signal can serve many calls.
 version talking to a 0.30.0 worker gets results without it (the worker did not count); a 0.30.0
 page talking to a newer worker gets it in the result object, untyped. The protocol is the same
 version (1) either way.
+
+The options added in 0.31.0 cross the same way: `stopAtMaxToolCalls` (send) and `imageTokens`
+(countTokens) reach the worker's chat as they are. A worker host from 0.30.x passes them to its
+own chat, which does not know them: the reply then goes on past the last call as before, and a
+picture not encoded yet makes `countTokens` reject as before.
 
 **`onOverflow`** runs on the page: when the prompt outgrows the KV window, the worker's error
 carries `{ promptTokenCount, maxSeqLen }`, the page calls `onOverflow` with it, and a trimmed list

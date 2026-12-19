@@ -72,6 +72,10 @@ export interface ChatOptions {
 /** The part of `bitgpu/vision`'s `Vision` the chat layer uses. */
 export interface ChatVision {
   encode(image: never, options?: { signal?: AbortSignal }): Promise<ChatImage>
+  /** How many image tokens `encode` gives a `width` x `height` picture, without encoding it:
+   *  {@link Chat.countTokens} counts a picture that is not encoded yet with it (0.31.0). An
+   *  encoder may give nothing (undefined) when it cannot tell yet. */
+  plan?(width: number, height: number): { tokens: number } | undefined
 }
 
 /** Per-turn options. Sampling fields pass through to the engine (same semantics as
@@ -264,8 +268,17 @@ export interface Chat {
    *  prefills afresh, as on every template). */
   prewarm(messages: ChatMessage[], opts?: { tools?: ChatTool[] }): Promise<void>
   /** Token count of the rendered prompt for a message list (chat template applied) - use for
-   *  window budgeting against `engine.capabilities.maxSeqLen`, e.g. in an onOverflow policy. */
-  countTokens(messages: ChatMessage[], opts?: { addGenerationPrompt?: boolean; think?: boolean; tools?: ChatTool[]; reasoningEffort?: ReasoningEffort; preserveThinking?: boolean }): number
+   *  window budgeting against `engine.capabilities.maxSeqLen`, e.g. in an onOverflow policy.
+   *
+   *  A picture counts its image tokens. An encoded one (by an earlier turn, or a `vision.encode`
+   *  result) counts exactly. One not encoded yet (0.31.0; up to 0.30.4 this threw) counts what
+   *  the chat's encoder plans for its size, which is what `send()` then uses: the size is read
+   *  from the source without decoding it (`naturalWidth` / `naturalHeight` of an `<img>`,
+   *  `width` / `height` of an ImageBitmap, a canvas, ImageData or raw pixels). Where it cannot be
+   *  read (a Blob or File, an `<img>` not loaded yet) or there is no encoder with `plan`, the
+   *  picture counts `imageTokens` if given (an estimate: a positive integer, e.g. the encoder's
+   *  `maxTokens`, 2116 by default, as an upper bound); otherwise this throws. */
+  countTokens(messages: ChatMessage[], opts?: { addGenerationPrompt?: boolean; think?: boolean; tools?: ChatTool[]; reasoningEffort?: ReasoningEffort; preserveThinking?: boolean; imageTokens?: number }): number
   /** Forget the conversation: clears the engine's KV cache and the chat's committed transcript.
    *  Use this (not engine.resetCache()) so the two stay in sync. */
   reset(): void
@@ -454,6 +467,23 @@ export async function createChat(engine: Engine, options: ChatOptions): Promise<
   const isEncoded = (v: unknown): v is ChatImage => typeof v === 'object' && v !== null && (v as ChatImage).rows instanceof Float32Array && Array.isArray((v as ChatImage).grid)
   /** null = a source that has not been encoded yet */
   const knownImage = (image: unknown): ChatImage | null => (isEncoded(image) ? image : typeof image === 'object' && image !== null ? (encoded.get(image) ?? null) : null)
+  /** The image tokens the encoder plans for a source not encoded yet, from the size the source
+   *  states without decoding (an <img>'s natural size, a bitmap's, a canvas's, raw pixels'), or
+   *  undefined when that size or the encoder's plan is not to be had. */
+  const plannedTokens = (image: unknown): number | undefined => {
+    const plan = options.vision?.plan
+    if (!plan || typeof image !== 'object' || image === null) return undefined
+    const o = image as { naturalWidth?: unknown; naturalHeight?: unknown; width?: unknown; height?: unknown }
+    const ok = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0
+    const [w, h] = 'naturalWidth' in o ? [o.naturalWidth, o.naturalHeight] : [o.width, o.height]
+    if (!ok(w) || !ok(h)) return undefined
+    try {
+      const t = plan.call(options.vision, w, h)?.tokens
+      return Number.isSafeInteger(t) && (t as number) > 0 ? t : undefined
+    } catch {
+      return undefined
+    }
+  }
   async function lower(messages: readonly ChatMessage[], signal?: AbortSignal): Promise<Msg[]> {
     const out: Msg[] = []
     for (const m of messages) {
@@ -978,17 +1008,21 @@ export async function createChat(engine: Engine, options: ChatOptions): Promise<
     // the onText callback pumped into an async generator; leaving it early aborts the turn
     stream: (messages: ChatMessage[], options: ChatSendOptions = {}): AsyncGenerator<string, ChatResult> => streamOf(send, messages, options),
     prewarm: serialize(prewarmImpl),
-    countTokens: (messages: ChatMessage[], opts?: { addGenerationPrompt?: boolean; think?: boolean; tools?: ChatTool[]; reasoningEffort?: ReasoningEffort; preserveThinking?: boolean }): number => {
+    countTokens: (messages: ChatMessage[], opts?: { addGenerationPrompt?: boolean; think?: boolean; tools?: ChatTool[]; reasoningEffort?: ReasoningEffort; preserveThinking?: boolean; imageTokens?: number }): number => {
       // a picture counts its image tokens (the template's single placeholder stands for all of
-      // them); it has to be encoded already - by an earlier turn, or passed in encoded
+      // them): exactly once encoded; before, what the encoder plans for its size, or imageTokens
+      const fallback = opts?.imageTokens
+      if (fallback !== undefined && !(Number.isSafeInteger(fallback) && fallback >= 1)) throw new RangeError(`bitgpu/chat: countTokens imageTokens must be a positive integer (got ${fallback})`)
       let extra = 0
       for (const m of messages)
         if (typeof m.content !== 'string')
           for (const part of m.content)
             if (part.type === 'image') {
               const img = knownImage(part.image)
-              if (!img) throw new Error('bitgpu/chat: countTokens needs pictures that are already encoded (send them once, or pass vision.encode results)')
-              extra += img.grid[0] * img.grid[1] - 1
+              const n = img ? img.grid[0] * img.grid[1] : (plannedTokens(part.image) ?? fallback)
+              if (n === undefined)
+                throw new Error("bitgpu/chat: countTokens cannot count a picture that is not encoded yet: its size cannot be read without decoding it (a Blob or File, an <img> not loaded yet) or the chat's encoder has no plan(); pass imageTokens, or pictures that are already encoded (sent once, or vision.encode results)")
+              extra += n - 1
             }
       return extra + tk.encode(render(messages, { addGenerationPrompt: opts?.addGenerationPrompt ?? true, enableThinking: opts?.think ?? false, tools: opts?.tools, reasoningEffort: opts?.reasoningEffort, preserveThinking: opts?.preserveThinking }), false).length
     },
