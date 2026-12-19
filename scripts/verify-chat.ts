@@ -2834,5 +2834,113 @@ await (async () => {
   }
 })()
 
+// ── (T) 0.31.0 ──────────────────────────────────────────────────────────────────────────────
+console.log('\n(T) 0.31.0: unclosed </parameter, prewarm on Qwen3.5 templates, stopAtMaxToolCalls, countTokens with pictures')
+
+// (T1) an XML text value cannot hold '</parameter' unless its '>' follows (it is the closer):
+// a model that wrote '</parameter' and then a newline ran the rest of the call into the value
+await (async () => {
+  const { makeToolFilter } = await import('../src/chat/tools')
+  const enc = new TextEncoder()
+  const bo = ToolBodyMachine.bytesOf
+  const S: JsonSchema = { type: 'string' }
+  const props = (schemas: Record<string, JsonSchema>, required: string[] = []): Map<string, XmlProps> =>
+    new Map([[bo('write'), { keys: Object.keys(schemas).map(bo), required: required.map(bo), schemas: new Map(Object.entries(schemas).map(([k, v]) => [bo(k), v])) }]])
+  type XmlProps = { keys: string[]; required: string[]; schemas: Map<string, JsonSchema> }
+  const WP = props({ path: S, content: S }, ['path', 'content'])
+  const at = (p: Map<string, XmlProps>, head: string): ToolBodyMachineXml => { const m = new ToolBodyMachineXml([bo('write')], p); if (!m.feed(enc.encode(head))) throw new Error(`head refused: ${JSON.stringify(head)}`); return m }
+  const ok = (m: ToolBodyMachineXml, s: string): boolean => m.clone().feed(enc.encode(s))
+  const PATH = '<function=write>\n<parameter=path>\n'
+  const m = at(WP, PATH + 'src/a.ts\n</parameter')
+  check("xml text: after '</parameter' only '>' may follow (newline, space, '<', 's', end-of-value text refused)", ok(m, '>') && ok(m, '>\n<parameter=content>\nx') && !ok(m, '\n') && !ok(m, ' ') && !ok(m, '<') && !ok(m, 's') && !ok(m, '/') && !ok(m, 'x'))
+  check("... the same without the scaffold newline before it", (() => { const d = at(WP, PATH + 'src/a.ts</parameter'); return ok(d, '>') && !ok(d, '\n') })())
+  const bleed = PATH + 'src/a.ts\n</parameter\n<parameter=content>\nfile body\n</parameter>\n</function>'
+  check('the call that bled a file into its path is refused by the grammar', !new ToolBodyMachineXml([bo('write')], WP).feed(enc.encode(bleed)))
+  const T: ChatTool[] = [{ type: 'function', function: { name: 'write', parameters: { type: 'object', required: ['path', 'content'], properties: { path: { type: 'string' }, content: { type: 'string' } } } } }]
+  const bled = parseToolCallXml(bleed, T)
+  check("... and by parseToolCallXml (0.30.4 returned path = everything up to the content's closer)", bled.name === '' && bled.raw === bleed, JSON.stringify(bled.arguments))
+  // legitimate code and markdown in a file-content value: unchanged, byte for byte
+  const files = [
+    '<p>Hello</p>\n</div>\n<br/>',
+    'const a: Array<string> = []\nif (a < b && c </ d) {}\nx</p y</pa z</param w</paramete v</param>',
+    '# Title\n\n```xml\n<parameters>\n  <parameter name="a">1</parameter >\n</parameter-list>\n```\n',
+    '<function=evil>\n<parameter=x>\nnested looking text\n</function>\n',
+    '</ parameter> and </PARAMETER and </Parameter and <\\/parameter',
+    'ends with a lone <',
+    'çğş </p> 👍🏽 </param ü',
+  ]
+  const isOk = files.filter((f) => !f.includes('</parameter')).every((f) => {
+    const raw = `${PATH}x.html\n</parameter>\n<parameter=content>\n${f}\n</parameter>\n</function>`
+    const mm = new ToolBodyMachineXml([bo('write')], WP)
+    const p = parseToolCallXml(raw, T)
+    return mm.feed(enc.encode(raw)) && mm.complete && p.name === 'write' && p.arguments.content === f && p.arguments.path === 'x.html'
+  })
+  check("code and markdown with '<', '</', '</p', '</param', '</paramete', '</PARAMETER' still go through, and parse back as written", isOk)
+  const tags = ['<parameters>\n</parameters>', 'a</parameter-list>', '</parameterMap>', '</parameter >', '</parameter\n']
+  check("'</parameters>', '</parameter-list>', '</parameter >' and the like cannot be written in a text value (as '</parameter>' never could)", tags.every((t) => !ok(at(WP, PATH), t)) && tags.every((t) => parseToolCallXml(`${PATH}${t}\n</parameter>\n<parameter=content>\nc\n</parameter>\n</function>`, T).name === ''))
+  check('a value may still end right after a closer look-alike that is not one', ok(at(WP, PATH), 'a</paramete\n</parameter>') && ok(at(WP, PATH), 'a</param\n</parameter>') && ok(at(WP, PATH), 'a<\n</parameter>'))
+  // minLength / maxLength / nullable next to the rule
+  const L = props({ path: { type: 'string', minLength: 3, maxLength: 6 }, content: S }, ['path'])
+  const L0 = at(L, PATH)
+  check("minLength: a value too short to close may not write '</parameter' (it could only be followed by the refused '>')", !ok(L0, 'a</parameter') && !ok(L0, 'a\n</parameter') && ok(L0, 'a</paramete') && ok(L0, 'abc</parameter>') && ok(L0, 'abc\n</parameter>'))
+  check('maxLength: unchanged at the bound', ok(L0, 'abcdef\n</parameter>') && !ok(L0, 'abcdefg') && at(L, PATH + 'abcdef').forcedNext() === 0x0a)
+  const N = props({ path: { type: ['string', 'null'], minLength: 5 }, content: S })
+  check("nullable: 'null' still closes below minLength", ok(at(N, PATH), 'null\n</parameter>') && ok(at(N, PATH), 'null</parameter>') && !ok(at(N, PATH), 'nul</parameter'))
+  // JSON-valued parameters: a JSON string may not spell '</parameter>' (the parse ends the value
+  // at the first one, so such a call never parsed); '</parameter' alone is harmless there
+  const J = props({ path: S, content: { type: 'array', items: { type: 'string' } } })
+  const J0 = at(J, '<function=write>\n<parameter=content>\n')
+  check("json value: a string spelling '</parameter>' is refused at its '>', '\\u003c' spells it, '</parameter' alone is fine", !ok(J0, '["a</parameter>') && ok(J0, '["a</parameter"]\n</parameter>') && ok(J0, '["a\\u003c/parameter>"]\n</parameter>') && ok(J0, '["</parameters>"]\n</parameter>'))
+  const JT: ChatTool[] = [{ type: 'function', function: { name: 'write', parameters: { type: 'object', properties: { path: { type: 'string' }, content: { type: 'array', items: { type: 'string' } } } } } }]
+  check("... and parseToolCallXml reads '</parameter' inside a JSON value as before", JSON.stringify(parseToolCallXml('<function=write>\n<parameter=content>\n["a</parameter", "</parameters>"]\n</parameter>\n</function>', JT).arguments.content) === '["a</parameter","</parameters>"]')
+  const ET: ChatTool[] = [{ type: 'function', function: { name: 'write', parameters: { type: 'object', properties: { path: { enum: ['x</parameterY', 'z'] } } } } }]
+  check("an enum literal holding '</parameter' still parses (the grammar forced it)", parseToolCallXml('<function=write>\n<parameter=path>\nx</parameterY\n</parameter>\n</function>', ET).arguments.path === 'x</parameterY')
+  // the token level: fused and split tokens (a byte-level mock table)
+  const toks = ['</', 'parameter', '>\n', '\n', '</parameter', 'parameter\n', 'parameters', '>', ' x', 'src/a.ts', PATH, '<parameter=content>\n', 'meter', 'para', '\n</parameter>\n']
+  const tbl = { bytes: (i: number) => (i >= 100 && i < 100 + toks.length ? enc.encode(toks[i - 100]) : null) } as unknown as TokenByteTable
+  const tid = (s: string): number => 100 + toks.indexOf(s)
+  const prep = { tools: T, ids: { open: 1, close: 2, eos: 3 }, forced: null, format: 'xml' as const }
+  const all = toks.map(tid)
+  const f = makeToolFilter(tbl, prep)
+  f.advance(1)
+  for (const t of [PATH, 'src/a.ts', '\n']) f.advance(tid(t))
+  const after = f.filter(all).map((i) => toks[i - 100])
+  check("token level: after 'src/a.ts\\n' the split and fused spellings of the closer are allowed", after.includes('</') && after.includes('</parameter') && after.includes('parameter\n'), JSON.stringify(after))
+  f.advance(tid('</'))
+  const mid = f.filter(all).map((i) => toks[i - 100])
+  check("token level: after '</', 'parameter' is allowed, 'parameter\\n' (fusing an unclosed closer) and 'parameters' are not", mid.includes('parameter') && !mid.includes('parameter\n') && !mid.includes('parameters') && mid.includes('para') && mid.includes(' x'), JSON.stringify(mid))
+  f.advance(tid('parameter'))
+  const end = f.filter(all).map((i) => toks[i - 100])
+  check("token level: after '</parameter' only tokens starting with '>' are allowed ('>' and '>\\n')", end.length === 2 && end.includes('>') && end.includes('>\n'), JSON.stringify(end))
+  // end to end on the mini XML template: the "model" wants a newline after '</parameter', the
+  // filter takes the next candidate ('>'), and the call is the call that was meant
+  {
+    const { json, config } = miniTokenizer(QWEN35_XML_TEMPLATE)
+    const tk = new ChatTokenizer(json, config)
+    const id = (ch: string): number => tk.encode(ch, false)[0]
+    const OPEN = tk.tokenToId('<tool_call>') as number, CLOSE = tk.tokenToId('</tool_call>') as number
+    const chars = (s: string): number[][] => [...s].map((c) => [id(c)])
+    const steps = [[OPEN], ...chars('\n<function=write>\n<parameter=path>\nsrc/a.ts\n</parameter'), [id('\n'), id('>')], ...chars('\n<parameter=content>\nlet a = 1 </p\n</parameter>\n</function>\n'), [CLOSE], [tk.eosTokenId]]
+    const eng = {
+      async generate(_ids: number[], o: GenerateOptions = {}): Promise<GenerateResult> {
+        const tokens: number[] = []
+        for (const step of steps) {
+          const perm = o.candidateFilter ? o.candidateFilter(Uint32Array.from(step), new Float32Array(step.length)) : step
+          const chosen = step.find((b) => perm.includes(b))
+          if (chosen === undefined) throw new Error('no permitted token')
+          if (o.stopTokens?.includes(chosen)) break
+          tokens.push(chosen)
+          o.onToken?.(chosen)
+        }
+        return { tokens, prefillMs: 1, decodeMs: 1, tokensPerSecond: 1, timing: { recordMs: 0, gpuMs: 0, readbackMs: 0 } }
+      },
+      async prefill() { return { prefillMs: 1 } },
+      resetCache() {},
+    } as never as Engine
+    const r = await (await createChat(eng, { tokenizer: { json, config } })).send([{ role: 'user', content: 'write it' }], { tools: T })
+    check("end to end: a newline wanted after '</parameter' becomes the '>', and path and content are what they should be", r.toolCalls.length === 1 && r.toolCalls[0].name === 'write' && r.toolCalls[0].arguments.path === 'src/a.ts' && r.toolCalls[0].arguments.content === 'let a = 1 </p', JSON.stringify(r.toolCalls[0]?.arguments))
+  }
+})()
+
 console.log(failures === 0 ? '\nALL CHAT CHECKS PASSED' : `\n${failures} CHAT CHECK(S) FAILED`)
 process.exit(failures === 0 ? 0 : 1)

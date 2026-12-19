@@ -210,7 +210,9 @@ export class ToolBodyMachine {
 // model is held on the rails of a real call. VALUES are constrained by the parameter's schema
 // (0.18): non-string params run a JsonMachine over the value text (numbers, booleans, integer
 // bounds, arrays/objects - exactly what parseToolCallXml will JSON.parse), string enums are
-// prefix-forced over the literals, and plain strings stay free raw text. parseToolCallXml still
+// prefix-forced over the literals, and plain strings stay free raw text, except that '</parameter'
+// in them must be the closer (0.31.0: a closer missing its '>' let the rest of a call run into
+// the value). parseToolCallXml still
 // validates at parse time, so a surfaced call is never malformed even without enforcement. Same
 // feed/clone/complete/name surface as ToolBodyMachine, so the filter treats both formats alike.
 
@@ -242,6 +244,14 @@ const litPrefix = (buf: readonly number[], lit: Uint8Array): boolean => {
   return true
 }
 const litEq = (buf: readonly number[], lit: Uint8Array): boolean => buf.length === lit.length && litPrefix(buf, lit)
+/** Whether `buf` ends with the first `n` bytes of `lit`. */
+const endsWithLit = (buf: readonly number[], lit: Uint8Array, n: number): boolean => {
+  if (buf.length < n) return false
+  for (let i = 0; i < n; i++) if (buf[buf.length - n + i] !== lit[i]) return false
+  return true
+}
+// '</parameter' with the closer's '>' still to come: in a raw value nothing else may follow it
+const X_PCLOSE_OPEN = X_PCLOSE.length - 1
 
 /** The subset of ToolBodyMachine the candidate filter relies on (both format machines implement it). */
 export interface ToolBody {
@@ -446,6 +456,11 @@ export class ToolBodyMachineXml implements ToolBody {
           // there); the first byte it REJECTS after completion must start '</parameter>'.
           const j = this.valJson as JsonMachine
           if (j.feed(Uint8Array.of(b))) {
+            // A JSON string may not spell '</parameter>' (parseToolCallXml ends the value at the
+            // first one, so such a call could never parse); '\u003c' spells the '<' instead.
+            this.valTail.push(b)
+            if (this.valTail.length > X_PCLOSE.length) this.valTail.shift()
+            if (b === 0x3e && endsWithLit(this.valTail, X_PCLOSE, X_PCLOSE.length)) return false
             // Once the root is complete, the machine's DONE state accepts whitespace forever;
             // canonically exactly ONE '\n' precedes '</parameter>'. Cap it so a whitespace-happy
             // model cannot burn the whole token budget inside the value. (Mid-value completeness,
@@ -469,6 +484,12 @@ export class ToolBodyMachineXml implements ToolBody {
           if (b === 0x0a && this.valEnum.includes(this.valBuf)) { this.phase = X.VCLOSE; this.closeLit = 0; return true }
           return false
         }
+        // '</parameter' is the closer on its way: only its '>' may follow. Anything else would put
+        // an unclosed '</parameter' into the value, after which the rest of the call (the next
+        // parameters, a file's contents) would run into this value up to the next real closer
+        // (0.31.0; parseToolCallXml refuses such a value too). '</parameters>' and the like
+        // therefore cannot appear in a raw value, as '</parameter>' never could.
+        if (b !== 0x3e && endsWithLit(this.valTail, X_PCLOSE, X_PCLOSE_OPEN)) return false
         this.valTail.push(b)
         if (this.valTail.length > X_NLPCLOSE.length) this.valTail.shift()
         if ((b & 0xc0) !== 0x80) this.valChars++ // a code point starts at every byte that is not a UTF-8 continuation
@@ -484,6 +505,9 @@ export class ToolBodyMachineXml implements ToolBody {
         const len = this.valChars - this.valClosing
         const asNull = this.valNull && this.nullHead && len <= 4 // the value so far is a prefix of `null`
         if (len > this.valMax && !asNull) return false
+        // (a value still too short to close may not write '</parameter' either: only the closing
+        // '>' could follow it, and that would be refused)
+        if (direct === X_PCLOSE_OPEN && len < this.valMin && !(asNull && len === 4)) return false
         if (viaNl === X_NLPCLOSE.length || direct === X_PCLOSE.length) {
           if (len < this.valMin && !(asNull && len === 4)) return false // too short to close (`null` excepted)
           this.phase = X.ELEM; this.elem = []; this.wsRun = 0
@@ -769,7 +793,8 @@ export function parseToolCall(raw: string): ToolCall {
  *  Values are coerced by the tool's schema - string params keep their raw text, everything else is
  *  JSON.parse'd; for a nullable parameter the text `null` is null, also when the parameter is a
  *  string (such a parameter cannot carry the string "null"). Returns name '' if the block names an unknown tool/property, a required property is
- *  missing, or a non-string value is not valid JSON (so a surfaced call always conforms), and when
+ *  missing, or a non-string value is not valid JSON (so a surfaced call always conforms), a text
+ *  value contains `</parameter` (a closer without its `>`: the rest of the call ran into it), and when
  *  the block is not closed: no `</function>` after the last parameter, or a `<parameter=` that
  *  never closes (a call cut short). Reads the text in one pass (time linear in its length). */
 export function parseToolCallXml(raw: string, tools: readonly ChatTool[]): ToolCall {
@@ -815,6 +840,10 @@ export function parseToolCallXml(raw: string, tools: readonly ChatTool[]): ToolC
         return { name: '', arguments: {}, raw }
       }
     } else {
+      // a text value holding '</parameter' was not closed where it ended (a closer missing its
+      // '>', say): what follows it is the rest of the call, not this value
+      // (a declared enum literal is what the grammar forced, whatever its text)
+      if (valText.includes(PC.slice(0, -1)) && !pschema?.enum?.includes(valText)) return { name: '', arguments: {}, raw }
       put(key, valText)
     }
   }

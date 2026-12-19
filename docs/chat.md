@@ -196,6 +196,29 @@ written; the text `<tool_call>` opens a call only as the marker token, never spe
 ordinary tokens (such a spelling is refused like any token the grammar does not allow, in both
 formats).
 
+A free-text value ends at `</parameter>`, so `</parameter` in it must be that closer: once a
+value holds `</parameter`, only `>` may follow (since 0.31.0). Up to 0.30.4 a model could write
+`</parameter` without its `>` and go on, and the rest of the call, the next parameters and a
+whole file's contents with them, ran into the value (into a `path`, in the case that showed it).
+Code, HTML and markdown keep working, `<`, `</`, `</p>`, `</param` and `</paramete` included;
+only `</parameter` followed by something other than `>` cannot be written in a free-text value
+(`</parameters>`, `</parameter-list>`, `</parameter >`), just as `</parameter>` itself never could.
+`parseToolCallXml` refuses a text value that holds `</parameter` (the call has name `''`). In a
+JSON-valued parameter a string cannot spell `</parameter>` (it can write `\u003c/parameter>`; the
+parse ended the value there, so such a call never parsed). The masks for everything else are those
+of 0.30.4, compared over the whole Ternary-Bonsai-2 vocabulary.
+
+Give path-like string parameters (file paths, URLs, ids) a `maxLength`: the grammar then also
+bounds how much a confused model can put into them, and a value that runs on is cut off at the
+limit instead of swallowing the rest of the reply.
+
+```ts
+parameters: { type: 'object', required: ['path', 'content'], properties: {
+  path: { type: 'string', maxLength: 256 },   // a path: bounded
+  content: { type: 'string' },                // a file: free text
+} }
+```
+
 ```ts
 const tools = [{
   type: 'function',
