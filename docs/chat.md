@@ -54,6 +54,24 @@ different conversation (a full prefill), never a silently reused one. A turn who
 `preserveThinking` or `reasoningEffort` renders the kept history differently from the turn that
 built the cache prefills afresh too.
 
+**Warming the system prompt.** `chat.prewarm([system], { tools })` prefills the system block (and
+the tools the template writes into it) before the first message arrives, so the first turn
+prefills only its own tokens. Pass the same `tools` the turns will use. This works on every
+template since 0.31.0: the Qwen3.5 templates (Ternary-Bonsai-2, Bonsai-27B) render nothing
+without a user turn and 0.30.4 threw "No user query found in messages"; the chat now renders the
+prefix with a stand-in user turn, twice with different text, and keeps the part before that turn
+(when both renders agree and it ends at the turn terminator; otherwise the template's error is
+thrown as before). The prewarmed tokens plus the first turn's delta equal a cold render of that
+turn token for token, with and without tools, on the dense and the Qwen3.5 templates (checked
+with the real tokenizers in `npm run test:chat`). A first turn with `think: true` prefills afresh,
+as every thinking turn does; `reasoningEffort` and `preserveThinking` on a turn without thinking
+do not change the system block, so it still extends the prewarm. On the dense templates the
+prewarmed tokens are those of 0.30.4.
+
+The Qwen3.5 templates trim the text of a user turn; since 0.31.0 the turn a cache extension adds
+is trimmed the same way (up to 0.30.4 a message with leading or trailing whitespace was added as
+written, a few tokens away from what a cold render of the conversation holds).
+
 `thinkBudget: N` caps the reasoning phase: after N generated think tokens only `</think>` may be
 emitted, so the model wraps up and answers - "budget forcing", the practical way to run thinking
 mode on-device where every token is slow. `thinkBudget: 0` keeps the thinking template but

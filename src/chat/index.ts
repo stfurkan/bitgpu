@@ -249,7 +249,11 @@ export interface Chat {
   /** Prefill a message prefix (e.g. the static system prompt) into the KV cache without decoding,
    *  so the first real turn is a cheap cache-append instead of a cold full prefill. Pass the same
    *  `tools` the turns will use - the template renders them into the system block, so a prewarm
-   *  without them warms a different prompt. */
+   *  without them warms a different prompt. A system-only prefix works on every template: the
+   *  Qwen3.5 ones (Ternary-Bonsai-2, Bonsai-27B), which render nothing without a user turn, are
+   *  given one and the part before it is kept (0.30.4 threw "No user query found"). The first
+   *  turn then extends the cache with only its own tokens unless it thinks (`think: true`
+   *  prefills afresh, as on every template). */
   prewarm(messages: ChatMessage[], opts?: { tools?: ChatTool[] }): Promise<void>
   /** Token count of the rendered prompt for a message list (chat template applied) - use for
    *  window budgeting against `engine.capabilities.maxSeqLen`, e.g. in an onOverflow policy. */
@@ -287,6 +291,8 @@ interface ChatWrap {
   genPrompt: string
   userPrefix: string
   userSuffix: string
+  /** the template trims a user turn's text (the Qwen3.5 templates: `|trim`) */
+  trim: boolean
 }
 
 function deriveChatWrap(tk: ChatTokenizer): ChatWrap | null {
@@ -304,7 +310,11 @@ function deriveChatWrap(tk: ChatTokenizer): ChatWrap | null {
     // The reuse delta reconstructs "<eos>\n<userPrefix>content<userSuffix><genPrompt>"; that shape
     // requires ChatML-style turns terminated by the eos token.
     if (!userSuffix.includes(tk.eosToken)) return null
-    return { genPrompt, userPrefix, userSuffix }
+    // Whether the template trims the text of a user turn: the delta must then trim it too, or a
+    // message with leading or trailing whitespace extends the cache with other tokens than a cold
+    // render of the conversation has (up to 0.30.4 it did, on the Qwen3.5 templates)
+    const trim = render([{ role: 'user', content: ` \n${SENT}\n ` }], false) === userOnly
+    return { genPrompt, userPrefix, userSuffix, trim }
   } catch {
     return null
   }
@@ -674,7 +684,7 @@ export async function createChat(engine: Engine, options: ChatOptions): Promise<
     if (userAppend) {
       promptMsgs = messages.slice(-1)
       const w = wrap as ChatWrap
-      const userText = messages[messages.length - 1].content
+      const userText = w.trim ? messages[messages.length - 1].content.trim() : messages[messages.length - 1].content
       // Reconstruct exactly what a cold render of [committed..., user] appends after the cached
       // tokens: the previous turn's eos terminator (unless the cache already ends with it), the
       // inter-turn newline, the wrapped user turn, and the generation prompt.
@@ -911,7 +921,30 @@ export async function createChat(engine: Engine, options: ChatOptions): Promise<
     // Render WITHOUT the generation prompt and drop the trailing newline so the cache ends exactly
     // at the eos token; the standard reuse delta (which begins with "\n") then reconstructs the
     // next prompt token-for-token.
-    const str = render(messages, { addGenerationPrompt: false, enableThinking: false, tools: prep?.tools }).replace(/\n$/, '')
+    const tmpl = { addGenerationPrompt: false, enableThinking: false, tools: prep?.tools }
+    let str: string
+    try {
+      str = render(messages, tmpl).replace(/\n$/, '')
+    } catch (e) {
+      // Templates that refuse a conversation without a user query (Qwen3.5: "No user query found
+      // in messages") cannot render a system-only prefix (0.30.4 threw here). Render it with a
+      // user turn after it instead, twice with different text, and keep what comes before that
+      // turn: the part every first turn starts with. Sound only when both renders agree on it
+      // and it ends at the eos token, as the reuse delta of the next turn assumes.
+      const w = wrap
+      const before = (q: string): string | null => {
+        try {
+          const s = render([...messages, { role: 'user', content: q }], tmpl)
+          const turn = `${w.userPrefix}${q}${w.userSuffix}` // (neither text has whitespace to trim)
+          return s.endsWith(turn) ? s.slice(0, s.length - turn.length) : null
+        } catch {
+          return null
+        }
+      }
+      const a = before('BITGPUSENTINEL'), b = before('A different first question?')
+      if (a === null || a !== b || !a.endsWith(`${tk.eosToken}\n`)) throw e
+      str = a.slice(0, -1)
+    }
     const { ids: toks, embeds } = expand(tk.encode(str, false), messages)
     const epoch0 = resetEpoch
     try {

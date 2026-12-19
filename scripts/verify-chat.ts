@@ -2942,5 +2942,103 @@ await (async () => {
   }
 })()
 
+// (T2) prewarm() of a system-only prefix on every template: the Qwen3.5 templates raise without a
+// user query (0.30.4 threw); the prewarmed tokens plus the first turn's delta must be the cold
+// render of that turn, token for token
+await (async () => {
+  const tmplOf = (name: string): string => readFileSync(join(root, 'test-fixtures', 'templates', `${name}.jinja`), 'utf8')
+  const TOOLS: ChatTool[] = [{ type: 'function', function: { name: 'read_file', description: 'Read a file', parameters: { type: 'object', required: ['path'], properties: { path: { type: 'string', maxLength: 200 } } } } }]
+  const SYS: ChatMessage = { role: 'system', content: 'You are a careful coding agent. Answer briefly.' }
+  const FIRST = ['hi', 'What is in src/a.ts?', '  leading spaces and a trailing newline\n', '\nstarts with a newline', 'çğş 中文 👍🏽', 'x'.repeat(400), 'a <tool_call> look-alike and <|im_end|> as text']
+  const cases: Array<{ label: string; tok: { json: unknown; config: Record<string, unknown> }; qwen35: boolean; effort?: boolean }> = [
+    { label: 'mini ChatML (Qwen3 shape)', tok: miniTokenizer(), qwen35: false },
+    { label: 'mini Qwen3.5 shape', tok: miniTokenizer(QWEN35_TEMPLATE), qwen35: true },
+    { label: 'Ternary-Bonsai-2 template', tok: miniTokenizer(tmplOf('ternary-bonsai-2')), qwen35: true },
+    { label: 'Ternary-Bonsai-2 27B template', tok: miniTokenizer(tmplOf('ternary-bonsai-2-27b')), qwen35: true, effort: true },
+  ]
+  // the real tokenizers too, where staged (the real BPE merges across the boundary)
+  for (const [d, qwen35] of [['model-1.7b-gguf', false], ['model-t2-2b-gguf', true]] as const) {
+    const p = join(root, 'examples', d)
+    if (!existsSync(join(p, 'tokenizer.json'))) continue
+    const json = JSON.parse(readFileSync(join(p, 'tokenizer.json'), 'utf8')), config = JSON.parse(readFileSync(join(p, 'tokenizer_config.json'), 'utf8'))
+    cases.push({ label: `${d} (real tokenizer and template)`, tok: { json, config }, qwen35 })
+    if (qwen35) cases.push({ label: `${d} tokenizer with the 27B template`, tok: { json, config: { ...config, chat_template: tmplOf('ternary-bonsai-2-27b') } }, qwen35, effort: true })
+  }
+  for (const c of cases) {
+    const tk = new ChatTokenizer(c.tok.json, c.tok.config)
+    const engine = mockEngine(tk)
+    const chat = await createChat(engine, { tokenizer: c.tok })
+    const cold = (msgs: ChatMessage[], o: Parameters<ChatTokenizer['applyChatTemplate']>[1]): number[] => tk.encode(tk.applyChatTemplate(msgs, o), false)
+    let threwOld = false
+    try { tk.applyChatTemplate([SYS], { addGenerationPrompt: false, enableThinking: false }) } catch { threwOld = true }
+    check(`${c.label}: the template ${c.qwen35 ? 'refuses' : 'renders'} a system-only conversation`, threwOld === c.qwen35)
+    let exact = 0, reused = 0, n = 0
+    const bad: string[] = []
+    for (const tools of [undefined, TOOLS]) {
+      for (const q of FIRST) {
+        chat.reset()
+        await chat.prewarm([SYS], tools ? { tools } : {})
+        const pre = engine.prefills[engine.prefills.length - 1]
+        engine.script(['ok'])
+        const msgs: ChatMessage[] = [SYS, { role: 'user', content: q }]
+        const r = await chat.send(msgs, tools ? { tools } : {})
+        n++
+        if (r.reusedCache) reused++
+        const want = cold(msgs, { addGenerationPrompt: true, enableThinking: false, tools })
+        if (JSON.stringify([...pre, ...r.inputTokenIds]) === JSON.stringify(want)) exact++
+        else bad.push(`${tools ? 'tools' : 'no tools'} ${JSON.stringify(q.slice(0, 20))}: ${pre.length}+${r.inputTokenIds.length} vs ${want.length}`)
+        if (!c.qwen35 && JSON.stringify(pre) !== JSON.stringify(tk.encode(tk.applyChatTemplate([SYS], { addGenerationPrompt: false, enableThinking: false, tools }).replace(/\n$/, ''), false))) bad.push('prewarm tokens differ from the 0.30.4 render')
+      }
+    }
+    check(`${c.label}: prewarm([system]) then the first turn: ${reused}/${n} extend the cache, prewarm + delta == the cold render in ${exact}/${n} (with and without tools, ${FIRST.length} first messages)`, reused === n && exact === n && bad.length === 0, bad.slice(0, 2).join(' | '))
+    // a later turn with padded text: its delta is the template's own rendering of the turn (the
+    // Qwen3.5 templates trim a user turn's text; up to 0.30.4 the delta kept the whitespace)
+    {
+      chat.reset()
+      engine.script(['A1', 'A2'])
+      const u1: ChatMessage = { role: 'user', content: '  one  ' }, u2: ChatMessage = { role: 'user', content: '\n two \n ' }
+      const r1 = await chat.send([SYS, u1])
+      const conv = [SYS, u1, { role: 'assistant', content: r1.text }, u2]
+      const r2 = await chat.send(conv)
+      const coldStr = tk.applyChatTemplate(conv, { addGenerationPrompt: true, enableThinking: false })
+      const want = tk.encode(`${tk.eosToken}\n${coldStr.slice(coldStr.lastIndexOf('<|im_start|>user'))}`, false)
+      check(`${c.label}: a later turn's delta renders its text as the template does (${tk.applyChatTemplate([{ role: 'user', content: ' x ' }]).includes(' x ') ? 'kept as written' : 'trimmed'})`, r2.reusedCache && JSON.stringify(r2.inputTokenIds) === JSON.stringify(want), JSON.stringify(tk.decode(r2.inputTokenIds, false).slice(0, 40)))
+    }
+    // thinking: a think turn prefills afresh (as on every template) and renders as a cold one
+    chat.reset()
+    await chat.prewarm([SYS], { tools: TOOLS })
+    engine.script(['<think>\nhm\n</think>\n\nok'])
+    const rt = await chat.send([SYS, { role: 'user', content: 'think first' }], { tools: TOOLS, think: true })
+    check(`${c.label}: a thinking first turn after the prewarm prefills afresh with the thinking render`, !rt.reusedCache && JSON.stringify(rt.inputTokenIds) === JSON.stringify(cold([SYS, { role: 'user', content: 'think first' }], { addGenerationPrompt: true, enableThinking: true, tools: TOOLS })))
+    if (c.effort) {
+      chat.reset()
+      await chat.prewarm([SYS])
+      const pre = engine.prefills[engine.prefills.length - 1]
+      engine.script(['ok'])
+      const m2: ChatMessage[] = [SYS, { role: 'user', content: 'q' }]
+      const re = await chat.send(m2, { reasoningEffort: 'low', preserveThinking: false })
+      check(`${c.label}: a non-thinking turn with reasoningEffort / preserveThinking set still extends the prewarm token for token`, re.reusedCache && JSON.stringify([...pre, ...re.inputTokenIds]) === JSON.stringify(cold(m2, { addGenerationPrompt: true, enableThinking: false, reasoningEffort: 'low', preserveThinking: false })))
+    }
+    if (c.qwen35) {
+      let e = ''
+      try { await chat.prewarm([]) } catch (x) { e = (x as Error).message }
+      check(`${c.label}: prewarm([]) still throws the template's own error`, /No messages provided|No user query/.test(e), e)
+      // a longer prefix that renders on its own is warmed as before
+      chat.reset()
+      const hist: ChatMessage[] = [SYS, { role: 'user', content: 'u1' }, { role: 'assistant', content: 'a1' }]
+      await chat.prewarm(hist)
+      check(`${c.label}: a prefix with a user turn is rendered as in 0.30.4`, JSON.stringify(engine.prefills[engine.prefills.length - 1]) === JSON.stringify(tk.encode(tk.applyChatTemplate(hist, { addGenerationPrompt: false, enableThinking: false }).replace(/\n$/, ''), false)))
+      // save({ delta: true }) works on the prewarmed prefix
+      chat.reset()
+      await chat.prewarm([SYS])
+      engine.script(['fine'])
+      await chat.send([SYS, { role: 'user', content: 'go' }])
+      let se = ''
+      try { await chat.save({ delta: true }) } catch (x) { se = (x as Error).message }
+      check(`${c.label}: save({ delta: true }) after a system-only prewarm`, se === '', se)
+    }
+  }
+})()
+
 console.log(failures === 0 ? '\nALL CHAT CHECKS PASSED' : `\n${failures} CHAT CHECK(S) FAILED`)
 process.exit(failures === 0 ? 0 : 1)
