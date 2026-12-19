@@ -14,6 +14,9 @@
 //     kvBytesPerToken, no buffer may exceed largestBufferBytes, and when the load asks for a
 //     larger maxStorageBufferBindingSize than the default it must ask for exactly
 //     largestBufferBytes.
+//  3. The same loads at six maxSeqLen / kvCache settings against checkModelFit(support, preset,
+//     { maxSeqLen, kvCache }) (0.31.0): the cache precision the engine runs, the binding it asks
+//     for, its largest buffer and its first K/V buffers (q8 scales included) are what it sizes.
 //
 //   npm run build && node scripts/verify-models-browser.mjs
 import { existsSync, readFileSync } from 'node:fs'
@@ -41,8 +44,8 @@ const lineOf = (re) => built.findIndex((l) => re.test(l)) + 1
 // (JavaScriptCore runs ES modules with proper tail calls, so in Safari the frame of gbuf, whose
 // body is the createBuffer call, is gone and its callers' lines show instead: count those too)
 const gbufCalls = built.flatMap((l, i) => (/\bgbuf\(/.test(l) && !/const gbuf =/.test(l) ? [i + 1] : []))
-const LINES = { weights: [lineOf(/const gbuf = \(len\) => device\.createBuffer\(/), ...gbufCalls], kv: [lineOf(/Kc\[li\] = device\.createBuffer\(/), lineOf(/Vc\[li\] = device\.createBuffer\(/)] }
-if ([...LINES.weights, ...LINES.kv].some((n) => n === 0)) { console.log('dist/index.js: the weight or K/V createBuffer line was not found; update this script'); process.exit(1) }
+const LINES = { weights: [lineOf(/const gbuf = \(len\) => device\.createBuffer\(/), ...gbufCalls], kv: [lineOf(/Kc\[li\] = device\.createBuffer\(/), lineOf(/Vc\[li\] = device\.createBuffer\(/)], kvScales: [lineOf(/Ksc\[li\] = device\.createBuffer\(/), lineOf(/Vsc\[li\] = device\.createBuffer\(/)] }
+if ([...LINES.weights, ...LINES.kv, ...LINES.kvScales].some((n) => n === 0)) { console.log('dist/index.js: the weight or K/V createBuffer line was not found; update this script'); process.exit(1) }
 const has17 = staged('1.7b-gguf', 'Bonsai-1.7B-Q1_0.gguf') && staged('1.7b-gguf', 'tokenizer.json')
 const fx = JSON.parse(readFileSync(join(REPO, 'test-fixtures', 'forward-1.7b-gguf', 'params.json'), 'utf8'))
 const dir17 = join(REPO, 'examples', 'model-1.7b-gguf') + '/'
@@ -51,11 +54,11 @@ const srv = await serveRepo({
   mounts: { '/__hub/prism-ml/Bonsai-1.7B-gguf/': dir17, '/__hub/onnx-community/Bonsai-1.7B-ONNX/': dir17 },
 })
 
-async function job({ base, has17, ids, known, loads, lines }) {
+async function job({ base, has17, ids, known, loads, lines, sizings }) {
   const rows = []
   const check = (name, ok, detail = '') => rows.push([name, !!ok, String(detail)])
   const log = (s) => globalThis.__log?.(s)
-  const { createEngine } = await import(`${base}/dist/index.js`)
+  const { createEngine, checkModelFit, checkWebGPU } = await import(`${base}/dist/index.js`)
   const { createChat } = await import(`${base}/dist/chat.js`)
   const { preset, engineOptions, chatOptions } = await import(`${base}/dist/models.js`)
   try {
@@ -120,6 +123,34 @@ async function job({ base, has17, ids, known, loads, lines }) {
         check(`${l.id} ${l.packing}: gpuBytes = the weight buffers a load creates`, weights === p.gpuBytes, `${weights} vs ${p.gpuBytes}`)
         check(`${l.id} ${l.packing}: kvBytesPerToken x 512 = the K/V buffers at load`, kv === p.kvBytesPerToken * 512, `${kv} vs ${p.kvBytesPerToken * 512}`)
         check(`${l.id} ${l.packing}: no buffer over largestBufferBytes${bind ? ', and the load asks for exactly that binding' : ''}`, biggest <= p.largestBufferBytes && (!bind || bind === p.largestBufferBytes), `largest created ${biggest}, asked ${bind ?? 'the default (128 MiB)'}, preset ${p.largestBufferBytes}`)
+        // checkModelFit's sizing (0.31.0) against real loads with other maxSeqLen / kvCache options:
+        // the binding the load asks for, the largest buffer it creates, and the K/V buffers (with
+        // q8 their scales) it creates for its first min(maxSeqLen, 512) positions
+        const support = await checkWebGPU()
+        for (const sz of sizings) {
+          const fit = checkModelFit(support, p, sz)
+          const z = fit.sized
+          rec = []
+          limits = null
+          if (z.maxSeqLen > p.maxPositions) {
+            // past the model's positions: createEngine refuses, with checkModelFit's reason
+            let msg = ''
+            try { (await createEngine({ manifestUrl: `${base}/models/${l.dir}/manifest.json`, auxUrl: `${base}/models/${l.dir}/${man.aux_file}`, dataUrl: `${base}${l.data}`, tune: false, ...sz })).dispose() } catch (e) { msg = String(e?.message ?? e) }
+            rec = null
+            check(`${l.id} ${l.packing} at ${JSON.stringify(sz)}: past maxPositions, checkModelFit says no with the reason createEngine refuses with`, fit.fits === 'no' && msg === `bitgpu: ${fit.reason}`, `${fit.reason} | ${msg}`)
+            continue
+          }
+          const e2 = await createEngine({ manifestUrl: `${base}/models/${l.dir}/manifest.json`, auxUrl: `${base}/models/${l.dir}/${man.aux_file}`, dataUrl: `${base}${l.data}`, tune: false, ...sz })
+          const kvMode = e2.capabilities.kvCache
+          const made2 = rec
+          rec = null
+          e2.dispose()
+          const kv2 = made2.filter((b) => lines.kv.includes(b.line) || lines.kvScales.includes(b.line)).reduce((n, b) => n + b.size, 0)
+          const big2 = Math.max(...made2.map((b) => b.size))
+          const bind2 = limits?.maxStorageBufferBindingSize
+          const at = Math.min(z.maxSeqLen, 512)
+          check(`${l.id} ${l.packing} at ${JSON.stringify(sz)}: the cache precision, the binding asked for, the largest buffer and the K/V buffers are checkModelFit's sizing`, kvMode === z.kvCache && big2 <= z.largestBufferBytes && (bind2 ? bind2 === z.largestBufferBytes : z.largestBufferBytes <= 134217728) && kv2 === (z.kvBytes / z.maxSeqLen) * at && made2.filter((b) => lines.weights.includes(b.line)).reduce((n, b) => n + b.size, 0) === p.gpuBytes, `${kvMode}, asked ${bind2 ?? 'the default'}, largest created ${big2}, sized ${z.largestBufferBytes}; K/V ${kv2} vs ${(z.kvBytes / z.maxSeqLen) * at}`)
+        }
       }
     } finally {
       P.createBuffer = origCreate
@@ -132,7 +163,9 @@ async function job({ base, has17, ids, known, loads, lines }) {
 }
 
 console.log(`bitgpu/models in ${browserName()}: ${has17 ? '1.7B from its preset, ' : '(1.7B not staged) '}${LOADS.length} staged model(s) against their presets`)
-const out = await runInBrowser(srv, job, { base: srv.base, has17, ids: fx.ids, known: fx.known_good, loads: LOADS, lines: LINES }, { timeoutMs: 30 * 60000 })
+// the maxSeqLen / kvCache settings each staged model is also loaded with (0.31.0)
+const SIZINGS = [{ maxSeqLen: 4096, kvCache: 'q8' }, { maxSeqLen: 16384, kvCache: 'f16' }, { maxSeqLen: 32768, kvCache: 'q8' }, { maxSeqLen: 65536, kvCache: 'f32' }, { maxSeqLen: 131072 }, { maxSeqLen: 300 }]
+const out = await runInBrowser(srv, job, { base: srv.base, has17, ids: fx.ids, known: fx.known_good, loads: LOADS, lines: LINES, sizings: SIZINGS }, { timeoutMs: 30 * 60000 })
 srv.close()
 let failed = 0
 if (out?.err) { console.log(`  [FAIL] ${out.err}`); failed++ } else for (const [name, ok, detail] of out) {

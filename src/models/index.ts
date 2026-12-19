@@ -59,6 +59,17 @@ export interface ModelPreset {
   /** The largest single buffer the engine binds at its defaults (maxSeqLen 2048, f32 cache): the
    *  adapter's maxStorageBufferBindingSize and maxBufferSize must reach it. */
   largestBufferBytes: number
+  /** The arithmetic behind `largestBufferBytes` and `kvBytesPerToken`, so that
+   *  `checkModelFit(support, preset, { maxSeqLen, kvCache })` (from `bitgpu`) can size a load at
+   *  another window or cache precision: `fixedBytes`, the largest buffer whose size does not
+   *  depend on the window (a weight buffer, a prefill activation or the logits scratch);
+   *  `kvValuesPerToken`, the values one position adds to each KV layer's K buffer (and as many to
+   *  its V buffer); `kvLayers`, the layers that keep a KV cache (all of a dense model's, the
+   *  full-attention ones of a hybrid). */
+  buffers: { fixedBytes: number; kvValuesPerToken: number; kvLayers: number }
+  /** The longest KV window (`maxSeqLen`) `createEngine` accepts for this model: its
+   *  `max_positions` (32,768 for the 1.7B and 4B, 65,536 for the 8B, 262,144 for the hybrids). */
+  maxPositions: number
   /** Rough device memory guide, e.g. '24 GB+'. */
   memoryGuide: string
   /** `default`: the sampling the GGUF header records (the manifest's `sampling`); `thinking` /

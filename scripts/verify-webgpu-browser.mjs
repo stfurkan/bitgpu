@@ -12,6 +12,9 @@
 //  3. Stubbed in the page: no navigator.gpu, a requestAdapter() that gives null, and an adapter
 //     with WebGPU's minimum limits (256 MiB buffer, 128 MiB binding), where the engine's verdict
 //     and checkModelFit's must again agree for all twelve presets.
+//  2 and 3 also at six maxSeqLen / kvCache settings (16K to 256K positions, f32, f16, q8): the
+//     engine created with those options agrees with checkModelFit(support, preset, sizing), and
+//     asks for exactly the largest binding it sizes.
 //
 //   npm run build && node scripts/verify-webgpu-browser.mjs
 import { existsSync } from 'node:fs'
@@ -36,14 +39,14 @@ async function job({ base }) {
   const pick = (s) => ({ available: s.available, reason: s.reason, f16: s.f16, subgroups: s.subgroups, isFallback: s.isFallback, maxBufferSize: s.maxBufferSize, maxStorageBufferBindingSize: s.maxStorageBufferBindingSize })
   // the engine's verdict on a preset: its manifest and aux load, the device request is stopped
   // (it would go on to create the weight buffers) and the limits it asked for kept
-  const engineVerdict = async (p) => {
+  const engineVerdict = async (p, sizing = {}) => {
     const real = GPUAdapter.prototype.requestDevice
     let asked = null
     const stop = async function (d) { asked = d?.requiredLimits ?? {}; throw new Error('stopped at the device request') }
     GPUAdapter.prototype.requestDevice = stop
     globalThis.__stopDevice = stop
     try {
-      const e = await createEngine({ modelUrl: `${base}/models/${dirOf(p)}`, fetchStream: () => new Promise(() => {}), tune: false })
+      const e = await createEngine({ modelUrl: `${base}/models/${dirOf(p)}`, fetchStream: () => new Promise(() => {}), tune: false, ...sizing })
       e.dispose()
       return { other: 'loaded' }
     } catch (err) {
@@ -55,21 +58,41 @@ async function job({ base }) {
       delete globalThis.__stopDevice
     }
   }
-  const agree = async (s, label) => {
+  // with `sizings`, each preset is also loaded (up to the device request) with those maxSeqLen /
+  // kvCache options and compared with checkModelFit(s, p, sizing) (0.31.0)
+  const agree = async (s, label, sizings = [null]) => {
     const bad = []
-    let n = 0
-    for (const p of presets) {
-      const fit = checkModelFit(s, p)
-      const v = await engineVerdict(p)
-      const raised = v.asked ? Math.max(v.asked.maxStorageBufferBindingSize ?? 0, v.asked.maxBufferSize ?? 0) : 0
-      const ok = v.refused !== undefined
-        ? fit.fits === 'no' && fit.reason === v.refused
-        : v.asked !== undefined && fit.fits !== 'no' && (raised === 0 ? p.largestBufferBytes <= 134217728 : raised === p.largestBufferBytes)
-      if (ok) n++
-      else bad.push(`${p.id}/${p.packing}: engine ${JSON.stringify(v)}, checkModelFit ${JSON.stringify(fit)}, largest ${p.largestBufferBytes}`)
-    }
-    check(`${label}: the engine refuses exactly the presets checkModelFit calls 'no' (${n}/${presets.length} agree)`, n === presets.length, bad.join('; '))
+    let n = 0, total = 0
+    for (const sz of sizings)
+      for (const p of presets) {
+        total++
+        const fit = sz ? checkModelFit(s, p, sz) : checkModelFit(s, p)
+        const largest = sz ? fit.sized.largestBufferBytes : p.largestBufferBytes
+        if (sz && sz.maxSeqLen > p.maxPositions) {
+          // createEngine refuses such a window after its device request (with real weight buffers
+          // made by then: not done here; test:models:browser does it for the staged models): when
+          // the device request is refused first, the same verdict as any other; else the
+          // manifest's max_positions must be the preset's, and the verdict 'no' with that reason
+          const v = await engineVerdict(p, sz)
+          const man = await (await fetch(`${base}/models/${dirOf(p)}/manifest.json`)).json()
+          const ok = v.refused !== undefined
+            ? fit.fits === 'no' && fit.reason === v.refused
+            : v.asked !== undefined && man.arch.max_positions === p.maxPositions && fit.fits === 'no' && fit.reason === `maxSeqLen ${sz.maxSeqLen} exceeds the model's max_positions (${p.maxPositions})`
+          if (ok) n++
+          else bad.push(`${p.id}/${p.packing} ${JSON.stringify(sz)}: engine ${JSON.stringify(v)}, ${JSON.stringify(fit)}, max_positions ${man.arch.max_positions}`)
+          continue
+        }
+        const v = await engineVerdict(p, sz ?? {})
+        const raised = v.asked ? Math.max(v.asked.maxStorageBufferBindingSize ?? 0, v.asked.maxBufferSize ?? 0) : 0
+        const ok = v.refused !== undefined
+          ? fit.fits === 'no' && fit.reason === v.refused
+          : v.asked !== undefined && fit.fits !== 'no' && (raised === 0 ? largest <= 134217728 : raised === largest)
+        if (ok) n++
+        else bad.push(`${p.id}/${p.packing}${sz ? ` ${JSON.stringify(sz)}` : ''}: engine ${JSON.stringify(v)}, checkModelFit ${JSON.stringify(fit)}, largest ${largest}`)
+      }
+    check(`${label}: the engine refuses exactly the ${sizings[0] ? 'loads' : 'presets'} checkModelFit calls 'no'${sizings[0] ? ` (${sizings.length} maxSeqLen / kvCache settings)` : ''}, and asks for the binding it sizes (${n}/${total} agree)`, n === total, bad.slice(0, 3).join('; '))
   }
+  const SIZINGS = [{ maxSeqLen: 16384, kvCache: 'q8' }, { maxSeqLen: 32768, kvCache: 'f32' }, { maxSeqLen: 32768, kvCache: 'f16' }, { maxSeqLen: 65536, kvCache: 'q8' }, { maxSeqLen: 131072, kvCache: 'f16' }, { maxSeqLen: 262144, kvCache: 'q8' }]
 
   // 1. the real adapter, in the page and in a worker
   const s = await checkWebGPU()
@@ -86,6 +109,7 @@ async function job({ base }) {
   })
   check('worker: the same reading, delivered through postMessage', !w.err && JSON.stringify(pick(w)) === JSON.stringify(pick(s)), w.err ?? JSON.stringify(pick(w)))
   await agree(s, 'this adapter')
+  await agree(s, 'this adapter, sized', SIZINGS)
   for (const id of ['bonsai-1.7b', 'ternary-bonsai-2-27b']) globalThis.__log?.(`${id}: ${JSON.stringify(checkModelFit(s, MODELS[id]))}`)
 
   // 2. stubs: no navigator.gpu, no adapter, minimum limits
@@ -105,7 +129,11 @@ async function job({ base }) {
   {
     // the real adapter seen through minimum limits; requestDevice goes through the stop in agree()
     const MIN = { maxBufferSize: 268435456, maxStorageBufferBindingSize: 134217728 }
-    Object.defineProperty(navigator.gpu, 'requestAdapter', {
+    // (held for the whole block: WebKit may drop the wrapper object navigator.gpu returns, the
+    // stub with it, when nothing references it, and give the engine a fresh one without it)
+    const gpu = navigator.gpu
+    globalThis.__gpuHeld = gpu
+    Object.defineProperty(gpu, 'requestAdapter', {
       configurable: true,
       value: async (o) => {
         const ad = await GPU.prototype.requestAdapter.call(navigator.gpu, o)
@@ -117,7 +145,9 @@ async function job({ base }) {
       check('stub, minimum limits: read as such', r.available && r.maxBufferSize === MIN.maxBufferSize && r.maxStorageBufferBindingSize === MIN.maxStorageBufferBindingSize, JSON.stringify(pick(r)))
       check('... the 1.7B is not refused, the 27B ternary is', checkModelFit(r, MODELS['bonsai-1.7b']).fits !== 'no' && checkModelFit(r, MODELS['ternary-bonsai-2-27b']).fits === 'no')
       await agree(r, 'minimum limits')
-    } finally { delete navigator.gpu.requestAdapter }
+      await agree(r, 'minimum limits, sized', SIZINGS)
+      check('... and the stub held throughout (the engine saw the minimum limits)', navigator.gpu === gpu, navigator.gpu === gpu ? '' : 'navigator.gpu is another object now')
+    } finally { delete gpu.requestAdapter; delete globalThis.__gpuHeld }
   }
   return rows
 }

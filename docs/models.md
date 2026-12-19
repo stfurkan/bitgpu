@@ -97,6 +97,10 @@ published in. Each preset has:
   largest buffer the engine binds at its defaults, maxSeqLen 2048 and an f32 cache: the adapter's
   `maxStorageBufferBindingSize` and `maxBufferSize` must reach it). The KV cache, activations
   and, on the hybrids, the recurrent state come on top of `gpuBytes`;
+- `buffers` (`{ fixedBytes, kvValuesPerToken, kvLayers }`, the arithmetic behind
+  `largestBufferBytes` and `kvBytesPerToken`, for `checkModelFit`'s sizing) and `maxPositions`
+  (the longest `maxSeqLen` `createEngine` accepts: 32,768 for the 1.7B and 4B, 65,536 for the
+  8B, 262,144 for the hybrids), both since 0.31.0;
 - `memoryGuide`, a rough device memory guide (`'8 GB+'` for the models measured on an 8 GB M1,
   the demo's `'16 GB+'` and `'24 GB+'` for the others);
 - `sampling`: `default` is what the GGUF header records (the manifest's `sampling`);
@@ -112,7 +116,12 @@ published in. Each preset has:
 Before loading, `checkModelFit(await checkWebGPU(), p)` from `bitgpu` says whether the preset's
 largest buffer fits the adapter's limits (`'no'` is the engine's own refusal, without fetching
 anything) and, where the browser reports the device's memory, whether its weights do
-([details](engine.md#before-loading-checkwebgpu-and-checkmodelfit)).
+([details](engine.md#before-loading-checkwebgpu-and-checkmodelfit)). The preset's figures are
+at the engine's defaults (2048 positions, f32 cache); `checkModelFit(support, p, { maxSeqLen,
+kvCache })` sizes another window and cache precision from the preset's `buffers` (0.31.0):
+`fixedBytes`, the largest buffer that does not depend on the window, `kvValuesPerToken`, the
+values one position adds to each layer's K (and V) buffer, and `kvLayers`, the layers that keep a
+KV cache; a `maxSeqLen` past `maxPositions` is `'no'`, as `createEngine` refuses it.
 
 `engineOptions(p)`, `chatOptions(p)` and `visionOptions(p)` return `{ manifestUrl, auxUrl,
 dataUrl }`, `{ tokenizerJsonUrl, tokenizerConfigUrl }` and `{ mmprojUrl }` (the last throws for a

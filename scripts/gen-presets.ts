@@ -173,6 +173,8 @@ function build(hub: HubLock): Built[] {
         gpuBytes: mem.weightBytes,
         kvBytesPerToken: mem.kvBytesPerToken,
         largestBufferBytes: mem.largestBufferBytes,
+        buffers: mem.buffers,
+        maxPositions: mem.maxPositions,
         memoryGuide: m.memoryGuide,
         sampling,
         urls: {

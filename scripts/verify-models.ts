@@ -22,6 +22,7 @@ import { fileURLToPath } from 'node:url'
 import { MODELS, chatOptions, engineOptions, preset, visionOptions, type ModelPreset, type PresetId } from '../src/models/index'
 import { PRESETS, PRESETS_VERSION } from '../src/models/presets.generated'
 import { memoryPlan } from '../src/loader'
+import { checkModelFit } from '../src/adapter'
 import { BONSAI2_SAMPLING, BONSAI_27B_SAMPLING, type ChatOptions } from '../src/chat/index'
 import type { EngineOptions, Manifest } from '../src/types'
 import type { VisionOptions } from '../src/vision/index'
@@ -42,7 +43,7 @@ const throwsWith = (fn: () => unknown, re: RegExp): string | null => {
 }
 const version = (JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')) as { version: string }).version
 const IDS: PresetId[] = ['bonsai-1.7b', 'bonsai-4b', 'bonsai-8b', 'bonsai-27b', 'ternary-bonsai-2-2b', 'ternary-bonsai-2-4b', 'ternary-bonsai-2-9b', 'ternary-bonsai-2-27b', 'ternary-bonsai-2.5-27b']
-const KEYS = ['id', 'name', 'family', 'weights', 'packing', 'vision', 'downloadBytes', 'visionBytes', 'gpuBytes', 'kvBytesPerToken', 'largestBufferBytes', 'memoryGuide', 'sampling', 'urls']
+const KEYS = ['id', 'name', 'family', 'weights', 'packing', 'vision', 'downloadBytes', 'visionBytes', 'gpuBytes', 'kvBytesPerToken', 'largestBufferBytes', 'buffers', 'maxPositions', 'memoryGuide', 'sampling', 'urls']
 const URL_KEYS = ['manifest', 'aux', 'data', 'tokenizerJson', 'tokenizerConfig', 'mmproj']
 const all: ModelPreset[] = Object.values(PRESETS).flat()
 
@@ -64,7 +65,9 @@ for (const p of all) {
   const int = (n: unknown): boolean => Number.isSafeInteger(n) && (n as number) > 0
   check(`${p.id} ${p.packing}: kinds`, typeof p.name === 'string' && p.name.length > 0 && ['dense', 'hybrid'].includes(p.family) && ['1-bit', 'ternary'].includes(p.weights) && ['Q1_0', 'PTQ1_0', 'PQ2_0'].includes(p.packing) && typeof p.vision === 'boolean' && int(p.downloadBytes) && (!p.vision || int(p.visionBytes)) && int(p.gpuBytes) && int(p.kvBytesPerToken) && int(p.largestBufferBytes) && /^\d+ GB\+$/.test(p.memoryGuide) && typeof p.sampling.default === 'object')
   check(`${p.id} ${p.packing}: weights and packing agree`, (p.weights === '1-bit') === (p.packing === 'Q1_0'))
-  check(`${p.id} ${p.packing}: frozen`, Object.isFrozen(p) && Object.isFrozen(p.urls) && Object.isFrozen(p.sampling) && Object.isFrozen(p.sampling.default))
+  check(`${p.id} ${p.packing}: frozen`, Object.isFrozen(p) && Object.isFrozen(p.urls) && Object.isFrozen(p.sampling) && Object.isFrozen(p.sampling.default) && Object.isFrozen(p.buffers))
+  check(`${p.id} ${p.packing}: maxPositions is a positive integer`, int(p.maxPositions))
+  check(`${p.id} ${p.packing}: buffers has fixedBytes, kvValuesPerToken, kvLayers (positive integers)`, Object.keys(p.buffers).join() === 'fixedBytes,kvValuesPerToken,kvLayers' && Object.values(p.buffers).every(int))
 }
 check('MODELS is frozen', Object.isFrozen(MODELS))
 
@@ -127,6 +130,28 @@ for (const p of all) {
   const mem = memoryPlan(structuredClone(man), aux.buffer.slice(aux.byteOffset, aux.byteOffset + aux.byteLength) as ArrayBuffer)
   check(`${p.id} ${p.packing}: gpuBytes / kvBytesPerToken / largestBufferBytes = memoryPlan`, p.gpuBytes === mem.weightBytes && p.kvBytesPerToken === mem.kvBytesPerToken && p.largestBufferBytes === mem.largestBufferBytes, `${p.gpuBytes} / ${p.kvBytesPerToken} / ${p.largestBufferBytes}`)
   check(`${p.id} ${p.packing}: family is the manifest's`, (p.family === 'hybrid') === !!man.arch.hybrid)
+  check(`${p.id} ${p.packing}: buffers = memoryPlan's, maxPositions = the manifest's max_positions`, JSON.stringify(p.buffers) === JSON.stringify(mem.buffers) && p.maxPositions === mem.maxPositions && p.maxPositions === (man.arch.max_positions ?? 40960), `${JSON.stringify(p.buffers)} ${p.maxPositions}`)
+  // checkModelFit's sizing (0.31.0) against the engine's own arithmetic at other windows and cache
+  // precisions: the largest binding and the KV bytes of a full window
+  {
+    const bad: string[] = []
+    let n = 0
+    for (const maxSeqLen of [1, 5, 512, 2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144, 4097.9]) {
+      for (const [kvCache, kvb, q8] of [['f32', 4, false], ['f16', 2, false], ['q8', 1, true]] as const) {
+        for (const f16 of [true, false]) {
+          n++
+          const fit = checkModelFit({ available: true, isFallback: false, f16, subgroups: true, webkit: false, maxBufferSize: 64 * 2 ** 30, maxStorageBufferBindingSize: 64 * 2 ** 30 }, p, { maxSeqLen, kvCache })
+          // what createEngine stores: f16 only on a dense model with shader-f16, else f32
+          const eff = kvCache === 'f16' && (p.family === 'hybrid' || !f16) ? 4 : kvb
+          const seq = Math.floor(maxSeqLen)
+          const m = memoryPlan(structuredClone(man), aux.buffer.slice(aux.byteOffset, aux.byteOffset + aux.byteLength) as ArrayBuffer, { maxSeqLen: seq, kvBytesPerValue: eff, q8 })
+          const ok = fit.sized?.largestBufferBytes === m.largestBufferBytes && fit.sized.kvBytes === m.kvBytesPerToken * seq && fit.sized.maxSeqLen === seq && fit.sized.kvCache === (eff === 4 ? 'f32' : kvCache) && (fit.fits === 'no') === (seq > p.maxPositions)
+          if (!ok) bad.push(`${maxSeqLen}/${kvCache}/f16 ${f16}: ${JSON.stringify(fit.sized)} vs ${m.largestBufferBytes} / ${m.kvBytesPerToken * seq}`)
+        }
+      }
+    }
+    check(`${p.id} ${p.packing}: checkModelFit(s, preset, { maxSeqLen, kvCache }) sizes as the engine does (${n} windows x precisions x shader-f16)`, bad.length === 0, bad.slice(0, 2).join(' | '))
+  }
   check(`${p.id} ${p.packing}: sampling.default is the manifest's sampling`, JSON.stringify(p.sampling.default) === JSON.stringify(man.sampling ?? {}))
 }
 const same = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON.stringify(b)

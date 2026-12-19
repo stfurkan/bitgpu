@@ -102,6 +102,49 @@ console.log('(3) bitgpu/models presets as `need`')
   check('large limits, 8 GiB reported: yes for the presets with at most 2 GiB of weights, unknown for the rest', JSON.stringify(yes) === JSON.stringify(want) && all.every((p) => checkModelFit(m1, p).fits !== 'no'), yes.join(', '))
 }
 
+console.log('(5) sizing a load: checkModelFit(support, preset, { maxSeqLen, kvCache }) (0.31.0)')
+{
+  const all = [...Object.values(MODELS), ...(['ternary-bonsai-2-2b', 'ternary-bonsai-2-4b', 'ternary-bonsai-2-9b'] as const).map((id) => preset(id, { packing: 'PQ2_0' }))]
+  // the limit rule at the sized largest buffer, around the adapter's limits: 'no' exactly where
+  // the engine's device request (with that binding) refuses, with its message
+  let agree = 0, cases = 0
+  const bad: string[] = []
+  for (const p of all)
+    for (const maxSeqLen of [2048, 16384, 32768, 65536, 131072])
+      for (const kvCache of ['f32', 'f16', 'q8'] as const) {
+        const big = checkModelFit(support(), p, { maxSeqLen, kvCache }).sized!.largestBufferBytes
+        for (const lim of [big - 1, big, big + 1]) {
+          const s = support({ maxBufferSize: Math.max(256 * MiB, lim), maxStorageBufferBindingSize: lim })
+          const fit = checkModelFit(s, p, { maxSeqLen, kvCache })
+          const eng = engineVerdict(s, big)
+          cases++
+          // (past the model's positions createEngine refuses after the device request: 'no' with that reason)
+          const past = maxSeqLen > p.maxPositions
+          if (eng === null ? (past ? fit.fits === 'no' && fit.reason === `maxSeqLen ${maxSeqLen} exceeds the model's max_positions (${p.maxPositions})` : fit.fits !== 'no') : fit.fits === 'no' && fit.reason === eng) agree++
+          else bad.push(`${p.id} ${maxSeqLen} ${kvCache} limit ${lim}: ${JSON.stringify(fit)} vs ${eng}`)
+        }
+      }
+  check(`the sized largest buffer meets the limits as the engine's device request does (${agree}/${cases})`, agree === cases, bad.slice(0, 2).join(' | '))
+  const p17 = MODELS['bonsai-1.7b'], p8 = MODELS['bonsai-8b'], p2 = MODELS['ternary-bonsai-2-2b']
+  const d = checkModelFit(support(), p17, {})
+  check('{} sizes the engine\'s defaults: the preset\'s largestBufferBytes, 2048 positions of f32', d.sized?.largestBufferBytes === p17.largestBufferBytes && d.sized.maxSeqLen === 2048 && d.sized.kvCache === 'f32' && d.sized.kvBytes === p17.kvBytesPerToken * 2048, JSON.stringify(d.sized))
+  check('without the third argument: no `sized`, and the verdicts of 0.30.4 (weights only)', checkModelFit(support({ deviceMemoryGB: 8 }), p8).sized === undefined && checkModelFit(support({ deviceMemoryGB: 8 }), p8).fits === 'yes')
+  // memory: the weights plus a full window of KV cache
+  const m8 = support({ deviceMemoryGB: 8 }), m4 = support({ deviceMemoryGB: 4 })
+  const f32 = checkModelFit(m4, p8, { maxSeqLen: 32768 }), q8 = checkModelFit(m4, p8, { maxSeqLen: 32768, kvCache: 'q8' })
+  check('8B, 32K positions, 4 GiB reported: f32 (9.0 GiB of KV) does not fit, q8 (2.5 GiB) is unknown', f32.fits === 'no' && /the weights and a full KV cache take 10\.08 GiB/.test(f32.reason ?? '') && q8.fits === 'unknown' && f32.sized!.kvBytes === p8.kvBytesPerToken * 32768, `${f32.reason} | ${q8.reason}`)
+  check('1.7B, 4096 positions of q8, 8 GiB reported: yes', checkModelFit(m8, p17, { maxSeqLen: 4096, kvCache: 'q8' }).fits === 'yes')
+  check("'f16' on a hybrid, or without shader-f16, sizes f32 (what the engine stores)", checkModelFit(support(), p2, { kvCache: 'f16' }).sized?.kvCache === 'f32' && checkModelFit(support({ f16: false }), p17, { kvCache: 'f16' }).sized?.kvCache === 'f32' && checkModelFit(support(), p17, { kvCache: 'f16' }).sized?.kvCache === 'f16')
+  const q = checkModelFit(support(), p17, { maxSeqLen: 1000, kvCache: 'q8' }).sized!
+  check('q8 counts its block scales (one f32 per 32 values) in kvBytes', q.kvBytes === 1000 * p17.buffers.kvLayers * 2 * (p17.buffers.kvValuesPerToken + p17.buffers.kvValuesPerToken / 8), String(q.kvBytes))
+  check('maxSeqLen is read as createEngine reads it: below 1 is 1, a fraction is floored', checkModelFit(support(), p17, { maxSeqLen: 0 }).sized?.maxSeqLen === 1 && checkModelFit(support(), p17, { maxSeqLen: 4096.7 }).sized?.maxSeqLen === 4096)
+  const err = (f: () => unknown): string => { try { f(); return '' } catch (e) { return `${(e as Error).name}: ${(e as Error).message}` } }
+  check('maxSeqLen NaN throws a RangeError, as createEngine does', /RangeError/.test(err(() => checkModelFit(support(), p17, { maxSeqLen: NaN }))))
+  check('a `need` without buffers (a hand-made one) throws when sizing is asked for, and works without it', /TypeError: .*buffers/.test(err(() => checkModelFit(support(), { largestBufferBytes: 1 }, { maxSeqLen: 4096 }))) && checkModelFit(support(), { largestBufferBytes: 1 }).fits === 'unknown')
+  check("a window past the model's maxPositions is 'no' with createEngine's reason; up to it the limits decide", checkModelFit(support(), p17, { maxSeqLen: 32769 }).reason === "maxSeqLen 32769 exceeds the model's max_positions (32768)" && checkModelFit(support(), p17, { maxSeqLen: 32768 }).fits !== 'no' && checkModelFit(support(), p8, { maxSeqLen: 65536, kvCache: 'q8' }).fits !== 'no' && checkModelFit(support(), p2, { maxSeqLen: 262144, kvCache: 'q8' }).fits !== 'no')
+  check('WebGPU unavailable: no, with `sized` still given', checkModelFit({ ...support({ available: false }), reason: 'no-webgpu' }, p17, { maxSeqLen: 8192 }).sized?.maxSeqLen === 8192)
+}
+
 console.log('(4) checkWebGPU with a stubbed navigator')
 await (async () => {
   const desc = Object.getOwnPropertyDescriptor(globalThis, 'navigator')

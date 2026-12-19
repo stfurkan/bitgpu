@@ -337,7 +337,14 @@ export function kvLayerIndices(A: ManifestArch): number[] {
  *  2 (f16), 1 (q8; its block scales are separate, smaller buffers). */
 export function largestBinding(A: ManifestArch, weightBind: number, maxSeqLen: number, kvBytesPerValue: number): number {
   const kvLayerBytes = maxSeqLen * A.kv_heads * A.head_dim * kvBytesPerValue
-  return Math.max(weightBind, kvLayerBytes, PREFILL_SEG * Math.max(A.heads * A.head_dim, A.intermediate) * 4, 32 * A.vocab * 4)
+  return Math.max(fixedBinding(A, weightBind), kvLayerBytes)
+}
+
+/** The part of {@link largestBinding} that does not depend on the KV window: the largest weight
+ *  buffer, prefill-segment activation or logits scratch (bitgpu/models carries it, so
+ *  checkModelFit can size any window and cache precision the same way). */
+function fixedBinding(A: ManifestArch, weightBind: number): number {
+  return Math.max(weightBind, PREFILL_SEG * Math.max(A.heads * A.head_dim, A.intermediate) * 4, 32 * A.vocab * 4)
 }
 
 /** GPU bytes one cached position takes over all KV layers (its K and V rows, and with q8 their
@@ -352,7 +359,7 @@ function kvBytesPerPosition(A: ManifestArch, kvBytesPerValue: number, q8: boolea
  *  total, the KV bytes per position, and the largest binding, at the given window and cache
  *  precision (default: the engine's defaults, 2048 positions of f32). `manifest` is checked as
  *  createEngine checks it, and not changed. */
-export function memoryPlan(manifest: Manifest, aux: ArrayBuffer, o: { maxSeqLen?: number; kvBytesPerValue?: number; q8?: boolean } = {}): { weightBytes: number; weightBind: number; kvBytesPerToken: number; largestBufferBytes: number } {
+export function memoryPlan(manifest: Manifest, aux: ArrayBuffer, o: { maxSeqLen?: number; kvBytesPerValue?: number; q8?: boolean } = {}): { weightBytes: number; weightBind: number; kvBytesPerToken: number; largestBufferBytes: number; buffers: { fixedBytes: number; kvValuesPerToken: number; kvLayers: number }; maxPositions: number } {
   checkManifest(manifest)
   const tables = signTables(manifest, createAuxReader(aux).readU8)
   const plan = planWeights(manifest, isHeadShared(manifest.tensors, tables.signIdentity))
@@ -362,6 +369,10 @@ export function memoryPlan(manifest: Manifest, aux: ArrayBuffer, o: { maxSeqLen?
     weightBind: plan.needBind,
     kvBytesPerToken: kvBytesPerPosition(manifest.arch, kvb, o.q8 ?? false),
     largestBufferBytes: largestBinding(manifest.arch, plan.needBind, o.maxSeqLen ?? DEFAULT_MAX_SEQ, kvb),
+    // what the window-dependent sizing needs (see checkModelFit's third argument)
+    buffers: { fixedBytes: fixedBinding(manifest.arch, plan.needBind), kvValuesPerToken: manifest.arch.kv_heads * manifest.arch.head_dim, kvLayers: kvLayerIndices(manifest.arch).length },
+    // the longest window createEngine accepts (its RoPE tables stop there; the engine's default)
+    maxPositions: manifest.arch.max_positions ?? 40960,
   }
 }
 

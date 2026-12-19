@@ -6,6 +6,7 @@
 // reading and the same limit rule before it loads anything.
 import { GpuOutOfMemoryError, WebGPUUnavailableError } from './errors'
 import { isWebKit } from './runtime'
+import { DEFAULT_MAX_SEQ } from './loader'
 
 /** The adapter and everything the engine reads from it. */
 export interface AdapterProbe {
@@ -149,6 +150,13 @@ export async function checkWebGPU(o: { powerPreference?: 'low-power' | 'high-per
   }
 }
 
+/** The load {@link checkModelFit} sizes when given its third argument: the engine's `maxSeqLen`
+ *  and `kvCache` options (unset: the engine's defaults, 2048 positions of `'f32'`). */
+export interface ModelFitSizing {
+  maxSeqLen?: number
+  kvCache?: 'f32' | 'f16' | 'q8'
+}
+
 /** Does a model fit this adapter? `need` is what a `bitgpu/models` preset carries (pass the
  *  preset): `largestBufferBytes`, the largest buffer the engine binds, and optionally
  *  `gpuBytes`, the weight buffers' total.
@@ -160,15 +168,51 @@ export async function checkWebGPU(o: { powerPreference?: 'low-power' | 'high-per
  *    device has less than twice it).
  *  - `'yes'`: the limits pass and `gpuBytes` is at most a quarter of `deviceMemoryGB`.
  *  - `'unknown'`: the limits pass and memory decides; WebGPU reports no GPU memory figure, so
- *    only a load can tell. */
-export function checkModelFit(s: WebGPUSupport, need: { largestBufferBytes: number; gpuBytes?: number }): { fits: 'yes' | 'no' | 'unknown'; reason?: string } {
-  if (!s.available) return { fits: 'no', reason: `WebGPU is not available (${s.reason ?? 'no-webgpu'})` }
-  const short = limitShortfall(s, need.largestBufferBytes)
-  if (short) return { fits: 'no', reason: short }
+ *    only a load can tell.
+ *
+ *  Without `sizing` the preset's figures are those of the engine's defaults (2048 positions,
+ *  `kvCache: 'f32'`). With it (0.31.0) the check sizes the load you will make, by the engine's
+ *  own arithmetic: the largest buffer at that window and cache precision (a layer's K or V
+ *  cache at full `maxSeqLen`, or the largest buffer that does not depend on the window), and
+ *  for memory the weights plus a full window of KV cache. `'f16'` counts as `'f32'` where the
+ *  engine stores f32 instead (a hybrid model, or an adapter without `shader-f16`). The result
+ *  then also carries `sized`: those figures and the cache precision used. A `maxSeqLen` past
+ *  the preset's `maxPositions` is `'no'` (createEngine refuses it). Needs a preset from
+ *  `bitgpu/models` 0.31 or later (its `buffers`); throws otherwise. */
+export function checkModelFit(
+  s: WebGPUSupport,
+  need: { largestBufferBytes: number; gpuBytes?: number; family?: 'dense' | 'hybrid'; buffers?: { fixedBytes: number; kvValuesPerToken: number; kvLayers: number }; maxPositions?: number },
+  sizing?: ModelFitSizing,
+): { fits: 'yes' | 'no' | 'unknown'; reason?: string; sized?: { maxSeqLen: number; kvCache: 'f32' | 'f16' | 'q8'; largestBufferBytes: number; kvBytes: number } } {
+  let largest = need.largestBufferBytes
+  let memory = need.gpuBytes
+  let sized: { maxSeqLen: number; kvCache: 'f32' | 'f16' | 'q8'; largestBufferBytes: number; kvBytes: number } | undefined
+  if (sizing) {
+    const b = need.buffers
+    if (!b) throw new TypeError("checkModelFit: sizing a load needs the preset's `buffers` (a preset from bitgpu/models 0.31 or later)")
+    // createEngine's own reading of the two options
+    const seq = Math.max(1, sizing.maxSeqLen ?? DEFAULT_MAX_SEQ)
+    if (Number.isNaN(seq)) throw new RangeError(`checkModelFit: invalid maxSeqLen ${sizing.maxSeqLen}`)
+    const maxSeqLen = Math.floor(seq)
+    const kvCache = sizing.kvCache === 'q8' ? 'q8' : sizing.kvCache === 'f16' && need.family !== 'hybrid' && s.f16 ? 'f16' : 'f32'
+    const kvb = kvCache === 'q8' ? 1 : kvCache === 'f16' ? 2 : 4
+    largest = Math.max(b.fixedBytes, maxSeqLen * b.kvValuesPerToken * kvb)
+    // a position's K and V rows on every KV layer, and with q8 their block scales (one f32 per 32 values)
+    const kvBytes = maxSeqLen * b.kvLayers * 2 * (b.kvValuesPerToken * kvb + (kvCache === 'q8' ? (b.kvValuesPerToken / 32) * 4 : 0))
+    if (memory !== undefined) memory += kvBytes
+    sized = { maxSeqLen, kvCache, largestBufferBytes: largest, kvBytes }
+  }
+  const out = (fits: 'yes' | 'no' | 'unknown', reason?: string): ReturnType<typeof checkModelFit> => ({ fits, ...(reason !== undefined ? { reason } : {}), ...(sized ? { sized } : {}) })
+  if (!s.available) return out('no', `WebGPU is not available (${s.reason ?? 'no-webgpu'})`)
+  const short = limitShortfall(s, largest)
+  if (short) return out('no', short)
+  // (createEngine refuses a window past the model's positions, after the device request)
+  if (sized && need.maxPositions !== undefined && sized.maxSeqLen > need.maxPositions) return out('no', `maxSeqLen ${sized.maxSeqLen} exceeds the model's max_positions (${need.maxPositions})`)
   const gb = s.deviceMemoryGB
-  if (need.gpuBytes === undefined || gb === undefined) return { fits: 'unknown', reason: `the buffer limits pass; ${need.gpuBytes === undefined ? 'no gpuBytes given' : 'the browser reports no device memory'}` }
+  const what = sized ? 'the weights and a full KV cache' : 'the weights'
+  if (memory === undefined || gb === undefined) return out('unknown', `the buffer limits pass; ${memory === undefined ? 'no gpuBytes given' : 'the browser reports no device memory'}`)
   const GiB = 1073741824
-  if (gb < 8 && need.gpuBytes > 2 * gb * GiB) return { fits: 'no', reason: `the weights take ${(need.gpuBytes / GiB).toFixed(2)} GiB but the device has less than ${2 * gb} GiB of memory` }
-  if (need.gpuBytes <= (gb * GiB) / 4) return { fits: 'yes' }
-  return { fits: 'unknown', reason: `the buffer limits pass; the weights take ${(need.gpuBytes / GiB).toFixed(2)} GiB of a device that reports ${gb} GiB` }
+  if (gb < 8 && memory > 2 * gb * GiB) return out('no', `${what} take ${(memory / GiB).toFixed(2)} GiB but the device has less than ${2 * gb} GiB of memory`)
+  if (memory <= (gb * GiB) / 4) return out('yes')
+  return out('unknown', `the buffer limits pass; ${what} take ${(memory / GiB).toFixed(2)} GiB of a device that reports ${gb} GiB`)
 }

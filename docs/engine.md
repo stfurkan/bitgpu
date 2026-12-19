@@ -111,8 +111,8 @@ const fit = checkModelFit(gpu, preset('ternary-bonsai-2-4b')) // { fits: 'yes' |
   on iOS; `deviceMemoryGB` is `navigator.deviceMemory` where the browser has it (Chrome: rounded
   down to a power of two and capped at 8; Firefox and Safari do not report it).
 
-`checkModelFit(support, need)` takes what a `bitgpu/models` preset carries (pass the preset, or
-any `{ largestBufferBytes, gpuBytes? }`):
+`checkModelFit(support, need, sizing?)` takes what a `bitgpu/models` preset carries (pass the
+preset, or any `{ largestBufferBytes, gpuBytes? }`):
 
 | `fits` | when |
 | --- | --- |
@@ -121,10 +121,38 @@ any `{ largestBufferBytes, gpuBytes? }`):
 | `'unknown'` | the limits pass and memory decides: WebGPU reports no GPU memory figure, so only a load can tell (always the case in Firefox and Safari, and for weights over 2 GiB in Chrome) |
 
 A preset's `largestBufferBytes` is at the engine's defaults (2048 positions, f32 cache); a larger
-`maxSeqLen` makes the KV buffers larger. `npm run test:webgpu:browser` checks in Chrome and
-Firefox that the engine refuses exactly the presets `checkModelFit` calls `'no'`, on the real
-adapter and on one stubbed to the minimum limits (where the 27B ternary models, the 9B and the
-ternary 4B do not fit).
+`maxSeqLen` makes the KV buffers larger. To check the load you will actually make, pass its
+`maxSeqLen` and `kvCache` as a third argument (0.31.0):
+
+```ts
+const fit = checkModelFit(gpu, preset('bonsai-8b'), { maxSeqLen: 32768, kvCache: 'q8' })
+// { fits, reason?, sized: { maxSeqLen: 32768, kvCache: 'q8', largestBufferBytes, kvBytes } }
+```
+
+The check then sizes the load by the engine's own arithmetic: the largest buffer is a layer's K
+or V cache at the full `maxSeqLen` in that precision, or the largest buffer that does not depend
+on the window (a weight buffer, a prefill activation, the logits scratch), whichever is larger;
+the limit rule and its message are the engine's for that size. For memory it counts the weights
+plus a full window of KV cache (`sized.kvBytes`: K and V on every layer that keeps a cache, with
+q8's block scales), since the cache grows to that as the conversation does. `maxSeqLen` and
+`kvCache` are read as `createEngine` reads them (unset: 2048 and `'f32'`; a fraction is floored;
+`NaN` throws a `RangeError`), and `'f16'` is sized as `'f32'` where the engine stores f32 (the
+hybrid models, or an adapter without `shader-f16`): `sized.kvCache` says which. Without the third
+argument nothing changes: the preset's figures and the weights alone, as up to 0.30.4. A
+`maxSeqLen` past the preset's `maxPositions` is `'no'`, with the reason `createEngine` refuses it
+with (`maxSeqLen 65536 exceeds the model's max_positions (32768)`; the engine finds that only
+after its device request and the weight buffers). Sizing
+needs the preset's `buffers` (presets from `bitgpu/models` 0.31 on); a hand-made `need` without
+them throws when a third argument is given.
+
+For example, Bonsai-8B at 32,768 positions: an f32 cache is 9.0 GiB on top of its 1.08 GiB of
+weights, a q8 cache 2.5 GiB. `npm run test:webgpu:browser` checks in Chrome and Firefox that the
+engine refuses exactly the presets `checkModelFit` calls `'no'`, on the real adapter and on one
+stubbed to the minimum limits (where the 27B ternary models, the 9B and the ternary 4B do not
+fit), at the defaults and at six `maxSeqLen` / `kvCache` settings up to 262,144 positions, and
+that the engine asks for exactly the binding `checkModelFit` sizes; `npm run test:models:browser`
+loads the staged models at six settings and compares the binding asked for, the largest buffer
+and the K/V buffers created with `sized`.
 
 ### Load progress (`onProgress`)
 
