@@ -215,7 +215,10 @@ const reply = await chat.send(
 It also does:
 
 - JSON output that cannot violate a schema you pass (`format`)
-- tool calling, with the call held to the tool's declared name and parameter schema (`tools`)
+- tool calling, with the call held to the tool's declared name and parameter schema (`tools`);
+  `maxToolCalls` with `stopAtMaxToolCalls` ends the reply right after the last call allowed
+- warming the system prompt and tools before the first turn, on every template (`prewarm`)
+- counting a prompt's tokens, pictures included before they are encoded (`countTokens`)
 - per-token log probabilities (`logprobs`)
 - saving a conversation with its KV cache and restoring it later without a prefill (`save` / `restore`)
 - thinking mode with a token budget (`think`, `thinkBudget`)
@@ -247,9 +250,11 @@ Sizes, timings, the engine-level API and how the output is checked against llama
   WebGPU (`available`, else a `reason`) and what its adapter allows (buffer limits, `f16`,
   `subgroups`). Asks for an adapter as `createEngine` does, makes no device, never throws, and
   works in a worker.
-- `checkModelFit(support, need)` - whether a model's buffers fit that adapter: `{ fits: 'yes' |
-  'no' | 'unknown', reason? }`, for a `bitgpu/models` preset or any `{ largestBufferBytes,
-  gpuBytes? }` ([engine](docs/engine.md#before-loading-checkwebgpu-and-checkmodelfit)).
+- `checkModelFit(support, need, sizing?)` - whether a model's buffers fit that adapter: `{ fits:
+  'yes' | 'no' | 'unknown', reason? }`, for a `bitgpu/models` preset or any `{ largestBufferBytes,
+  gpuBytes? }`. With `sizing` (`{ maxSeqLen?, kvCache? }`, a preset) it sizes that load (the
+  largest buffer at that window and cache precision, the weights plus a full KV cache for memory)
+  and returns those figures as `sized` ([engine](docs/engine.md#before-loading-checkwebgpu-and-checkmodelfit)).
 - `createEngine(options: EngineOptions | string): Promise<Engine>` - load a model. A bare string is
   treated as `modelUrl`.
 - `engine.generate(promptTokenIds, options?)` - generate tokens. Greedy by default; sampling, streaming
@@ -303,6 +308,52 @@ rate through load, prefill, and decode.
   // or: https://cdn.jsdelivr.net/npm/bitgpu/+esm
 </script>
 ```
+
+## Content-Security-Policy and cross-origin isolation
+
+bitgpu runs no `eval`, `new Function` or WebAssembly (chat templates are interpreted, not
+compiled to code), so a page needs neither `'unsafe-eval'` nor `'wasm-unsafe-eval'`. A policy has
+to allow where the files come from; with the `bitgpu/models` presets and bitgpu from esm.sh:
+
+```
+default-src 'none';
+script-src 'self' https://esm.sh;
+connect-src 'self' https://huggingface.co https://*.hf.co https://cdn.jsdelivr.net;
+worker-src 'self' https://esm.sh
+```
+
+- `connect-src`: `huggingface.co` serves weights, tokenizer files and vision files; for weights
+  and vision files it answers with a redirect to a host under `hf.co` (`us.aws.cdn.hf.co` when
+  this was checked; it can differ by region), which `fetch` follows under the same directive,
+  hence `https://*.hf.co`. `cdn.jsdelivr.net` serves the presets' manifests and aux files. Load
+  your own files from elsewhere and list that host instead. Nothing else is fetched.
+- `script-src`: where bitgpu itself comes from (`'self'` when you bundle it).
+- `worker-src`: the worker file of `bitgpu/worker`, which must be on your origin (a module worker
+  from another origin is refused: Chrome 159 throws a `SecurityError`, Firefox 162 fires `error`).
+  When it imports bitgpu from esm.sh, list esm.sh here too: Firefox 162 checks a module worker's
+  imports against `worker-src` (Chrome 159 against `script-src`). Send the worker file the same
+  policy as the page; it is the worker's own.
+
+bitgpu does not need cross-origin isolation (it uses no `SharedArrayBuffer`) and works under it.
+With `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp`:
+
+- Every fetch is CORS mode without credentials. The Hub (its redirect target included), jsDelivr
+  and esm.sh send `Access-Control-Allow-Origin`, which is what `require-corp` asks of a CORS
+  request; a host of your own must send it too.
+- The worker file must itself be served with `Cross-Origin-Embedder-Policy: require-corp`, or the
+  worker does not start (an `error` event in Chrome 159 and Firefox 162). Its imports from esm.sh
+  are CORS requests and need nothing more.
+- `credentialless` works in Chrome and Firefox; Safari 27.2 does not isolate a page under it
+  ([cache](docs/cache.md#cross-origin-isolation-coop--coep)).
+
+Checked in Chrome 159 and Firefox 162 on an M1 with this policy plus COOP / COEP `require-corp`:
+the page is `crossOriginIsolated`, fetches the 1.7B preset's tokenizer files, manifest and a
+range of its weights (redirected to `us.aws.cdn.hf.co`), imports `bitgpu/models` from esm.sh,
+renders and encodes a chat template with `bitgpu/chat`, and runs a module worker that imports
+from esm.sh and fetches from the Hub; none of these raised a policy violation. Safari was not checked.
+`npm run test:demo` runs both example pages, engine and worker included, under the policy above
+(with the pages' own inline script and style by hash) in Chrome, and `npm run test:worker` and
+`npm run test:cache` run under COEP `require-corp`.
 
 ## More
 

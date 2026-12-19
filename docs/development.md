@@ -19,7 +19,8 @@ npm run test:fetch    # the network reads (src/fetch.ts) against a mocked fetch:
 npm run test:models   # bitgpu/models: the preset table, preset() and the helpers, pinned URLs, the GPU figures against
                       # the engine's sizing code, and that the generated file is what its inputs give
 npm run test:webgpu   # checkWebGPU / checkModelFit: the limit rule against the engine's device request, the memory rule,
-                      # every preset as `need`, checkWebGPU with a stubbed navigator (no WebGPU, no adapter, low limits)
+                      # every preset as `need`, sizing a load ({ maxSeqLen, kvCache }), checkWebGPU with a stubbed
+                      # navigator (no WebGPU, no adapter, low limits)
 npm run test:errors   # errors are told apart by name across entries: the worker host and client, bitgpu/vision and
                       # bitgpu/cache fed same-named errors of a class of their own (bitgpu/chat's in test:chat)
 npm run test:client   # bitgpu/worker's page side against a fake worker: leaving a stream early aborts the turn,
@@ -43,7 +44,8 @@ npm run test:demo     # drives examples/chat.html and examples/worker.html in Ch
                       # one (needs two models' weights on disk)
 npm run test:firefox  # the installed Firefox (below); exits 77 (skipped) when there is none
 npm run test:webgpu:browser  # checkWebGPU / checkModelFit on the real adapter, in a page and a worker, and the engine's
-                      # verdict on every committed manifest against checkModelFit's (no weights read); BROWSER=firefox|safari
+                      # verdict on every committed manifest against checkModelFit's (no weights read), at the defaults
+                      # and at six maxSeqLen / kvCache settings; BROWSER=firefox|safari
 ```
 
 ## GPU verification gate
@@ -105,7 +107,8 @@ npm run test:cache                           # bitgpu/cache (also in CI): the st
 npm run test:models:browser                  # bitgpu/models in Chrome (BROWSER=firefox / safari too): the 1.7B loaded purely from its preset (the page's fetch
                                              #   sends the jsDelivr and Hub URLs to models/ and the staged files), and every
                                              #   staged model's gpuBytes / kvBytesPerToken / largestBufferBytes against the
-                                             #   buffers a real load creates
+                                             #   buffers a real load creates, and checkModelFit's sizing against loads at six
+                                             #   maxSeqLen / kvCache settings
 node scripts/probe-opfs.mjs                  # what a browser offers for storing files (OPFS, createWritable, sync access
                                              #   handles, Cache Storage, Web Locks), page and worker, isolated or not
 npm run test:lost                            # device loss, no weights needed (also in CI): the device destroyed at rest and

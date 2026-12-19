@@ -241,7 +241,10 @@ Under `Cross-Origin-Embedder-Policy: require-corp` a dedicated worker's script m
 served with that header (and every file it imports, like every subresource of the page): without
 it the browser refuses to start the worker. `npm run test:worker` runs everything once without
 isolation and once under COOP `same-origin` + COEP `require-corp` with `crossOriginIsolated`
-true. No `SharedArrayBuffer` is used.
+true. No `SharedArrayBuffer` is used. The worker file must be on the page's origin, and under a
+Content-Security-Policy that imports bitgpu from a CDN, `worker-src` names that CDN too (Firefox
+checks a module worker's imports against it): see
+[Content-Security-Policy and cross-origin isolation](../README.md#content-security-policy-and-cross-origin-isolation).
 
 ## Tested
 
