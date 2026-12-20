@@ -12,6 +12,8 @@
 //    listed kernel, specialized as the engine does it on WebKit, must compile and reproduce its
 //    source form bit for bit - on the oracle cases of its shader, on a random-input pair, or as
 //    the 'unrolled' form of the decode attention chain. A listed kernel with no comparison fails.
+//    One exception by GPU vendor: the unrolled deltanet_scan is bit for bit only on Apple GPUs (the
+//    only ones WebKit runs on); elsewhere it is held to the oracle tolerance.
 // Binding convention (matches bitgpu shaders): 0 = Params uniform, 1..k = input storage (read),
 // k+1 = output storage (read_write). Needs system Chrome + WebGPU (a LOCAL gate, like verify:headless).
 //   python tools/gen-kernel-cases.py && node scripts/verify-kernels.mjs   (== npm run test:kernels)
@@ -144,6 +146,13 @@ try {
   page.on('console', (m) => { if (m.type() === 'error') console.log('  [page error]', m.text()) })
   await page.goto(`http://127.0.0.1:${port}/`)
   await page.waitForFunction(() => !!navigator.gpu, { timeout: 10000 })
+  // The unrolled deltanet_scan is compiled only under WebKit, so only on Apple GPUs. There it must be
+  // the loop form bit for bit. Another vendor's compiler may contract its written-out sums
+  // differently (NVIDIA on Vulkan: the last bit of about 3% of the values), so there it is held to
+  // the oracle tolerance of the loop form instead. The loop form, the one that ships outside WebKit,
+  // stays bit-identical to its 0.31.0 form on every adapter (sameAs, below).
+  const appleGpu = (await page.evaluate(async () => (await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' }))?.info?.vendor ?? '')) === 'apple'
+  let scanTol = 0
   for (const f of files.sort()) {
     const c = JSON.parse(readFileSync(join(casesDir, f), 'utf8'))
     const src = readFileSync(join(REPO, 'shaders', c.shader), 'utf8')
@@ -159,7 +168,15 @@ try {
       const u = await page.evaluate(runKernel, { src: sp.code, pbytes: paramBytes(c.params), inputs: c.inputs, outLen: c.outLen, outLen2: c.outLen2, outs: c.outs, sg: c.sg, dispatch: c.dispatch, overrides: sp.constants, quant: c.quant })
       const diff = u.err || !u.out ? -1 : u.out.length !== out.length ? -2 : u.out.reduce((n, v, i) => n + (Object.is(v, out[i]) ? 0 : 1), 0)
       unrollSeen.set(kname, unrollSeen.get(kname) + 1)
-      if (diff !== 0) { console.log(`  [FAIL] ${c.name} unrolled: ${diff === -1 ? u.err : diff === -2 ? 'output size differs' : `${diff} of ${out.length} values differ from the source form`}`); fails++; unrollBad++ }
+      let tolOk = false
+      if (diff > 0 && kname === 'deltanet_scan' && !appleGpu) {
+        let m = 0, d = 0, x = 0, y = 0
+        for (let i = 0; i < c.expected.length; i++) { m = Math.max(m, Math.abs(u.out[i] - c.expected[i])); d += u.out[i] * c.expected[i]; x += u.out[i] * u.out[i]; y += c.expected[i] * c.expected[i] }
+        const cs = d / (Math.sqrt(x) * Math.sqrt(y) + 1e-9)
+        tolOk = m < 2e-3 && cs > 0.99999
+        if (tolOk) { scanTol++; console.log(`  [PASS] ${c.name} unrolled: not an Apple GPU, ${diff} of ${out.length} values differ from the source form; against the oracle max|Δ|=${m.toExponential(2)} cos=${cs.toFixed(6)}`) }
+      }
+      if (diff !== 0 && !tolOk) { console.log(`  [FAIL] ${c.name} unrolled: ${diff === -1 ? u.err : diff === -2 ? 'output size differs' : `${diff} of ${out.length} values differ from the source form`}`); fails++; unrollBad++ }
     }
     outByName.set(c.name, new Float32Array(out))
     if (c.sameAs) sameAs.push([c.name, c.sameAs])
@@ -202,7 +219,7 @@ try {
     const ua = a && new Uint32Array(a.buffer), ub = b && new Uint32Array(b.buffer)
     if (!a || !b || ua.length !== ub.length || ua.some((v, i) => v !== ub[i])) { console.log(`  [FAIL] ${name}: not bit-identical to ${ref}`); sameBad++ }
   }
-  { const n = [...unrollSeen].filter(([, v]) => v > 0); console.log(`  [${unrollBad ? 'FAIL' : 'PASS'}] unrolled (WebKit) form bit-identical to the source form on every oracle case of: ${n.map(([k, v]) => `${k} (${v})`).join(', ')}`) }
+  { const n = [...unrollSeen].filter(([, v]) => v > 0); console.log(`  [${unrollBad ? 'FAIL' : 'PASS'}] unrolled (WebKit) form bit-identical to the source form on every oracle case of: ${n.map(([k, v]) => `${k} (${v})`).join(', ')}${scanTol ? `; except ${scanTol} deltanet_scan case(s) held to the oracle tolerance (not an Apple GPU)` : ''}`) }
   if (rowsChecked) console.log(`  [INFO] matmul_pop_rows: ${rowsChecked} rows compared bit for bit with matmul_pop on the row alone`)
   if (sameAs.length) {
     const scan = sameAs.filter(([n]) => n.startsWith('deltanet_scan')), unitq = sameAs.filter(([n]) => n.startsWith('hadamard_wg_unitq')), pop = sameAs.length - scan.length - unitq.length
