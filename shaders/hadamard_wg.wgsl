@@ -121,28 +121,29 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
     workgroupBarrier();
   }
   if ((p.flags & 64u) != 0u) {
-    // one thread per 32-element unit of the block: its largest magnitude, then its bit planes
+    // one thread per output word of a 32-element unit (its sign word, or one of its magnitude
+    // planes): each finds the unit's largest magnitude and quantizes the 32 values itself, the
+    // same arithmetic as one thread per unit did once for all its words up to 0.31 (kept as
+    // shaders/reference/hadamard_wg_unitq.wgsl), with a chain a fifth as long
     let QM = (1u << MB) - 1u;
     let STR = MB + 2u;
-    for (var u = t; u < BSZ / 32u; u = u + LN) {
+    for (var i = t; i < (BSZ / 32u) * (MB + 1u); i = i + LN) {
+      let u = i / (MB + 1u);
+      let m = i % (MB + 1u);                       // 0: the signs, then magnitude bit MB - m
       var mx = 0.0;
       for (var e = 0u; e < 32u; e = e + 1u) { mx = max(mx, abs(a[u * 32u + e])); }
       let inv = select(0.0, f32(QM) / mx, mx > 0.0);
-      var sg = 0u;
-      var pl: array<u32, 8>;
-      for (var m = 0u; m < MB; m = m + 1u) { pl[m] = 0u; }   // by hand: see `la` in matmul_pop.wgsl
+      var word = 0u;
       for (var e = 0u; e < 32u; e = e + 1u) {
         let v = a[u * 32u + e];
         let q = min(u32(round(abs(v) * inv)), QM);
-        sg = sg | (select(0u, 1u, v < 0.0) << e);
-        for (var m = 0u; m < MB; m = m + 1u) { pl[m] = pl[m] | (((q >> (MB - 1u - m)) & 1u) << e); }
+        word = word | (select((q >> (MB - m)) & 1u, select(0u, 1u, v < 0.0), m == 0u) << e);
       }
       let gu = (rbase + blk * BSZ) / 32u + u;       // unit index over all rows
       let o = (gu / 4u) * STR * 4u + (gu % 4u);
       if (live) {
-        yq[o] = sg;
-        for (var m = 0u; m < MB; m = m + 1u) { yq[o + (m + 1u) * 4u] = pl[m]; }
-        yq[o + (MB + 1u) * 4u] = bitcast<u32>(mx * p.scale / f32(QM));
+        yq[o + m * 4u] = word;
+        if (m == 0u) { yq[o + (MB + 1u) * 4u] = bitcast<u32>(mx * p.scale / f32(QM)); }
       }
     }
     return;

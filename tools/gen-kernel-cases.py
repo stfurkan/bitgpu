@@ -404,6 +404,9 @@ def hadamard_wg_case(tag, rows, Wd, B, inverse=False, norm=False, plain=False, r
         nq = rows * (Wd // 128) * (quant + 2) * 4
         dump(f"hadamard_wg_{tag}", "hadamard_wg.wgsl", params, [x, D, gamma], np.concatenate([np.zeros(4), y2.ravel(), out.ravel()]), rows * Wd,
              overrides={"LN": LN, "BSZ": B, "MB": quant}, dispatch=[rows * Wd // B, 1], outs=[4, rows * Wd, nq], quant={"mb": quant, "width": Wd})
+        # the same quantization with one thread per unit (up to 0.31.0): the same words bit for bit
+        dump(f"hadamard_wg_unitq_{tag}", "reference/hadamard_wg_unitq.wgsl", params, [x, D, gamma], np.concatenate([np.zeros(4), y2.ravel(), out.ravel()]), rows * Wd,
+             overrides={"LN": LN, "BSZ": B, "MB": quant}, dispatch=[rows * Wd // B, 1], outs=[4, rows * Wd, nq], quant={"mb": quant, "width": Wd}, same_as=f"hadamard_wg_{tag}")
         return
     dump(f"hadamard_wg_{tag}", "hadamard_wg.wgsl", params,
          [x, D, gamma], np.concatenate([out.ravel(), y2.ravel(), np.zeros(4)]), rows * Wd, overrides={"LN": LN, "BSZ": B},
@@ -428,6 +431,7 @@ hadamard_wg_case("b512ln128", 2, 1024, 512, norm=True, ln=128)               # 4
 hadamard_wg_case("q512norm", 1, 2048, 512, norm=True, plain=True, quant=7)
 hadamard_wg_case("q512norm2rows", 2, 2560, 512, norm=True, quant=7)
 hadamard_wg_case("q512regroup", 1, 4096, 512, regroup=(128, 16, 2), quant=7)
+hadamard_wg_case("q4096norm", 1, 4096, 4096, norm=True, quant=7)          # 9B: 128 units x 8 words over 256 threads
 hadamard_wg_case("q512gate", 1, 2048, 512, gate=256, quant=7)
 hadamard_wg_case("q4096", 1, 12288, 4096, quant=7)
 hadamard_wg_case("q64", 1, 256, 64, quant=7)

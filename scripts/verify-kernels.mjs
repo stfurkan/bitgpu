@@ -194,7 +194,8 @@ try {
     if (!ok) fails++
   }
   // cases that must give another case's output bit for bit: the integer decode kernel at every
-  // shape, the DeltaNet scan built for its head dim against the form that read it from the uniform
+  // shape, the DeltaNet scan built for its head dim against the form that read it from the
+  // uniform, the rotation's quantizer against its one-thread-per-unit form
   let sameBad = 0
   for (const [name, ref] of sameAs) {
     const a = outByName.get(name), b = outByName.get(ref)
@@ -204,9 +205,10 @@ try {
   { const n = [...unrollSeen].filter(([, v]) => v > 0); console.log(`  [${unrollBad ? 'FAIL' : 'PASS'}] unrolled (WebKit) form bit-identical to the source form on every oracle case of: ${n.map(([k, v]) => `${k} (${v})`).join(', ')}`) }
   if (rowsChecked) console.log(`  [INFO] matmul_pop_rows: ${rowsChecked} rows compared bit for bit with matmul_pop on the row alone`)
   if (sameAs.length) {
-    const scan = sameAs.filter(([n]) => n.startsWith('deltanet_scan')), pop = sameAs.length - scan.length
+    const scan = sameAs.filter(([n]) => n.startsWith('deltanet_scan')), unitq = sameAs.filter(([n]) => n.startsWith('hadamard_wg_unitq')), pop = sameAs.length - scan.length - unitq.length
     if (pop) console.log(`  [${sameBad ? 'FAIL' : 'PASS'}] matmul_pop: ${pop} shape cases bit-identical to the first shape of their inputs`)
     if (scan.length) console.log(`  [${sameBad ? 'FAIL' : 'PASS'}] deltanet_scan built for its head dim bit-identical to the form reading it from the uniform: ${scan.map(([n, r]) => `${r} = ${n}`).join(', ')}`)
+    if (unitq.length) console.log(`  [${sameBad ? 'FAIL' : 'PASS'}] hadamard_wg quantizing a word per thread bit-identical to one thread per unit: ${unitq.map(([, r]) => r).join(', ')}`)
   }
   fails += sameBad
 } catch (e) {

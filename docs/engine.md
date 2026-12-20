@@ -623,6 +623,14 @@ an M1 Air: the 2B at 2,048 tokens 8.78 -> 8.18 s, the 4B at 512 tokens 5.67 -> 5
 the state-row loops are also written out (see the unrolled kernels below): the 2B at 256 tokens
 1.24 -> 1.14 s in Safari 27.2. Decode runs `deltanet_recur1` and is unchanged.
 
+The Hadamard rotation that feeds every ternary projection also quantizes its output for the
+integer kernels (`hadamard_wg`, flag 64). Up to 0.31 one thread per 32-element unit found the
+unit's largest magnitude and then built its eight words (signs and seven magnitude planes) in a
+chain of about 290 steps, with most of the workgroup's 256 threads idle; since 0.32 one thread
+per word does it, each quantizing the unit's 32 values itself (the same arithmetic, so the same
+bits; the kernel test compares the two forms). Chrome, M1 Air: the 2B's 512-token prefill
+1.96 -> 1.93 s, the 4B's 5.21 -> 5.16 s and its decode 38.4 -> 38.9 tok/s; Safari unchanged.
+
 At load, next to the decode self-check, a five-token prefill must give the decode steps'
 logits; failing that, prefill stays on the float kernels (`globalThis.__POP_PREFILL = false`
 forces the same).
