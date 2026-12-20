@@ -174,12 +174,12 @@ function miniTokenizer(template: string = CHATML_TEMPLATE): { json: unknown; con
 
 /** Mock engine: records every call; "generates" a scripted token-id reply per turn. */
 function mockEngine(tk: ChatTokenizer): Engine & {
-  calls: Array<{ ids: number[]; reuse: boolean }>
+  calls: Array<{ ids: number[]; reuse: boolean; prefix?: boolean }>
   prefills: number[][]
   resets: number
   script: (replies: string[]) => void
 } {
-  const calls: Array<{ ids: number[]; reuse: boolean }> = []
+  const calls: Array<{ ids: number[]; reuse: boolean; prefix?: boolean }> = []
   const prefills: number[][] = []
   let queue: number[][] = []
   const m = {
@@ -190,7 +190,7 @@ function mockEngine(tk: ChatTokenizer): Engine & {
       queue = replies.map((r) => tk.encode(r, false))
     },
     async generate(ids: number[], o: GenerateOptions = {}): Promise<GenerateResult> {
-      calls.push({ ids: [...ids], reuse: o.reuseCache ?? false })
+      calls.push({ ids: [...ids], reuse: o.reuseCache ?? false, ...(o.reusePrefix ? { prefix: true } : {}) })
       const reply = queue.shift() ?? []
       const emitted: number[] = []
       for (const t of reply) {
@@ -199,7 +199,8 @@ function mockEngine(tk: ChatTokenizer): Engine & {
         emitted.push(t)
         o.onToken?.(t)
       }
-      return { tokens: emitted, prefillMs: 1, decodeMs: 1, tokensPerSecond: emitted.length, timing: { recordMs: 0, gpuMs: 0, readbackMs: 0 } }
+      const rep = (m as { report?: (ids: number[], o: GenerateOptions) => number }).report
+      return { tokens: emitted, prefillMs: 1, decodeMs: 1, tokensPerSecond: emitted.length, timing: { recordMs: 0, gpuMs: 0, readbackMs: 0 }, ...(rep ? { reusedTokens: rep(ids, o) } : {}) }
     },
     async prefill(ids: number[]): Promise<{ prefillMs: number }> {
       prefills.push([...ids])
@@ -3200,6 +3201,65 @@ await (async () => {
   const { createRecoverableChat } = await import('../src/chat/index')
   const rc = await createRecoverableChat({ create: async () => { const m = await mk(); return { engine: Object.assign(m.engine, { lost: new Promise(() => {}), dispose() {} }) as never, chat: m.chat } } })
   check('createRecoverableChat passes imageTokens through', rc.countTokens([pic(blob)], { imageTokens: 2116 }) === withFallback && rc.countTokens([pic(sources[1][1])]) === chat.countTokens([pic(sources[1][1])]))
+  rc.dispose()
+})()
+
+// ── (U) 0.32.0: a turn that does not extend the cache sends the whole prompt with reusePrefix ──
+console.log('(U) reusePrefix: edits, prunes, thinking turns and resets send the whole rendered prompt with reusePrefix')
+await (async () => {
+  const { createRecoverableChat } = await import('../src/chat/index')
+  const same = (a: number[], b: number[]): boolean => a.length === b.length && a.every((v, i) => v === b[i])
+  const { json, config } = miniTokenizer(QWEN35_TEMPLATE)
+  const tk = new ChatTokenizer(json, config)
+  const engine = mockEngine(tk)
+  // the engine reports reusedTokens: the cached length on a reuse turn, a stand-in 7 on a reusePrefix one
+  let held = 0
+  ;(engine as unknown as { report: (ids: number[], o: GenerateOptions) => number }).report = (_ids, o) => (o.reuseCache ? held : o.reusePrefix ? 7 : 0)
+  const chat = await createChat(engine, { tokenizer: { json, config } })
+  const sys: ChatMessage = { role: 'system', content: 'Rules. '.repeat(20) }
+  const u1: ChatMessage = { role: 'user', content: 'first' }, a1: ChatMessage = { role: 'assistant', content: 'r1' }
+  const u2: ChatMessage = { role: 'user', content: 'second' }, a2: ChatMessage = { role: 'assistant', content: 'r2' }
+  const u3: ChatMessage = { role: 'user', content: 'third' }
+  const cold = (msgs: ChatMessage[], think = false, tools?: ChatTool[]) => tk.encode(tk.applyChatTemplate(msgs, { addGenerationPrompt: true, enableThinking: think, tools }), false)
+  const send = async (msgs: ChatMessage[], reply: string, o: Record<string, unknown> = {}) => {
+    engine.script([reply])
+    const n = engine.calls.length
+    const r = await chat.send(msgs, o)
+    const c = engine.calls[n]
+    held = c.ids.length + r.tokens.length
+    return { r, c }
+  }
+  await chat.prewarm([sys])
+  const t1 = await send([sys, u1], 'r1')
+  check('a turn that extends the cache: reuseCache, no reusePrefix, reusedTokens from the engine', t1.c.reuse && !t1.c.prefix && t1.r.reusedCache && typeof t1.r.reusedTokens === 'number')
+  await send([sys, u1, a1, u2], 'r2')
+  const edited = [sys, { role: 'user', content: 'first, edited' } as ChatMessage, a1, u2, a2, u3]
+  const t3 = await send(edited, 'r3')
+  check('an earlier turn edited: the whole cold-rendered prompt with reusePrefix', !t3.c.reuse && t3.c.prefix === true && same(t3.c.ids, cold(edited)) && !t3.r.reusedCache && t3.r.reusedTokens === 7, JSON.stringify({ reuse: t3.c.reuse, prefix: t3.c.prefix, reused: t3.r.reusedTokens }))
+  const pruned = [sys, u2, a2, u3]
+  const t4 = await send(pruned, 'r4')
+  check('an earlier turn dropped: the same', t4.c.prefix === true && same(t4.c.ids, cold(pruned)))
+  const t5 = await send(pruned, 'r5')
+  check('the identical prompt sent again (not an append): the same', t5.c.prefix === true && same(t5.c.ids, cold(pruned)))
+  const t6 = await send([...pruned, { role: 'assistant', content: 'r5' }, { role: 'user', content: 'think now' }], 'r6', { think: true })
+  check('a thinking turn: the whole prompt with reusePrefix (it used to drop the cache and prefill from 0 without it)', t6.c.prefix === true && same(t6.c.ids, cold([...pruned, { role: 'assistant', content: 'r5' }, { role: 'user', content: 'think now' }], true)))
+  const tools: ChatTool[] = [{ type: 'function', function: { name: 'f', description: 'f', parameters: { type: 'object', properties: {} } } }]
+  const t7 = await send([sys, u1], 'r7', { tools })
+  check('the tools changed: the same', t7.c.prefix === true && same(t7.c.ids, cold([sys, u1], false, tools)))
+  await chat.prewarm([sys])
+  chat.reset()
+  const t8 = await send([sys, u1], 'r8')
+  check('prewarm(), reset(), then the first turn: the whole prompt with reusePrefix (the engine keeps the prewarmed prefix)', t8.c.prefix === true && same(t8.c.ids, cold([sys, u1])) && !t8.r.reusedCache)
+  // an engine that does not report reusedTokens (a hand-made one): the field is absent, the calls are the same
+  delete (engine as unknown as { report?: unknown }).report
+  const t9 = await send(edited, 'r9')
+  check('an engine that does not report reusedTokens: ChatResult has none, the call is the same', !('reusedTokens' in t9.r) && t9.c.prefix === true && same(t9.c.ids, cold(edited)))
+  // createRecoverableChat passes reusedTokens through
+  ;(engine as unknown as { report: (ids: number[], o: GenerateOptions) => number }).report = (_ids, o) => (o.reusePrefix ? 5 : 0)
+  const rc = await createRecoverableChat({ create: async () => ({ engine: Object.assign(engine, { lost: new Promise(() => {}), dispose() {} }) as never, chat }) })
+  engine.script(['ok'])
+  const rr = await rc.send(edited)
+  check('createRecoverableChat passes reusedTokens through', rr.reusedTokens === 5)
   rc.dispose()
 })()
 

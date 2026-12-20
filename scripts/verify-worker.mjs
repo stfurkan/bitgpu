@@ -320,6 +320,9 @@ async function pageRun(a) {
       check('contextTokens: the worker gives the main thread\'s counts', eq(ct(got), ct(ref)) && ct(ref).every((n) => Number.isSafeInteger(n) && n > 0), JSON.stringify(ct(got)))
       check('contextTokens (hybrid engine): a cold turn = prompt + reply; a reuse turn adds delta + reply; = the snapshot\'s token history', ref.r1.contextTokens === sum(ref.r1) && ref.r2.reusedCache && ref.r2.contextTokens === sum(ref.r2, ref.r1.contextTokens) && ref.snapIds === ref.r2.contextTokens, `${ref.r1.contextTokens} -> ${ref.r2.contextTokens}, snapshot ${ref.snapIds}`)
       check('contextTokens after restore(): the restored history + delta + reply', ref.r3.reusedCache && ref.r3.contextTokens === sum(ref.r3, ref.snapIds), `${ref.r3.contextTokens}`)
+      // 0.32: reusedTokens crosses back like the other fields
+      const rt = (o) => [o.r1, o.r2, o.tool, o.json, o.r3].map((r) => r.reusedTokens)
+      check('reusedTokens: the worker gives the main thread\'s values (a reuse turn: the cached conversation minus its last token)', eq(rt(got), rt(ref)) && rt(ref).every((n) => Number.isSafeInteger(n) && n >= 0) && ref.r2.reusedTokens === ref.r1.contextTokens - 1, JSON.stringify(rt(got)))
     }
     {
       const [mine, theirs] = await Promise.all([checkWebGPU(), client.checkWebGPU()])

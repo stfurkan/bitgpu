@@ -135,9 +135,9 @@ const isInfo = (v: unknown): v is DeviceLostInfo => isObj(v) && isStr(v.reason) 
 const fail = (message: string): Error => new Error(`${WHO}: ${message}`)
 const PHASES = ['manifest', 'weights', 'aux', 'pipelines']
 const FINISH = ['stop', 'length', 'abort', 'tool_calls']
-// (contextTokens is checked when present: a 0.30.0 host does not send it)
+// (contextTokens and reusedTokens are checked when present: a 0.30.0 host does not send the first, a 0.31 one the second)
 const isResult = (r: unknown): r is ChatResult =>
-  isObj(r) && isStr(r.text) && isStr(r.thinkText) && Array.isArray(r.toolCalls) && Array.isArray(r.tokens) && r.tokens.every(Number.isSafeInteger) && Array.isArray(r.inputTokenIds) && FINISH.includes(r.finishReason as string) && typeof r.reusedCache === 'boolean' && typeof r.prefillMs === 'number' && typeof r.decodeMs === 'number' && typeof r.tokensPerSecond === 'number' && (r.contextTokens === undefined || (Number.isSafeInteger(r.contextTokens) && (r.contextTokens as number) >= 0))
+  isObj(r) && isStr(r.text) && isStr(r.thinkText) && Array.isArray(r.toolCalls) && Array.isArray(r.tokens) && r.tokens.every(Number.isSafeInteger) && Array.isArray(r.inputTokenIds) && FINISH.includes(r.finishReason as string) && typeof r.reusedCache === 'boolean' && typeof r.prefillMs === 'number' && typeof r.decodeMs === 'number' && typeof r.tokensPerSecond === 'number' && (r.contextTokens === undefined || (Number.isSafeInteger(r.contextTokens) && (r.contextTokens as number) >= 0)) && (r.reusedTokens === undefined || (Number.isSafeInteger(r.reusedTokens) && (r.reusedTokens as number) >= 0))
 const isCaps = (c: unknown): c is EngineCapabilities => isObj(c) && typeof c.useSubgroups === 'boolean' && isNum(c.maxSeqLen) && isStr(c.kvCache) && isStr(c.activation) && isObj(c.adapter) && isObj(c.limits)
 const hasCaps = (v: unknown): boolean => isObj(v) && isCaps(v.caps)
 const isSnapshot = (s: unknown): boolean => s === null || (isObj(s) && s.version === 1 && isObj(s.engine) && s.engine.data instanceof ArrayBuffer && Array.isArray(s.committed))

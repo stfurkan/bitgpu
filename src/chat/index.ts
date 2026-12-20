@@ -213,6 +213,14 @@ export interface ChatResult {
   finishReason: 'stop' | 'length' | 'abort' | 'tool_calls'
   /** True when this turn extended the KV cache instead of a full prefill. */
   reusedCache: boolean
+  /** Prompt positions this turn took from the KV cache instead of prefilling them (0.32.0): on a
+   *  turn that extended the cache (`reusedCache`), the cached conversation before it (minus its
+   *  last token, which is fed again); on any other turn, the part of the freshly rendered prompt
+   *  the engine still held exactly (`GenerateOptions.reusePrefix`: an earlier turn edited or
+   *  dropped, a thinking conversation, the first turn after reset() with the same system prompt
+   *  and tools), the result being that of a full prefill; 0 when nothing was kept. Absent with an
+   *  engine that does not report it (a hand-made one). */
+  reusedTokens?: number
   /** The conversation's length in tokens when this turn's generation ended: what the engine's KV
    *  window held then - the cached part (earlier turns, a prewarm, a restored snapshot), this
    *  turn's input and the generated tokens (the stop token is not one of them). Compare it with
@@ -858,6 +866,9 @@ export async function createChat(engine: Engine, options: ChatOptions): Promise<
         promptLookup: json || prep ? false : o.promptLookup,
         stopTokens: [tk.eosTokenId, ...(o.stopTokens ?? [])],
         reuseCache: canReuse,
+        // not extending the cache: the whole rendered prompt, of which the engine keeps what its
+        // cache still holds exactly (an engine without reusePrefix prefills it all, as before)
+        ...(canReuse ? {} : { reusePrefix: true }),
         embeds: expanded.embeds,
         signal,
         candidateFilter:
@@ -943,6 +954,7 @@ export async function createChat(engine: Engine, options: ChatOptions): Promise<
         : toolCalls.length > 0 ? 'tool_calls'
         : 'stop',
       reusedCache: canReuse,
+      ...(typeof result.reusedTokens === 'number' ? { reusedTokens: result.reusedTokens } : {}),
       contextTokens,
       ...(result.logprobs ? { logprobs: result.logprobs } : {}),
       prefillMs: result.prefillMs,
