@@ -161,7 +161,7 @@ try {
       unrollSeen.set(kname, unrollSeen.get(kname) + 1)
       if (diff !== 0) { console.log(`  [FAIL] ${c.name} unrolled: ${diff === -1 ? u.err : diff === -2 ? 'output size differs' : `${diff} of ${out.length} values differ from the source form`}`); fails++; unrollBad++ }
     }
-    if (c.shader === 'matmul_pop.wgsl') outByName.set(c.name, new Float32Array(out))
+    outByName.set(c.name, new Float32Array(out))
     if (c.sameAs) sameAs.push([c.name, c.sameAs])
     if (c.rowsSame) {
       // matmul_pop_rows: a row of its first output = matmul_pop on that row alone, bit for bit
@@ -193,16 +193,21 @@ try {
     console.log(`  [${ok ? 'PASS' : 'FAIL'}] ${c.name.padEnd(22)} max|Δ|=${mad.toExponential(2)} cos=${cos.toFixed(6)} (n=${c.expected.length})${c.exact ? ' exact' : ''}`)
     if (!ok) fails++
   }
-  // the integer decode kernel's result must not depend on its shape: bit-identical outputs
+  // cases that must give another case's output bit for bit: the integer decode kernel at every
+  // shape, the DeltaNet scan built for its head dim against the form that read it from the uniform
   let sameBad = 0
   for (const [name, ref] of sameAs) {
     const a = outByName.get(name), b = outByName.get(ref)
-    const ua = new Uint32Array(a.buffer), ub = new Uint32Array(b.buffer)
+    const ua = a && new Uint32Array(a.buffer), ub = b && new Uint32Array(b.buffer)
     if (!a || !b || ua.length !== ub.length || ua.some((v, i) => v !== ub[i])) { console.log(`  [FAIL] ${name}: not bit-identical to ${ref}`); sameBad++ }
   }
   { const n = [...unrollSeen].filter(([, v]) => v > 0); console.log(`  [${unrollBad ? 'FAIL' : 'PASS'}] unrolled (WebKit) form bit-identical to the source form on every oracle case of: ${n.map(([k, v]) => `${k} (${v})`).join(', ')}`) }
   if (rowsChecked) console.log(`  [INFO] matmul_pop_rows: ${rowsChecked} rows compared bit for bit with matmul_pop on the row alone`)
-  if (sameAs.length) console.log(`  [${sameBad ? 'FAIL' : 'PASS'}] matmul_pop: ${sameAs.length} shape cases bit-identical to the first shape of their inputs`)
+  if (sameAs.length) {
+    const scan = sameAs.filter(([n]) => n.startsWith('deltanet_scan')), pop = sameAs.length - scan.length
+    if (pop) console.log(`  [${sameBad ? 'FAIL' : 'PASS'}] matmul_pop: ${pop} shape cases bit-identical to the first shape of their inputs`)
+    if (scan.length) console.log(`  [${sameBad ? 'FAIL' : 'PASS'}] deltanet_scan built for its head dim bit-identical to the form reading it from the uniform: ${scan.map(([n, r]) => `${r} = ${n}`).join(', ')}`)
+  }
   fails += sameBad
 } catch (e) {
   await browser.close()

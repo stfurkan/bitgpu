@@ -230,7 +230,8 @@ export function planKernels(cfg: KernelCfg) {
     // qwen3_5 hybrid backbone kernels (gated DeltaNet linear layers + gated full attention).
     for (const n of ['conv1d_causal', 'deltanet_gbeta', 'norm_rope', 'split_head', 'gate_sigmoid']) specs.push([n])
     // the recurrence: the scan kernels (and the decode step's single-token form), or the general one
-    if (deltanetScan(A.hybrid.linear_head_dim)) for (const n of ['deltanet_qk_norm', 'deltanet_scan', 'deltanet_recur1']) specs.push([n])
+    // (the scan is built for the model's key head dim: see deltanet_scan.wgsl)
+    if (deltanetScan(A.hybrid.linear_head_dim)) specs.push(['deltanet_qk_norm'], ['deltanet_scan', { DK: A.hybrid.linear_head_dim }], ['deltanet_recur1'])
     else specs.push(['slice_cols'], ['deltanet_recur', { WGV: A.hybrid.linear_head_dim }])
     specs.push(['deltanet_ab_gbeta'])
     specs.push(['deltanet_norm_gate', { WG: 64 }])
@@ -315,6 +316,7 @@ export type UnrollPlan = UnrollOpt | ((constants: Record<string, number>) => Unr
  *    attn1_mix_kv8    is not listed for the same reason: unrolled, its values change in the last bit
  *    quant_planes     the element, plane and reduction loops
  *    hadamard_wg, rmsnorm_wg  the stage and reduction loops
+ *    deltanet_scan    the state-row loops
  *  Every name here needs a comparison in scripts/verify-kernels.mjs (it fails without one). */
 export const WEBKIT_UNROLL: Record<string, UnrollPlan> = {
   matmul_pop: {},
@@ -322,6 +324,9 @@ export const WEBKIT_UNROLL: Record<string, UnrollPlan> = {
   quant_planes: {},
   hadamard_wg: {},
   rmsnorm_wg: {},
+  // the prefill DeltaNet scan's state-row loops (the token loop's bound is a uniform: it stays a
+  // loop): Safari 27.2 / M1, 2B, 256-token prefill 1,184-1,198 ms as written, 1,135-1,143 unrolled
+  deltanet_scan: {},
   // decode attention, the four stages (their softmax tree and per-head loops): 5% of a 1.7B step
   attn1_scores: {},
   attn1_scores_kv8: {},

@@ -117,6 +117,41 @@ dump("deltanet_scan", "deltanet_scan.wgsl",
      [kqn_, conv, np.concatenate([gs_.ravel(), bs_.ravel()]), sts], np.concatenate([cores.ravel(), state.ravel()]), Ss * Hs * DV,
      dispatch=[Hs * (DV // 32), 1], outs=[Ss * Hs * DV, Hs * DK * DV])
 
+# The scan is built for the model's key head dim (override DK); up to 0.31.0 it read the head dim
+# from the uniform (shaders/reference/deltanet_scan_uniform.wgsl). Both must give the same values
+# bit for bit: at DK = 128 (every model) on the case above, and at DK = 64 on cases of their own
+# (own random stream, so the cases above keep their inputs).
+dump("deltanet_scan_uniform", "reference/deltanet_scan_uniform.wgsl",
+     [["u", tn], ["u", Hs], ["u", DK], ["u", DV], ["u", HKs], ["u", Ss * Hs], ["u", 1], ["u", t0], ["u", Cs], ["u", 2 * HKs * DK], ["u", 0], ["u", 0]],
+     [kqn_, conv, np.concatenate([gs_.ravel(), bs_.ravel()]), sts], np.concatenate([cores.ravel(), state.ravel()]), Ss * Hs * DV,
+     dispatch=[Hs * (DV // 32), 1], outs=[Ss * Hs * DV, Hs * DK * DV], same_as="deltanet_scan")
+rs = np.random.RandomState(7)
+D6, S6, H6, HK6, DV6 = 64, 9, 4, 2, 64
+C6 = 2 * HK6 * D6 + H6 * DV6
+conv6 = rs.randn(S6, C6).astype(np.float32)
+q6 = conv6[:, :HK6 * D6].reshape(S6, HK6, D6).astype(np.float64)
+k6 = conv6[:, HK6 * D6:2 * HK6 * D6].reshape(S6, HK6, D6).astype(np.float64)
+v6 = conv6[:, 2 * HK6 * D6:].reshape(S6, H6, DV6).astype(np.float64)
+kn6 = k6 / np.sqrt((k6 * k6).sum(-1, keepdims=True) + 1e-6)
+qn6 = q6 / np.sqrt((q6 * q6).sum(-1, keepdims=True) + 1e-6) / np.sqrt(D6)
+kqn6 = np.concatenate([kn6, qn6, (kn6 * qn6).sum(-1, keepdims=True), np.zeros((S6, HK6, 3))], -1)
+g6 = (-np.abs(rs.randn(S6, H6)) * 0.5).astype(np.float32)
+b6 = (1.0 / (1.0 + np.exp(-rs.randn(S6, H6)))).astype(np.float32)
+st6 = (rs.randn(H6, D6, DV6) * 0.3).astype(np.float32)
+core6 = np.zeros((S6, H6, DV6))
+state6 = st6.astype(np.float64).copy()
+for tt in range(S6):
+    for hh in range(H6):
+        Sm = state6[hh] * np.exp(np.float64(g6[tt, hh]))
+        delta = (v6[tt, hh] - kn6[tt, hh % HK6] @ Sm) * b6[tt, hh]
+        Sm = Sm + np.outer(kn6[tt, hh % HK6], delta)
+        core6[tt, hh], state6[hh] = qn6[tt, hh % HK6] @ Sm, Sm
+for nm, sh, ov in (("deltanet_scan_dk64", "deltanet_scan.wgsl", {"DK": D6}), ("deltanet_scan_uniform_dk64", "reference/deltanet_scan_uniform.wgsl", None)):
+    dump(nm, sh,
+         [["u", S6], ["u", H6], ["u", D6], ["u", DV6], ["u", HK6], ["u", S6 * H6], ["u", 1], ["u", 0], ["u", C6], ["u", 2 * HK6 * D6], ["u", 0], ["u", 0]],
+         [kqn6, conv6, np.concatenate([g6.ravel(), b6.ravel()]), st6], np.concatenate([core6.ravel(), state6.ravel()]), S6 * H6 * DV6,
+         overrides=ov, dispatch=[H6 * (DV6 // 32), 1], outs=[S6 * H6 * DV6, H6 * D6 * DV6], same_as=None if ov else "deltanet_scan_dk64")
+
 # the same recurrence for ONE token, continuing from a non-zero state, q|k|v read from one buffer
 H1, HK1 = 6, 2
 q1 = np.random.randn(HK1, DK).astype(np.float32)

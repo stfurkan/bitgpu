@@ -9,8 +9,15 @@
 // deltanet_recur (one thread per column, three passes over it per token) is the reference this
 // replaces: same recurrence, sums grouped differently, so results agree to rounding.
 // Requires DK == 128 or smaller multiples of 4, DV % 32 == 0. Value head h shares key head h % HK.
+// The key head dim is a pipeline constant (the engine builds the pipeline for the model's), not
+// the uniform p.DK (which stays in Params, unread): with the row loops bounded by a constant the
+// state values stay in registers. Bounded by the uniform (up to 0.31.0, kept as
+// shaders/reference/deltanet_scan_uniform.wgsl) they lived in memory and the scan took 22 us per
+// token per layer on an M1, 6 now, with results equal bit for bit (only the bounds changed).
 const CG: u32 = 32u;                      // value columns per workgroup
 const LN: u32 = 4u;                       // threads per column
+override DK: u32 = 128u;                  // key head dim
+override RW: u32 = DK / LN;               // state rows per thread (<= 32)
 struct Params { S: u32, H: u32, DK: u32, DV: u32, HK: u32, betaOff: u32, loadState: u32, tOff: u32, C: u32, vOff: u32, _0: u32, _1: u32 };
 @group(0) @binding(0) var<uniform> p: Params;
 @group(0) @binding(1) var<storage, read> kqn: array<f32>;        // [tokens*HK, 2 DK + 4]: Kn | Qn | Kn.Qn
@@ -32,13 +39,11 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
   let c = t % CG;
   let dv = (wg.x % groups) * CG + c;
   let lane = t / CG;
-  let DK = p.DK;
-  let rows = DK / LN;                     // state rows this thread keeps (<= 32)
-  let d0 = lane * rows;
+  let d0 = lane * RW;                     // the first of this thread's state rows
   let sbase = h * DK * p.DV + dv;         // state column, stride DV
   let stride = 2u * DK + 4u;
   var s: array<f32, 32>;
-  for (var j = 0u; j < rows; j = j + 1u) { s[j] = select(0.0, state_in[sbase + (d0 + j) * p.DV], p.loadState != 0u); }
+  for (var j = 0u; j < RW; j = j + 1u) { s[j] = select(0.0, state_in[sbase + (d0 + j) * p.DV], p.loadState != 0u); }
 
   for (var tk = 0u; tk < p.S; tk = tk + 1u) {
     let tok = tk + p.tOff;                // tOff: this chunk's first token when a segment's scan is sub-chunked
@@ -46,16 +51,16 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
     if (t < DK) { ksh[t] = kqn[nb + t]; qsh[t] = kqn[nb + DK + t]; }
     workgroupBarrier();
     var part = vec2<f32>(0.0);
-    for (var j = 0u; j < rows; j = j + 1u) { part = part + s[j] * vec2<f32>(ksh[d0 + j], qsh[d0 + j]); }
+    for (var j = 0u; j < RW; j = j + 1u) { part = part + s[j] * vec2<f32>(ksh[d0 + j], qsh[d0 + j]); }
     red[t] = part;
     workgroupBarrier();
     let sum = (red[c] + red[c + CG]) + (red[c + 2u * CG] + red[c + 3u * CG]);
     let base = tok * p.H + h;
     let gt = exp(gb[base]);
     let delta = (qkv[tok * p.C + p.vOff + h * p.DV + dv] - sum.x * gt) * gb[p.betaOff + base];
-    for (var j = 0u; j < rows; j = j + 1u) { s[j] = s[j] * gt + ksh[d0 + j] * delta; }
+    for (var j = 0u; j < RW; j = j + 1u) { s[j] = s[j] * gt + ksh[d0 + j] * delta; }
     if (lane == 0u) { core[base * p.DV + dv] = sum.y * gt + delta * kqn[nb + 2u * DK]; }
     workgroupBarrier();                   // everyone is done with ksh / qsh / red before the next token
   }
-  for (var j = 0u; j < rows; j = j + 1u) { state_out[sbase + (d0 + j) * p.DV] = s[j]; }
+  for (var j = 0u; j < RW; j = j + 1u) { state_out[sbase + (d0 + j) * p.DV] = s[j]; }
 }

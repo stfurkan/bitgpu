@@ -611,6 +611,18 @@ prefilled prompt tokens too. On the hybrid Ternary-Bonsai-2 models the rows are 
 bit the decode steps' (the DeltaNet layers use different kernels for a segment and for a
 step), so there the reuse guarantee does not hold.
 
+On the hybrid models the DeltaNet recurrence of a prefill segment runs `deltanet_scan`: one
+workgroup per 32 value columns of a head, tokens in series inside it, each thread holding 32
+rows of the state. Up to 0.31 its row loops were bounded by the key head dim read from a
+uniform, and the state lived in memory instead of registers: 22 us per token per layer on an M1,
+about a tenth of a Ternary-Bonsai-2 prefill. Since 0.32 the pipeline is built for the model's
+head dim (an override constant), the state stays in registers and the scan takes 6 us, with
+the same results bit for bit (the kernel test runs it against the 0.31 form,
+`shaders/reference/deltanet_scan_uniform.wgsl`, at head dims 128 and 64). Prefill, Chrome on
+an M1 Air: the 2B at 2,048 tokens 8.78 -> 8.18 s, the 4B at 512 tokens 5.67 -> 5.29 s. On WebKit
+the state-row loops are also written out (see the unrolled kernels below): the 2B at 256 tokens
+1.24 -> 1.14 s in Safari 27.2. Decode runs `deltanet_recur1` and is unchanged.
+
 At load, next to the decode self-check, a five-token prefill must give the decode steps'
 logits; failing that, prefill stays on the float kernels (`globalThis.__POP_PREFILL = false`
 forces the same).
