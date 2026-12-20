@@ -683,6 +683,34 @@ into a conversation in Safari, 1.7B: 34 -> 38-40 tok/s at 4000 tokens, 24 -> 27-
 The sums differ from 0.25's in the last bit; prefill and decode use the same kernel, so a
 prefilled row still equals the decode step's.
 
+<a id="prefill-submissions"></a>
+#### Prefill submissions and abort
+
+A prompt is prefilled in segments of up to 256 tokens (fewer on the 27B, whose segment is
+bounded by scratch memory); the engine waits for each segment before it encodes the next and
+frees its scratch, and an `AbortSignal` is checked there. On WebKit a segment is one submission,
+sized by time (WebKit ends a GPU job at three seconds). Everywhere else, since 0.32, a segment
+is submitted a layer at a time, with at most two submissions queued on the GPU while the next
+layer is encoded, and the signal is also checked between two submissions. The dispatches and
+their order are the same, so the K/V and the recurrent state are equal bit for bit (the engine
+gate compares them with `__PREFILL_SPLIT = false`, one submission per segment). An abort no
+longer waits for the end of a segment: on an M1 Air a 256-token segment of the Ternary-Bonsai-2
+4B is 2.9 s of GPU work, and a 2,048-token prefill aborted at a random point settled 1.2 to
+1.9 s after `abort()` in 0.31 and 0.23 to 0.25 s now (the 2B: 0.5 s and 0.1 s; Firefox 162 on
+the 2B: 2.3 to 3.8 s and 0.5 to 0.7 s). The CPU encodes while the GPU runs, so the prefill
+also got 0 to 2 % faster. An aborted prefill drops the conversation as before (its K/V and
+recurrent state are half written; the call settles with no tokens), so the next call, reusing
+or not, prefills from the start; this now also happens to a prompt of one segment, whose abort
+used to wait for the end of the prefill and land in the decode loop.
+
+Measured before deciding, on the same M1 (2,048-token prefills of the 4B and 2B in Chrome 159
+and Firefox 162, with a native Metal program submitting a small compute job and a 2560x1600
+render pass every 16 ms beside them): no other process's GPU work waited longer than 20 ms in
+any setting, the 0.31 segments of 2.9 s included, so macOS shares the GPU between processes
+during a long prefill and pacing it buys no responsiveness there; time budgets per submission
+as WebKit uses them cost the 4B 8 % at 500 ms and 66 % at 100 ms (segments that small run the
+matmuls inefficiently), and they would also have made decode wait for each step.
+
 <a id="webkit"></a>
 #### WebKit
 

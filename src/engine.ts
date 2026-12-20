@@ -114,6 +114,10 @@ interface EngineInternal extends Engine {
 // longer without trouble and gets real throughput from large ones, so it keeps the full segment.
 const WEBKIT_SEG_BUDGET_MS = 1000 // target GPU time per prefill segment (3x under the observed limit)
 const SEG_PROBE = 4 // first segment under a time budget: small, so even a slow device's probe stays far under the limit
+// Prefill submissions (one layer each, outside WebKit) the GPU may hold at once: two keep it busy
+// while the next layer is encoded (one in flight left it idle between layers: 2.7 % slower on
+// the Ternary-Bonsai-2 2B), and an abort waits for at most these to finish.
+const PREFILL_IN_FLIGHT = 2
 // The buffer wake (see wake in createEngine): after a pause this long, a call first reads one word
 // of each of the engine's buffers in submissions sized by time, each of at most WAKE_MAX bytes (a
 // larger buffer alone). M1, 8 GB, Safari 27.2 under memory pressure: 16 MB took up to 0.7 s,
@@ -909,29 +913,35 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
     }
   }
 
-  function stack(enc: GPUCommandEncoder, h: GPUBuffer, S: number, posBase: number): { fn: GPUBuffer; layer0: GPUBuffer | null } {
+  // One pass over the layers for S rows from position posBase, in three steps so that a prefill
+  // segment can submit between layers (runSegmentSplit) while every other caller encodes the
+  // whole walk into one pass (stack).
+  interface Walk { h: GPUBuffer; S: number; posBase: number; cos: GPUBuffer; sin: GPUBuffer; cur: GPUBuffer; layer0: GPUBuffer | null; arena: boolean }
+  function walkStart(h: GPUBuffer, S: number, posBase: number): Walk {
     const { cos, sin } = ropeBufs(posBase, S)
-    const pass = enc.beginComputePass()
     // Arena reuse (see the arena block above) is poolless-path only - the decode loop has its own
     // slot pool. Protected from recycling: the caller's input `h` (forward() reads the embed batch
     // back after submit) and layer 0's output (forward()'s layer0 checkpoint) - and every layer's
-    // returned hidden until the NEXT layer has consumed it.
-    const useArena = !rt.pool && !rt.SNR // SNR captures buffers for post-submit readback - reuse would overwrite them
-    let layer0: GPUBuffer | null = null
-    let cur = h
-    if (useArena) rt.arena = rt.arena ?? new Map()
-    for (let li = 0; li < A.layers; li++) {
-      const mine: GPUBuffer[] = []
-      if (useArena) rt.arenaCur = mine
-      const inH = cur
-      cur = layer(pass, li, inH, S, posBase, cos, sin)
-      if (li === 0) layer0 = cur
-      if (useArena) {
-        rt.arenaCur = null
-        for (const b of mine) if (b !== cur) arenaFree(b) // this layer's temporaries are consumed
-        if (inH !== h && inH !== layer0) arenaFree(inH) //   the hidden this layer just consumed
-      }
+    // returned hidden until the NEXT layer has consumed it. A buffer recycled into a later
+    // submission is safe too: the queue runs submissions in order.
+    const arena = !rt.pool && !rt.SNR // SNR captures buffers for post-submit readback - reuse would overwrite them
+    if (arena) rt.arena = rt.arena ?? new Map()
+    return { h, S, posBase, cos, sin, cur: h, layer0: null, arena }
+  }
+  function walkLayer(w: Walk, pass: GPUComputePassEncoder, li: number): void {
+    const mine: GPUBuffer[] = []
+    if (w.arena) rt.arenaCur = mine
+    const inH = w.cur
+    w.cur = layer(pass, li, inH, w.S, w.posBase, w.cos, w.sin)
+    if (li === 0) w.layer0 = w.cur
+    if (w.arena) {
+      rt.arenaCur = null
+      for (const b of mine) if (b !== w.cur) arenaFree(b) // this layer's temporaries are consumed
+      if (inH !== w.h && inH !== w.layer0) arenaFree(inH) //   the hidden this layer just consumed
     }
+  }
+  /** The final norm into a new buffer; the recurrent state moves on. */
+  function walkEnd(w: Walk, pass: GPUComputePassEncoder): GPUBuffer {
     if (hybrid) {
       // advance the recurrent/conv state: what this call wrote is what the next one reads
       const wr = hybrid.writeSet()
@@ -939,11 +949,18 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
       hybrid.st.par = wr
       hybrid.st.wr = -1
     }
-    const fn = actBuf(S * Hd)
-    rms(pass, cur, FINAL_NORM, S, Hd, fn)
+    const fn = actBuf(w.S * Hd)
+    rms(pass, w.cur, FINAL_NORM, w.S, Hd, fn)
+    return fn
+  }
+  function stack(enc: GPUCommandEncoder, h: GPUBuffer, S: number, posBase: number): { fn: GPUBuffer; layer0: GPUBuffer | null } {
+    const w = walkStart(h, S, posBase)
+    const pass = enc.beginComputePass()
+    for (let li = 0; li < A.layers; li++) walkLayer(w, pass, li)
+    const fn = walkEnd(w, pass)
     pass.end()
     rt.arena = null // reuse never spans stack() calls (fn/layer0 are read after this submission)
-    return { fn, layer0 }
+    return { fn, layer0: w.layer0 }
   }
 
   const noTok = (what: string): Error => no(what + ': no tokens to process')
@@ -1052,6 +1069,13 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   // blocks the GPU for whole seconds. Returns the LAST segment's final-norm buffer + the final
   // token's row within it, or null when aborted (fullHistory is cleared: K/V is only partially
   // written, so nothing may reuse the sequence).
+  // Outside WebKit (no submission time budget) a segment is also SUBMITTED a layer at a time,
+  // with at most PREFILL_IN_FLIGHT submissions queued on the GPU while the next layer is encoded
+  // (runSegmentSplit): the same dispatches in the same order, so the same values bit for bit, but
+  // an abort lands between two layers instead of at the end of a segment (Ternary-Bonsai-2 4B on
+  // an M1: a 256-token segment is 2.9 s of GPU work, an abort settled 1.2 to 1.9 s after it was
+  // asked for and now 0.23 to 0.25 s), and the CPU encodes while the GPU runs (prefill 0-2 %
+  // faster). WebKit keeps one submission per segment, sized by time (segSizer).
   // Prefill runs the float kernels (rt.FLOAT), whatever its segment sizes, unless the batched
   // integer kernels are compiled (pop.rows).
   async function runPrefill(ids: number[], posBase: number, signal?: AbortSignal): Promise<{ fn: GPUBuffer; lastRow: number } | null> {
@@ -1067,12 +1091,15 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
     let lastRow = 0
     const sizer = segSizer(PREFILL_SEG_HY)
     let segLen = sizer.first
+    // test hook: globalThis.__PREFILL_SPLIT = false submits each segment whole, as WebKit does
+    const split = submitBudgetMs() === 0 && (globalThis as { __PREFILL_SPLIT?: boolean }).__PREFILL_SPLIT !== false
+    const aborted = (): null => {
+      fullHistory = []
+      cacheLen = 0
+      return null
+    }
     for (let off = 0; off < ids.length; ) {
-      if (off > 0 && signal?.aborted) {
-        fullHistory = []
-        cacheLen = 0
-        return null
-      }
+      if (off > 0 && signal?.aborted) return aborted()
       const seg = ids.slice(off, off + segLen)
       // Fail LOUDLY if this segment's transient scratch cannot really be allocated: a failed
       // createBuffer does not throw - WebGPU returns an invalid buffer whose writes are discarded,
@@ -1082,10 +1109,20 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
       // memory-budgeted (PREFILL_SEG_HY) - this guard is the backstop for backends that do report.
       const tSeg = performance.now()
       device.pushErrorScope('out-of-memory')
-      const enc = device.createCommandEncoder()
-      fn = stack(enc, embedBatch(enc, seg, posBase + off), seg.length, posBase + off).fn
+      if (split) {
+        const out = await runSegmentSplit(seg, posBase + off, signal)
+        if (!out) {
+          await device.popErrorScope()
+          await device.queue.onSubmittedWorkDone() // what was submitted finishes before the caller frees its scratch
+          return aborted()
+        }
+        fn = out
+      } else {
+        const enc = device.createCommandEncoder()
+        fn = stack(enc, embedBatch(enc, seg, posBase + off), seg.length, posBase + off).fn
+        device.queue.submit([enc.finish()])
+      }
       lastRow = seg.length - 1
-      device.queue.submit([enc.finish()])
       const oom = await device.popErrorScope()
       if (oom) throw new GpuOutOfMemoryError(`bitgpu: GPU out of memory during prefill (segment of ${seg.length} tokens at position ${posBase + off}) - the output would have been silently corrupted. Lower maxSeqLen, use kvCache: 'q8', or free GPU memory.`)
       off += seg.length
@@ -1098,6 +1135,34 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
       }
     }
     return { fn: fn!, lastRow }
+  }
+  // One prefill segment submitted a layer at a time (see runPrefillSegments): before a layer's
+  // submission waits until fewer than PREFILL_IN_FLIGHT are still running; null when `signal`
+  // was aborted between two submissions (the work already submitted still runs).
+  async function runSegmentSplit(seg: number[], posBase: number, signal?: AbortSignal): Promise<GPUBuffer | null> {
+    let enc = device.createCommandEncoder()
+    const w = walkStart(embedBatch(enc, seg, posBase), seg.length, posBase)
+    const running: Promise<undefined>[] = []
+    let fn: GPUBuffer | null = null
+    try {
+      for (let li = 0; li < A.layers; li++) {
+        const pass = enc.beginComputePass()
+        walkLayer(w, pass, li)
+        if (li === A.layers - 1) fn = walkEnd(w, pass)
+        pass.end()
+        while (running.length >= PREFILL_IN_FLIGHT) await running.shift()
+        device.queue.submit([enc.finish()])
+        if (fn) return fn
+        const done = device.queue.onSubmittedWorkDone()
+        done.catch(() => {}) // a lost device rejects it; whoever waits on it sees that
+        running.push(done)
+        if (signal?.aborted) return null
+        enc = device.createCommandEncoder()
+      }
+      return fn
+    } finally {
+      rt.arena = null
+    }
   }
 
   // Integer decode's run-time guard. Every decode step hands back its winning logit with the

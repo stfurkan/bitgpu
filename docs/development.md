@@ -135,7 +135,12 @@ npm run test:engine                          # engine calls at their edges (also
                                              #   check, pooled buffers
                                              #   released, WebKit's buffer wake forced on every call (__WAKE_MS=0: the
                                              #   same tokens, logits and snapshot bytes as without it, no buffer left
-                                             #   behind; the 1.7B too when staged); with the 1.7B staged also prompt lookup and first-token stops under a
+                                             #   behind; the 1.7B too when staged), a prefill aborted between two of its
+                                             #   submissions (in its first and its second segment: it settles with no tokens,
+                                             #   the conversation is dropped, the next call and a reuseCache call give a fresh
+                                             #   engine's tokens) and per-layer submissions leaving the K/V and recurrent state
+                                             #   of one submission per segment bit for bit (__PREFILL_SPLIT=false; the 1.7B
+                                             #   too when staged); with the 1.7B staged also prompt lookup and first-token stops under a
                                              #   rolling window and integer decode's check inside prompt lookup. ENGINE_DENSE=0
                                              #   leaves out the 1.7B; DIST=<dir> runs it against another build's dist/;
                                              #   BROWSER=firefox / safari

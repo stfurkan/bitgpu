@@ -478,12 +478,70 @@ const pageRun = async ({ synthIds, denseIds, knownGood, dense }) => {
   }
   await section('wake forced', () => wakeSame(synth, 'synthetic hybrid', ids, delta))
 
+  // ── a prefill aborted between two of its submissions (0.32.0) ──
+  // Outside WebKit a prefill segment is submitted a layer at a time and an abort lands between
+  // two submissions. The aborted call settles with no tokens, the conversation is dropped (the
+  // K/V and the recurrent state are half written) and the next call, reusing or not, gives what a
+  // fresh engine gives. Submitting per layer changes no value: K/V and state equal the whole-
+  // segment submission's bit for bit.
+  const hashOf = (ab) => { const u = new Uint32Array(ab); let h = 2166136261; for (let i = 0; i < u.length; i++) { h ^= u[i]; h = Math.imul(h, 16777619) >>> 0 } return h }
+  const abortMid = async (url, name, prompt, next, layers) => {
+    const fresh = await createEngine({ modelUrl: url, tune: false, maxSeqLen: 1024 })
+    const want = (await fresh.generate(next, { maxTokens: 8 })).tokens
+    fresh.dispose()
+    const e = await createEngine({ modelUrl: url, tune: false, maxSeqLen: 1024 })
+    const sub = GPUQueue.prototype.submit
+    try {
+      // WebKit submits a segment whole (segments sized by time, from a 4-token probe): there the
+      // abort lands at the end of the segment the submission belongs to
+      const webkit = /AppleWebKit/.test(navigator.userAgent) && !/Chrome|Chromium|Edg\//.test(navigator.userAgent)
+      const cases = webkit ? [['at the end of its first segment', 1], ['at the end of its third segment', 3]] : [['in its first segment', 2], ['in its second segment', layers + 2]]
+      for (const [where, k] of cases) {
+        let n = 0
+        const ac = new AbortController()
+        GPUQueue.prototype.submit = function (cbs) { const r = sub.call(this, cbs); if (++n === k) ac.abort(); return r }
+        e.resetCache()
+        n = 0
+        const r = await settle(e.generate(prompt, { maxTokens: 8, signal: ac.signal }), 60000)
+        GPUQueue.prototype.submit = sub
+        const fell = n < layers * 2 // it stopped submitting long before the prompt's two segments were through
+        check(`${name}: a prefill aborted after its submission ${k} (${where}) settles with no tokens and drops the conversation`, !r.error && !r.timeout && r.value.tokens.length === 0 && e.contextTokens === 0 && fell, `${say(r)}, ${n} submissions, contextTokens ${e.contextTokens}`)
+        const g1 = (await e.generate(next, { maxTokens: 8 })).tokens
+        e.resetCache()
+        await settle(e.generate(prompt, { maxTokens: 8, signal: AbortSignal.abort() }))
+        let m = 0
+        const ac2 = new AbortController()
+        GPUQueue.prototype.submit = function (cbs) { const r2 = sub.call(this, cbs); if (++m === k) ac2.abort(); return r2 }
+        await settle(e.generate(prompt, { maxTokens: 8, signal: ac2.signal }), 60000)
+        GPUQueue.prototype.submit = sub
+        const g2 = (await e.generate(next, { maxTokens: 8, reuseCache: true })).tokens
+        check(`${name}: after it, the next call and a reuseCache call give a fresh engine's tokens`, same(g1, want) && same(g2, want), `[${g1}] / [${g2}] vs [${want}]`)
+      }
+      // per-layer submissions vs one submission per segment: the same K/V and recurrent state
+      e.resetCache()
+      await e.generate(prompt, { maxTokens: 0 })
+      const a = hashOf((await e.saveCache()).data)
+      globalThis.__PREFILL_SPLIT = false
+      e.resetCache()
+      await e.generate(prompt, { maxTokens: 0 })
+      const b = hashOf((await e.saveCache()).data)
+      delete globalThis.__PREFILL_SPLIT
+      check(`${name}: a ${prompt.length}-token prefill submitted a layer at a time leaves the K/V and recurrent state of one submission per segment, bit for bit`, a === b, `${a.toString(16)} vs ${b.toString(16)}`)
+    } finally {
+      GPUQueue.prototype.submit = sub
+      delete globalThis.__PREFILL_SPLIT
+      e.dispose()
+    }
+  }
+  await section('abort mid-prefill', () => abortMid(synth, 'synthetic hybrid', [...synthIds, ...synthIds.slice(0, 40)], synthIds.slice(40, 60), 4))
+
   if (!dense) return rows
   await section('1.7B: wake forced', () => wakeSame('/examples/model-1.7b-gguf', '1.7B', denseIds.concat(knownGood.slice(0, 4)), knownGood.slice(4, 10)))
 
   // ── Bonsai-1.7B ──
   const url = '/examples/model-1.7b-gguf'
   const P = denseIds.concat(knownGood) // "The capital of France is Paris. ..." with its known-good continuation
+  await section('1.7B: abort mid-prefill', () => abortMid(url, '1.7B', Array.from({ length: 300 }, (_, i) => P[i % P.length]), knownGood.slice(5, 25), 28))
   await section('1.7B: prompt lookup under a rolling window', async () => {
     // prompt lookup under a rolling window that evicts during the probation: 'auto' runs 24
     // tokens of prompt lookup, then continues (with or without it) from the last one, which is
