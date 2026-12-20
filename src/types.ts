@@ -265,6 +265,18 @@ export interface EngineOptions {
   /** Number of initial attention-sink positions kept forever under `overflow: 'sinks'`.
    *  Default `4` (the StreamingLLM setting). */
   sinkTokens?: number
+  /** Hybrid (Qwen3.5) models: how many copies of the recurrent state {@link GenerateOptions.reusePrefix}
+   *  may keep (0.32.0). The DeltaNet state cannot be rewound, so a prompt can only reuse the
+   *  cache from a position where a copy was taken. `1` (default): the copy at the end of
+   *  {@link Engine.prefill} (what `bitgpu/chat`'s `prewarm()` warms), so a conversation that
+   *  starts again from the same prefix (a reset, a compaction) does not prefill it again. `N > 1`
+   *  also keeps up to N - 1 copies taken at the end of other prompts prefilled from such a
+   *  position, spread over the conversation (the copy closest to its predecessor is dropped
+   *  first). `0`: none. A copy is allocated only when it is taken and freed when the rows before it
+   *  are rewritten, when it is dropped, and with the engine; each holds every linear layer's
+   *  recurrent and conv state: 19.3 MiB on Ternary-Bonsai-2 2B, 50.3 MiB on 4B and 9B, 149.6
+   *  MiB on the 27B models. Dense models keep none (their cache needs no copy). */
+  stateCheckpoints?: number
   /** Called as the model loads. */
   onProgress?: (progress: LoadProgress) => void
   /** Called if the GPU device is lost after creation (driver reset, OS reclaim, tab backgrounding
@@ -293,6 +305,16 @@ export interface GenerateOptions {
    *  the cached conversation (not a full prompt), prefilling only those tokens. Requires a prior
    *  generate on this engine (else it falls back to a full prefill). Default `false` (reset + full prefill). */
   reuseCache?: boolean
+  /** The passed token ids are the WHOLE prompt, and the engine keeps what its KV cache already
+   *  holds of it (0.32.0): the longest common prefix with the tokens the cache holds exactly as a
+   *  cold prefill writes them (dense models: any position, including tokens an earlier turn
+   *  generated where the engine's load-time check found its prefill and decode arithmetic equal
+   *  bit for bit; hybrid models: the latest recurrent-state checkpoint at or before it, see
+   *  {@link EngineOptions.stateCheckpoints}), then prefills only the rest. The result is the same
+   *  as a fresh prefill of the whole prompt (tokens, logits, cache contents); only the work
+   *  differs. The cache survives {@link Engine.resetCache} for this purpose. Ignored when
+   *  `reuseCache` is set. Default `false`. */
+  reusePrefix?: boolean
   /** Token ids that end generation when produced (e.g. EOS). The stop token is not emitted. */
   stopTokens?: number[]
   /** Called with each generated token id as it is produced (per-token when sampling). */
@@ -448,6 +470,10 @@ export interface GenerateResult {
   /** Present when {@link GenerateOptions.logprobs} was set: one record per emitted token,
    *  aligned with `tokens`. */
   logprobs?: TokenLogprobs[]
+  /** Positions of the prompt the call took from the KV cache instead of prefilling them
+   *  (0.32.0): with `reuseCache`, the cached conversation it extended (its length minus the last
+   *  token, which is fed again); with `reusePrefix`, the common prefix it kept; otherwise 0. */
+  reusedTokens?: number
 }
 
 /** Diagnostic result of {@link Engine.forward}: hidden states + logits for a single forward pass. */

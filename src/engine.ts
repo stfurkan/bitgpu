@@ -99,6 +99,9 @@ interface EngineInternal extends Engine {
   attScores: string
   /** Debug: integer prefill is live (the prompt rows run matmul_pop_rows). */
   popPrefill: boolean
+  /** Debug: what reusePrefix may reuse: the exact rows, the checkpoints, a checkpoint's bytes,
+   *  and whether decode-written rows count (see `rows` in createEngine). */
+  readonly debugReuse: { rows: number; checkpoints: Array<{ pos: number; prefix: boolean }>; ckBytes: number; rowsExact: boolean }
   /** Debug: `ids` prefilled from an empty cache as ONE segment, in prefill's arithmetic; the logits of every row. */
   debugPrefill(ids: number[]): Promise<Float32Array>
   /** Debug: one teacher-forced decode step and its logits (the integer-decode quality check). */
@@ -268,6 +271,9 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   const seqOpt = Math.max(1, opts.maxSeqLen ?? DEFAULT_MAX_SEQ)
   if (!Number.isInteger(SYNC_N) || Number.isNaN(seqOpt)) throw new RangeError(`createEngine: invalid ${Number.isNaN(seqOpt) ? `maxSeqLen ${opts.maxSeqLen}` : `syncSteps ${opts.syncSteps} (a whole number)`}`)
   const maxSeqLen = Math.floor(seqOpt) // KV-cache length cap (VRAM ~ maxSeqLen x layers x kv_heads x head_dim x KVB)
+  // recurrent-state checkpoints kept for reusePrefix on the hybrid models (see `cks` below)
+  const ckMax = opts.stateCheckpoints ?? 1
+  if (!Number.isSafeInteger(ckMax) || ckMax < 0) throw new RangeError(`createEngine: invalid stateCheckpoints ${opts.stateCheckpoints} (a whole number, 0 or more)`)
   const powerPreference = opts.powerPreference ?? 'high-performance'
   const getJson = opts.fetchJson ?? ((url: string) => fetchJson(url, 'bitgpu', { rejectHtml: true }))
   // The aux file is small (1.5-30 KB for the published models). Its download reports progress
@@ -397,6 +403,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   const disposedError = (): Error => new Error('bitgpu: this engine was disposed')
   let deadErr: DeviceLostError | null = null
   let markDead: (e: Error) => void = () => {}
+  let dropOnLoss = (): void => {} // the reusePrefix checkpoints (set once they exist)
   const dead = new Promise<never>((_, reject) => (markDead = reject))
   dead.catch(() => {}) // observed by the calls that race it
   const lost: Promise<DeviceLostInfo> = device.lost.then((info) => {
@@ -404,6 +411,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
     if (!disposed && !holder.failed) {
       deadErr = new DeviceLostError(li)
       markDead(deadErr)
+      dropOnLoss()
       holder.die!(deadErr)
       opts.onDeviceLost?.(li)
     }
@@ -451,15 +459,19 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   let popStore = false // keep the outcome
   let popChecked = false // the self-check already ran on this adapter + browser + model ...
   let popFailed = false //  ... and failed: float kernels, without checking again
+  let rowsExact = false //   integer prefill rows equal the decode steps bit for bit (see `rows`)
   if (pop && (opts.tune ?? true) && !popO.shapes && !popO.def) {
     popStore = true
     const stored = await tuneGet(popKey)
     if (stored) {
       if (!popFixed) pop.shapes = stored.shapes
       const stale = staleFail(stored) // a failed check from before 0.30.2: check again (once)
-      popChecked = !stale && (stored.rows !== undefined || !pop.rows) // a record from before integer prefill: check again
+      // a record from before integer prefill, or (0.32) from before the bit-for-bit comparison of
+      // prefill rows and decode steps: check again
+      popChecked = !stale && (stored.rows !== undefined || !pop.rows) && (stored.exact !== undefined || !stored.rows)
       popFailed = !stale && !stored.checked
       if (stored.rows === false && !stale) pop.rows = false
+      rowsExact = popChecked && stored.exact === true
     } else if (!popFixed) {
       pop.tune = POP_CANDIDATES
       popTune = true
@@ -768,6 +780,146 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   const csSz = hybrid?.csSz ?? 0
   const hyRS = hybrid?.st.RS ?? []
   const hyCS = hybrid?.st.CS ?? []
+
+  // ---- what reusePrefix may reuse (0.32) ----
+  // `rows` are the tokens of the leading cache positions known to hold exactly what a cold
+  // prefill of those tokens writes (with the embedding blocks `rowSpans`; see prefixOk for the
+  // arithmetic this needs): rows a prefill wrote on
+  // top of such rows, and on the dense models with integer prefill rows a decode step wrote,
+  // where the load-time check found prefill rows and decode steps equal bit for bit
+  // (`rowsExact`, above). Decode-written rows of the hybrid models never count (their DeltaNet layers
+  // use other kernels for a step than for a segment, see deltanetScan). The list survives
+  // resetCache() (the rows are not touched) and is cut wherever rows are rewritten.
+  // The hybrid models also need the recurrent state at the position reuse starts from:
+  // `cks` holds copies of it taken at the end of a prefill that started on such rows, one
+  // buffer per checkpoint, allocated when it is taken (ckBytes each), destroyed when its rows
+  // are rewritten, when it is evicted, and with the engine. The prefill() one (the prefix a
+  // prewarm warms) is kept with stateCheckpoints >= 1 and never evicted; turn checkpoints, at
+  // the end of every other such prefill, only with stateCheckpoints >= 2, at most N - 1 of them.
+  let rows: number[] = []
+  let rowSpans: Span[] = NO_SPANS
+  interface Ck { pos: number; tokens: number[]; buf: GPUBuffer; prefix: boolean }
+  const cks: Ck[] = []
+  const ckBytes = linearLayers.length * (rsSz + csSz)
+  // Only a prefill whose rows do not depend on how the prompt is cut into segments can be
+  // continued exactly from another position: the integer kernels (each row matmul_pop's values).
+  // The float prefill GEMMs round differently in their tiled and multi-row forms, and the 1-bit
+  // hybrid (Bonsai 27B) runs its decay / beta projections on them, so there nothing is kept.
+  const prefixOk = (): boolean => popLive() && pop!.rows === true && !(hybrid && pop!.wbits === 1)
+  const decodeExact = (): boolean => !hybrid && rowsExact && prefixOk()
+  /** Rows from position `at` on are rewritten or no longer known: keep the exact ones below it,
+   *  and the checkpoints whose rows those are. */
+  const cutRows = (at: number): void => {
+    if (rows.length > at) rows = rows.slice(0, at)
+    rowSpans = rowSpans.filter((sp) => sp.at + sp.nx * sp.ny <= rows.length)
+    for (let i = cks.length - 1; i >= 0; i--)
+      if (cks[i].pos > rows.length) {
+        cks[i].buf.destroy()
+        cks.splice(i, 1)
+      }
+  }
+  const sameRows = (a: Float32Array, b: Float32Array): boolean => {
+    if (a === b) return true
+    if (a.length !== b.length) return false
+    const x = new Uint32Array(a.buffer, a.byteOffset, a.length),
+      y = new Uint32Array(b.buffer, b.byteOffset, b.length)
+    for (let i = 0; i < x.length; i++) if (x[i] !== y[i]) return false
+    return true
+  }
+  /** How many leading positions of `ids` (with embedding blocks `spans`) equal what the exact rows
+   *  hold: the tokens, and every block starting before the cut is the same block in both lists
+   *  (position, grid, rows); a block that crosses the cut moves it to the block's start. */
+  const sharedRows = (ids: number[], spans: Span[], lim: number): number => {
+    let n = 0
+    const m = Math.min(rows.length, ids.length, lim)
+    while (n < m && rows[n] === ids[n]) n++
+    for (let moved = true; moved; ) {
+      moved = false
+      for (const [list, other] of [[spans, rowSpans], [rowSpans, spans]] as const)
+        for (const sp of list) {
+          if (sp.at >= n) continue
+          const o = other.find((x) => x.at === sp.at)
+          if (sp.at + sp.nx * sp.ny > n || !o || o.nx !== sp.nx || o.ny !== sp.ny || !sameRows(o.rows, sp.rows)) {
+            n = sp.at
+            moved = true
+          }
+        }
+    }
+    return n
+  }
+  /** Rows [0, end) now hold `hist`'s tokens exactly (the caller checked the rows below where the
+   *  call started writing were already exact). */
+  const setRows = (hist: number[], spans: Span[], end: number): void => {
+    if (!prefixOk()) return cutRows(0)
+    rows = hist.slice(0, end)
+    rowSpans = spans.filter((sp) => sp.at + sp.nx * sp.ny <= end)
+  }
+  /** Keep the recurrent state as it is now (after the prefill of tokens[0, pos)) as a checkpoint. */
+  async function ckSave(pos: number, tokens: number[], prefix: boolean): Promise<void> {
+    if (!hybrid || pos < 1 || ckMax < (prefix ? 1 : 2) || !prefixOk()) return
+    for (let i = cks.length - 1; i >= 0; i--)
+      if (cks[i].pos === pos || (prefix && cks[i].prefix)) {
+        cks[i].buf.destroy()
+        cks.splice(i, 1)
+      }
+    if (!prefix) {
+      // at most N - 1 turn checkpoints: drop the one closest to the checkpoint (or position 0)
+      // before it, so those left stay spread over the conversation; ties drop the earlier
+      for (let turns = cks.filter((c) => !c.prefix); turns.length >= ckMax - 1; turns = cks.filter((c) => !c.prefix)) {
+        const all = [...cks].sort((a, b) => a.pos - b.pos)
+        let victim: Ck | null = null
+        let gap = Infinity
+        for (let i = 0; i < all.length; i++) {
+          if (all[i].prefix) continue
+          const g = all[i].pos - (i > 0 ? all[i - 1].pos : 0)
+          if (g < gap) {
+            gap = g
+            victim = all[i]
+          }
+        }
+        victim!.buf.destroy()
+        cks.splice(cks.indexOf(victim!), 1)
+      }
+    }
+    device.pushErrorScope('out-of-memory')
+    const buf = device.createBuffer({ size: ckBytes, usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST })
+    const enc = device.createCommandEncoder()
+    let o = 0
+    for (const li of linearLayers) {
+      enc.copyBufferToBuffer(hyRS[li][hybrid.st.par], 0, buf, o, rsSz)
+      o += rsSz
+      enc.copyBufferToBuffer(hyCS[li][hybrid.st.par], 0, buf, o, csSz)
+      o += csSz
+    }
+    device.queue.submit([enc.finish()])
+    if (await device.popErrorScope()) {
+      buf.destroy() // no memory for it: no checkpoint (reuse falls back to an earlier one, or to position 0)
+      return
+    }
+    cks.push({ pos, tokens: tokens.slice(0, pos), buf, prefix })
+  }
+  /** Back to checkpoint `ck`: its state in set 0, which the next stack() reads. */
+  function ckLoad(ck: Ck): void {
+    const enc = device.createCommandEncoder()
+    let o = 0
+    for (const li of linearLayers) {
+      enc.copyBufferToBuffer(ck.buf, o, hyRS[li][0], 0, rsSz)
+      o += rsSz
+      enc.copyBufferToBuffer(ck.buf, o, hyCS[li][0], 0, csSz)
+      o += csSz
+    }
+    device.queue.submit([enc.finish()])
+    hybrid!.st.par = 0
+    hybrid!.st.wr = -1
+  }
+  const dropCks = (): void => {
+    for (const c of cks) c.buf.destroy()
+    cks.length = 0
+  }
+  dropOnLoss = dropCks
+  // bumped by eviction (rows move) and by integer decode turning off (prefill turns float)
+  let evictions = 0
+  let popEpoch = 0
   const loadOom = await device.popErrorScope()
   const loadVal = await device.popErrorScope()
   if (loadOom) throw new GpuOutOfMemoryError(`GPU allocation failed while loading weights (~${Math.round(weightBytes / 1048576)} MB VRAM needed): ${loadOom.message}`)
@@ -857,6 +1009,8 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   // no CPU sync is needed. Called only from inside a turn (the op is already serialized).
   let evictScratch: GPUBuffer | null = null
   function evict(fill: number, need: number): number {
+    evictions++
+    cutRows(0) // rows move: no position holds what a prefill of the history there would write
     // free at least `need` slots plus a quarter-of-recent batch, so events stay rare
     const recent = fill - SINKS
     const batch = Math.min(recent, Math.max(need, Math.ceil((maxSeqLen - SINKS) / 4)))
@@ -986,6 +1140,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
     // held is gone, so nothing may reuse it. Same rule as an aborted prefill.
     fullHistory = []
     cacheLen = 0
+    cutRows(0) // (float rows, from position 0)
     await ensureKvCapacity(S)
     const vocab = W.lm_head.N!
     // Segmented like runPrefill (bit-exact by the same composition the reuse gates prove), so a
@@ -1086,7 +1241,14 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
       rt.FLOAT = false
     }
   }
+  // Where the completed segments of the last prefill end (an absolute position: the rows an
+  // aborted prefill wrote whole), and a checkpoint for its caller to take when it is through.
+  let prefillDone = 0
+  let ckAfter: { tokens: number[]; prefix: boolean } | null = null
   async function runPrefillSegments(ids: number[], posBase: number, signal?: AbortSignal): Promise<{ fn: GPUBuffer; lastRow: number } | null> {
+    prefillDone = posBase
+    const ck = ckAfter
+    ckAfter = null
     let fn: GPUBuffer | null = null
     let lastRow = 0
     const sizer = segSizer(PREFILL_SEG_HY)
@@ -1132,8 +1294,11 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
         flushTransients() // this segment's scratch is dead; the peak stays at one segment
         sizer.log?.push([seg.length, dt])
         segLen = sizer.next(segLen, dt, seg.length)
+        prefillDone = posBase + off
       }
     }
+    prefillDone = posBase + ids.length
+    if (ck) await ckSave(posBase + ids.length, ck.tokens, ck.prefix)
     return { fn: fn!, lastRow }
   }
   // One prefill segment submitted a layer at a time (see runPrefillSegments): before a layer's
@@ -1178,6 +1343,8 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   }
   const popOff = (why: string): void => {
     if (!popLive()) return
+    popEpoch++
+    cutRows(0) // a prefill from now on runs the float kernels: no row holds what it would write
     rt.POP = false
     poolInvalidate() // the pooled bind groups were built for the integer kernels' dispatch sequence
     console.warn(`bitgpu: integer decode gave ${why}; this engine continues on the float kernels`)
@@ -2123,6 +2290,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   async function debugPrefill(ids: number[]): Promise<Float32Array> {
     fullHistory = []
     cacheLen = 0
+    cutRows(0)
     await ensureKvCapacity(ids.length)
     rt.transients = []
     rt.FLOAT = !pop?.rows
@@ -2147,6 +2315,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
       fullHistory = []
       cacheLen = 0
     }
+    cutRows(pos)
     await ensureKvCapacity(pos + 1)
     rt.transients = []
     rt.FLOAT = o.pop === false
@@ -2196,6 +2365,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
   async function debugSampler(ids: number[], genOpts: GenerateOptions): Promise<{ base: Float32Array; penalized: Float32Array; candIds: Uint32Array; candVals: Float32Array }> {
     fullHistory = [] // clobbers K/V from position 0, like forward()
     cacheLen = 0
+    cutRows(0)
     rt.transients = []
     try {
       const vocab = W.lm_head.N!
@@ -2286,7 +2456,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
     if (reuse && staleFor === fullHistory) await rebuildState()
     if (genOpts.signal?.aborted) {
       // aborted before any work: don't touch fullHistory (the cache still matches it)
-      return { tokens: [], prefillMs: 0, decodeMs: 0, tokensPerSecond: 0, timing: { recordMs: 0, gpuMs: 0, readbackMs: 0 } }
+      return { tokens: [], prefillMs: 0, decodeMs: 0, tokensPerSecond: 0, timing: { recordMs: 0, gpuMs: 0, readbackMs: 0 }, reusedTokens: 0 }
     }
 
     // Validate BEFORE mutating fullHistory: a throw must leave the reuse state exactly as it was,
@@ -2299,7 +2469,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
     // posBase comes from cacheLen; if the incoming turn does not fit, evict FIRST (the prompt
     // itself must still fit the window - prompt-side trimming stays the caller's job).
     let posBase = reuse ? (roll ? cacheLen : fullHistory.length - 1) : 0 // reuse: the prior last token (uncached) is re-fed, then the delta
-    const prefillTokens = reuse ? [fullHistory[fullHistory.length - 1], ...promptTokenIds] : promptTokenIds
+    let prefillTokens = reuse ? [fullHistory[fullHistory.length - 1], ...promptTokenIds] : promptTokenIds
     // The conversation this turn extends (resetCache waits in the queue behind a running call,
     // so it cannot swap fullHistory under the turn).
     const hist = reuse ? fullHistory : [...promptTokenIds]
@@ -2307,6 +2477,21 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
     // this call's embedding blocks, at their cache rows (a reuse turn's delta starts at history.length)
     const added = toSpans(genOpts.embeds, promptTokenIds.length, reuse ? fullHistory.length : 0, 'generate')
     const spans = reuse ? [...(spansOf.get(hist) ?? NO_SPANS), ...added] : added
+    // reusePrefix: start from the longest prefix the exact rows hold (a whole prompt that needs no
+    // eviction to fit the window), on the hybrid models from the latest checkpoint within it
+    let keep = 0
+    let ck: Ck | null = null
+    if (!reuse && genOpts.reusePrefix === true && !(roll && promptTokenIds.length + 1 > maxSeqLen)) {
+      keep = sharedRows(promptTokenIds, added, promptTokenIds.length - 1)
+      if (hybrid) {
+        for (const c of cks) if (c.pos <= keep && (!ck || c.pos > ck.pos) && c.tokens.every((t, i) => t === promptTokenIds[i])) ck = c
+        keep = ck ? ck.pos : 0
+      }
+      if (keep > 0) {
+        posBase = keep
+        prefillTokens = promptTokenIds.slice(keep)
+      }
+    }
     if (roll && posBase + prefillTokens.length + 1 > maxSeqLen) {
       if (SINKS + prefillTokens.length + 1 > maxSeqLen)
         throw no(`generate: prompt length ${prefillTokens.length} exceeds the rolling window (maxSeqLen ${maxSeqLen} minus ${SINKS} sinks); trim the prompt`)
@@ -2321,6 +2506,8 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
     // A fractional count of 1 or more is rounded up: promptLookup's loop and the CPU sampler
     // always emitted that many, the other paths threw on the fractional buffer sizes.
     const maxTokens = maxReq >= 1 ? Math.ceil(maxReq) : maxReq
+    // whether this call writes on top of exact rows (then what it prefills is exact too)
+    const exactStart = keep > 0 || posBase === 0 || (posBase <= rows.length && sharedRows(hist, spans, posBase) >= posBase)
     if (reuse) hist.push(...promptTokenIds) // the delta is now part of the conversation (last token already present)
     else {
       fullHistory = hist
@@ -2328,6 +2515,20 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
     }
     if (spans.length) spansOf.set(hist, spans)
     live = spans
+    if (roll && keep > 0) cacheLen = keep
+    if (ck) ckLoad(ck)
+    cutRows(posBase) // what this call writes is no longer what the rows held
+    const marks = [evictions, popEpoch]
+    if (hybrid && exactStart && ckMax >= 2) ckAfter = { tokens: hist, prefix: false }
+    // after the call: the rows it wrote exactly (an aborted prefill: its completed segments;
+    // decode-written rows where they equal a prefill's), unless the window rolled or integer
+    // decode was turned off during it
+    const settle = (prefillEnd: number, decoded: boolean): void => {
+      if (!exactStart || evictions !== marks[0] || popEpoch !== marks[1]) return
+      const end = fullHistory !== hist ? prefillDone : decoded && decodeExact() ? Math.max(prefillEnd, hist.length - 1) : prefillEnd
+      setRows(hist, spans, Math.min(end, hist.length))
+    }
+    const reusedTokens = reuse ? posBase : keep
     // From here on the conversation state is mutated: any THROW below (scratch/KV OOM mid-
     // prefill, a GPU validation failure) may leave hist ahead of the K/V actually written.
     // Invalidate the cache so a caller that catches cannot silently reuse poisoned state
@@ -2351,8 +2552,10 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
             await device.queue.onSubmittedWorkDone()
           }
           cacheLen = posBase + prefillTokens.length - 1 // positions fed/written (last token re-feeds)
-          return { tokens: [], prefillMs: performance.now() - t0, decodeMs: 0, tokensPerSecond: 0, timing: { recordMs: 0, gpuMs: 0, readbackMs: 0 } }
+          settle(posBase + prefillTokens.length - 1, false)
+          return { tokens: [], prefillMs: performance.now() - t0, decodeMs: 0, tokensPerSecond: 0, timing: { recordMs: 0, gpuMs: 0, readbackMs: 0 }, reusedTokens }
         } finally {
+          ckAfter = null
           flushTransients()
           rt.transients = null
         }
@@ -2445,6 +2648,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
         hist.push(...r.tokens) // greedy doesn't touch history; record the generated tokens for the next turn
       }
       if (r.stale) staleFor = hist
+      settle(posBase + prefillTokens.length, true)
       return {
         tokens: r.tokens,
         prefillMs: r.prefillMs,
@@ -2453,12 +2657,14 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
         timing: { recordMs: r.recMs, gpuMs: r.gpuMs, readbackMs: r.rbMs },
         ...(r.spec ? { speculation: r.spec } : {}),
         ...(r.lp ? { logprobs: r.lp } : {}),
+        reusedTokens,
       }
     } catch (e) {
       fullHistory = []
       cacheLen = 0
       throw e
     } finally {
+      ckAfter = null
       live = NO_SPANS
     }
   }
@@ -2482,20 +2688,38 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
     fullHistory = []
     cacheLen = 0
     staleFor = null
+    // what the exact rows already hold of the prefix is not prefilled again (on the hybrid
+    // models: from the latest checkpoint within it), exactly as reusePrefix does
+    let keep = roll ? 0 : sharedRows(ids, spans, ids.length - 1)
+    let ck: Ck | null = null
+    if (hybrid) {
+      for (const c of cks) if (c.pos <= keep && (!ck || c.pos > ck.pos) && c.tokens.every((t, i) => t === ids[i])) ck = c
+      keep = ck ? ck.pos : 0
+    }
     await ensureKvCapacity(ids.length)
+    if (ck) ckLoad(ck)
+    cutRows(keep)
+    const epoch = popEpoch
     rt.transients = []
     try {
       const t0 = performance.now()
-      if (ids.length > 1) {
+      if (ids.length - 1 > keep) {
         live = spans
-        await runPrefill(ids.slice(0, -1), 0) // posBase 0: fresh prefix (segmented)
+        if (hybrid && ckMax >= 1) ckAfter = { tokens: ids, prefix: true }
+        await runPrefill(ids.slice(keep, -1), keep) // fresh prefix from position `keep` (segmented)
         await device.queue.onSubmittedWorkDone()
+      } else if (ck && !ck.prefix && ckMax >= 1) {
+        // the whole prefix came from a turn checkpoint: it becomes the prefill one
+        ck.prefix = true
+        for (let i = cks.length - 1; i >= 0; i--) if (cks[i].prefix && cks[i] !== ck) (cks[i].buf.destroy(), cks.splice(i, 1))
       }
       fullHistory = [...ids]
       if (spans.length) spansOf.set(fullHistory, spans)
       cacheLen = ids.length - 1 // positions actually fed/written; the last token re-feeds on reuse
+      if (popEpoch === epoch) setRows(fullHistory, spans, ids.length - 1)
       return { prefillMs: performance.now() - t0 }
     } finally {
+      ckAfter = null
       live = NO_SPANS
       flushTransients()
       rt.transients = null
@@ -2526,12 +2750,15 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
     const hist = fullHistory
     staleFor = null
     await ensureKvCapacity(hist.length)
+    cutRows(0)
+    const epoch = popEpoch
     rt.transients = []
     try {
       if (hist.length > 1) {
         live = spansOf.get(hist) ?? NO_SPANS
         await runPrefill(hist.slice(0, -1), 0)
         await device.queue.onSubmittedWorkDone()
+        if (popEpoch === epoch && fullHistory === hist) setRows(hist, live, hist.length - 1)
       }
     } finally {
       live = NO_SPANS
@@ -2668,6 +2895,9 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
           throw rc(`delta snapshot prefix does not match the current prewarm (token ${i})`)
     }
     await ensureKvCapacity(len)
+    // the rows from `base` on now hold the snapshot's bytes, which may not be what a prefill here
+    // writes (decode-written rows, another engine): reusePrefix keeps none of them
+    cutRows(base)
     let off = 0
     if (count > 0)
       for (const li of kvLayers) {
@@ -2828,6 +3058,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
         disposed = true
         markDead(disposedError())
       }
+      dropCks()
       device.destroy()
     },
     device,
@@ -2846,6 +3077,7 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
     profileDecode: serialize(async (ids: number[], nTokens: number, full: Set<string> | null = null, syncN: number = SYNC_N) => {
       fullHistory = []
       cacheLen = 0
+      cutRows(0)
       rt.TS_PROFILE = hasTS // collect true GPU time this run (no-op without the feature)
       try { return await generateImpl(ids, 0, nTokens, full, syncN) } finally { rt.TS_PROFILE = false }
     }),
@@ -2857,6 +3089,9 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
     },
     get popPrefill(): boolean {
       return popLive() && pop!.rows === true
+    },
+    get debugReuse() {
+      return { rows: rows.length, checkpoints: cks.map((c) => ({ pos: c.pos, prefix: c.prefix })).sort((a, b) => a.pos - b.pos), ckBytes, rowsExact: decodeExact() }
     },
     get popShapes(): Record<string, [number, number]> | null {
       return pop ? pop.shapes : null
@@ -2928,11 +3163,16 @@ async function createEngineInner(options: EngineOptions | string, holder: LoadHo
       if (!(cosRows >= POP_SELFCHECK_ROWS_COS) || (globalThis as { __POP_FAULT_ROWS?: boolean }).__POP_FAULT_ROWS === true) {
         pop.rows = false
         console.warn(`bitgpu: integer prefill gave logits that do not match the decode steps at load (cosine ${cosRows.toFixed(4)}); prefill runs the float kernels`)
+      } else {
+        // equal bit for bit: rows a decode step writes are what a prefill writes (reusePrefix
+        // keeps them); test hook __ROWS_INEXACT makes them count as different
+        const a = new Uint32Array(r.buffer, r.byteOffset, q.length), b = new Uint32Array(q.buffer, q.byteOffset, q.length)
+        rowsExact = a.every((v, i) => v === b[i]) && (globalThis as { __ROWS_INEXACT?: boolean }).__ROWS_INEXACT !== true
       }
     }
     fullHistory = []
     cacheLen = 0
-    if (popStore && toks.length === 5) void tuneSet(popKey, { shapes: pop.shapes, checked: popLive(), rows: popLive() && pop.rows === true, v: 2 })
+    if (popStore && toks.length === 5) void tuneSet(popKey, { shapes: pop.shapes, checked: popLive(), rows: popLive() && pop.rows === true, ...(popLive() && pop.rows ? { exact: rowsExact } : {}), v: 2 })
     lastOp = performance.now()
   }
   return api

@@ -106,7 +106,7 @@
     "test:vision:cpu": "tsx scripts/verify-vision-cpu.ts",
     "test:webgpu:browser": "npm run build && node scripts/verify-webgpu-browser.mjs",
     "test:worker": "python3 tools/gen-synth-qwen35.py && npm run build && node scripts/verify-worker.mjs",
-    "test:engine": "python3 tools/gen-synth-qwen35.py && npm run build && node scripts/verify-engine.mjs"
+    "test:engine": "python3 tools/gen-synth-qwen35.py && python3 tools/gen-synth-qwen35.py --variant pq2 && npm run build && node scripts/verify-engine.mjs"
   },
   "devDependencies": {
     "@arethetypeswrong/cli": "0.18.5",

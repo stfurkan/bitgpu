@@ -17,7 +17,7 @@ import { join, resolve } from 'node:path'
 import { REPO, blankPage, browserName, runInBrowser, serveRepo } from './lib/harness.mjs'
 
 const SYNTH = join(REPO, 'examples', 'model-synth-qwen35')
-if (!existsSync(join(SYNTH, 'manifest.json'))) { console.log('stage the model first: python3 tools/gen-synth-qwen35.py'); process.exit(1) }
+if (!existsSync(join(SYNTH, 'manifest.json')) || !existsSync(join(REPO, 'examples', 'model-synth-qwen35-pq2', 'manifest.json'))) { console.log('stage the models first: python3 tools/gen-synth-qwen35.py && python3 tools/gen-synth-qwen35.py --variant pq2'); process.exit(1) }
 const DIST = process.env.DIST ? resolve(process.env.DIST) : join(REPO, 'dist')
 if (!existsSync(join(DIST, 'index.js'))) { console.log('build first: npm run build'); process.exit(1) }
 const dense = process.env.ENGINE_DENSE !== '0' && existsSync(join(REPO, 'examples', 'model-1.7b-gguf', 'manifest.json'))
@@ -535,6 +535,176 @@ const pageRun = async ({ synthIds, denseIds, knownGood, dense }) => {
   }
   await section('abort mid-prefill', () => abortMid(synth, 'synthetic hybrid', [...synthIds, ...synthIds.slice(0, 40)], synthIds.slice(40, 60), 4))
 
+  // ── reusePrefix and recurrent-state checkpoints (0.32.0) ──
+  // A call with reusePrefix keeps what the cache holds exactly of the whole prompt and prefills
+  // the rest; its result must equal a cold prefill of the whole prompt: the tokens, and the cache
+  // bytes (K/V and recurrent state) a snapshot reads back. The cold run is the same engine after
+  // forward() (which clobbers the cache from position 0) without reusePrefix.
+  // Checkpoint buffers are counted by size (a checkpoint's bytes) and usage (copy only).
+  const ckAcct = () => {
+    const cb0 = GPUDevice.prototype.createBuffer, d0 = GPUBuffer.prototype.destroy
+    const live = new Set(), all = { made: 0 }
+    let size = -1
+    GPUDevice.prototype.createBuffer = function (d) {
+      const b = cb0.call(this, d)
+      if (d.size === size && d.usage === (GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST)) { live.add(b); all.made++ }
+      return b
+    }
+    GPUBuffer.prototype.destroy = function () { live.delete(this); return d0.call(this) }
+    return { setSize: (n) => (size = n), live: () => live.size, made: () => all.made, done: () => { GPUDevice.prototype.createBuffer = cb0; GPUBuffer.prototype.destroy = d0 } }
+  }
+  const reuseCase = async (e, name, prompt, want, o = {}) => {
+    const r = await e.generate(prompt, { maxTokens: 8, reusePrefix: true, ...o })
+    const snapR = hashOf((await e.saveCache()).data)
+    await e.forward([1, 2])
+    const c = await e.generate(prompt, { maxTokens: 8, ...o })
+    const snapC = hashOf((await e.saveCache()).data)
+    check(`${name}: reusePrefix kept ${r.reusedTokens} of ${prompt.length} prompt positions and gives a cold prefill's tokens and cache bytes`, want(r.reusedTokens) && same(r.tokens, c.tokens) && snapR === snapC && c.reusedTokens === 0, `reused ${r.reusedTokens}; [${r.tokens}] vs [${c.tokens}]; ${snapR.toString(16)} vs ${snapC.toString(16)}`)
+    return r
+  }
+  const reuseSuite = async (url, label, P, more, dense, extra = {}) => {
+    // P: a prompt longer than one 256-token segment; more: other tokens
+    const sys = P.slice(0, 120), rest = P.slice(120)
+    const acct = ckAcct()
+    try {
+      const e = await createEngine({ modelUrl: url, tune: false, maxSeqLen: 1024, ...extra })
+      acct.setSize(e.debugReuse.ckBytes)
+      check(`${label}: a new engine holds no checkpoint buffer`, acct.made() === 0 && e.debugReuse.checkpoints.length === 0)
+      await e.prefill(sys)
+      check(`${label}: prefill() keeps ${dense ? 'no checkpoint (dense)' : 'one checkpoint at its end, allocated then'}`, dense ? acct.made() === 0 && e.debugReuse.checkpoints.length === 0 : acct.live() === 1 && e.debugReuse.checkpoints.length === 1 && e.debugReuse.checkpoints[0].pos === sys.length - 1, `${acct.live()} live, ${JSON.stringify(e.debugReuse.checkpoints)}`)
+      const t1 = await e.generate(rest, { maxTokens: 12, reuseCache: true })
+      const conv = [...sys, ...rest, ...t1.tokens]
+      check(`${label}: reusedTokens of a reuseCache turn is the cached prefix it extended`, t1.reusedTokens === sys.length - 1, `${t1.reusedTokens}`)
+      const restore = async () => { e.resetCache(); await e.prefill(sys); await e.generate(rest, { maxTokens: 12, reuseCache: true }) }
+      await reuseCase(e, `${label}: identical conversation plus a new turn`, [...conv, ...more.slice(0, 10)], (n) => (dense ? n === conv.length - 1 : n === sys.length - 1))
+      await restore()
+      await reuseCase(e, `${label}: an edit past the first segment (position 300)`, [...conv.slice(0, 300), ...more.slice(0, 7), ...conv.slice(310)], (n) => (dense ? n === 300 : n === sys.length - 1))
+      await restore()
+      await reuseCase(e, `${label}: an edit inside the generated reply`, [...conv.slice(0, conv.length - 5), ...more.slice(3, 9)], (n) => (dense ? n === conv.length - 5 : n === sys.length - 1))
+      await restore()
+      await reuseCase(e, `${label}: an edit at position 0`, [more[0] === conv[0] ? more[1] : more[0], ...conv.slice(1)], (n) => n === 0)
+      await restore()
+      await reuseCase(e, `${label}: the same prompt again (a strict prefix of the cache)`, conv.slice(0, 200), (n) => (dense ? n === 199 : n === sys.length - 1))
+      await restore()
+      await reuseCase(e, `${label}: sampled with a seed and penalties`, [...conv.slice(0, 250), ...more.slice(0, 5)], (n) => n > 0, { temperature: 0.8, seed: 3, presencePenalty: 0.5, penaltyLastN: 32 })
+      if (dense) {
+        await restore()
+        await reuseCase(e, `${label}: promptLookup`, [...conv, ...conv.slice(130, 150)], (n) => n === conv.length - 1, { promptLookup: true })
+      }
+      // prefill() of a prefix the rows already hold prefills nothing again: the same cache bytes
+      await restore()
+      const warm = hashOf((await e.saveCache()).data)
+      await e.forward([1, 2])
+      await restore()
+      const cold = hashOf((await e.saveCache()).data)
+      check(`${label}: prefill() of a prefix the cache holds, then a turn: the cache bytes of a cold prefill() and turn`, warm === cold, `${warm.toString(16)} vs ${cold.toString(16)}`)
+      // after resetCache() the rows stay: a new conversation with the same prefix keeps it
+      await restore()
+      e.resetCache()
+      await reuseCase(e, `${label}: after resetCache(), a new conversation starting with the prewarmed prefix`, [...sys, ...more.slice(0, 30)], (n) => (dense ? n >= sys.length - 1 : n === sys.length - 1))
+      // forward() and restoreCache() leave nothing to reuse
+      await restore()
+      const snap = await e.saveCache()
+      await e.forward([1, 2])
+      check(`${label}: forward() drops the exact rows and every checkpoint`, e.debugReuse.rows === 0 && e.debugReuse.checkpoints.length === 0 && acct.live() === 0, JSON.stringify(e.debugReuse))
+      await e.restoreCache(snap)
+      const rr = await e.generate([...conv.slice(0, 200), ...more.slice(0, 4)], { maxTokens: 4, reusePrefix: true })
+      check(`${label}: after restoreCache() reusePrefix keeps nothing of the restored rows (they may not be a prefill's)`, rr.reusedTokens === 0)
+      // a prompt longer than maxSeqLen is refused as without reusePrefix
+      const long = await settle(e.generate(Array.from({ length: 1100 }, (_, i) => P[i % P.length]), { reusePrefix: true }))
+      check(`${label}: a prompt past maxSeqLen is refused with reusePrefix as without it`, !!long.error && /maxSeqLen/.test(String(long.error.message)), say(long))
+      e.dispose()
+      check(`${label}: dispose() destroys every checkpoint buffer`, acct.live() === 0, `${acct.live()} live of ${acct.made()}`)
+      if (!dense) {
+        // stateCheckpoints 0: nothing kept, nothing reused, nothing allocated
+        const z = await createEngine({ modelUrl: url, tune: false, maxSeqLen: 1024, stateCheckpoints: 0 })
+        const m0 = acct.made()
+        await z.prefill(sys)
+        await reuseCase(z, `${label}, stateCheckpoints 0: a prompt starting with the prefill() prefix`, [...sys, ...more.slice(0, 20)], (n) => n === 0)
+        check(`${label}, stateCheckpoints 0: no checkpoint buffer was allocated`, acct.made() === m0)
+        z.dispose()
+        // stateCheckpoints 3: the prefill one plus at most two turn checkpoints, spread out
+        const t = await createEngine({ modelUrl: url, tune: false, maxSeqLen: 1024, stateCheckpoints: 3 })
+        await t.prefill(sys)
+        let p = [...sys]
+        const seen = []
+        for (let k = 0; k < 5; k++) {
+          p = [...p, ...more.slice(k * 9, k * 9 + 30)]
+          const g = await t.generate(p, { maxTokens: 6, reusePrefix: true })
+          p = [...p, ...g.tokens]
+          seen.push(JSON.stringify(t.debugReuse.checkpoints))
+        }
+        const cs = t.debugReuse.checkpoints
+        check(`${label}, stateCheckpoints 3: the prefill checkpoint stays and at most two turn checkpoints are kept (as many buffers live)`, cs.length === 3 && cs[0].prefix && cs[0].pos === sys.length - 1 && !cs[1].prefix && acct.live() === 3, seen.join(' / '))
+        await reuseCase(t, `${label}, stateCheckpoints 3: an edit after the second turn checkpoint`, [...p.slice(0, cs[2].pos + 3), ...more.slice(60, 70)], (n) => n === cs[2].pos)
+        t.dispose()
+        check(`${label}: dispose() destroys the turn checkpoints too`, acct.live() === 0)
+      }
+    } finally {
+      acct.done()
+    }
+  }
+  // (the ternary synthetic hybrid: its integer prefill rows do not depend on the segmentation; the
+  // 1-bit one runs its decay / beta projections on the float kernels, so nothing is reused there)
+  const synthT = '/examples/model-synth-qwen35-pq2'
+  await section('reusePrefix: 1-bit hybrid', async () => {
+    const e = await createEngine({ modelUrl: synth, tune: false, maxSeqLen: 1024 })
+    await e.prefill(synthIds.slice(0, 100))
+    await reuseCase(e, 'synthetic 1-bit hybrid: a prompt starting with the prefill() prefix', [...synthIds.slice(0, 100), ...synthIds.slice(150, 180)], (n) => n === 0)
+    check('synthetic 1-bit hybrid: no checkpoint taken', e.debugReuse.checkpoints.length === 0)
+    e.dispose()
+  })
+  await section('reusePrefix', () => reuseSuite(synthT, 'synthetic ternary hybrid', [...synthIds, ...synthIds.slice(0, 80)].map((t, i) => (t + (i > 300 ? 1 : 0)) % 256), synthIds.slice(150, 250).map((t) => (t + 7) % 256), false))
+  await section('reusePrefix: pictures', async () => {
+    // an embedding block: the same block (position, grid, rows) is kept; other rows in it cut the prefix before it
+    const e = await createEngine({ modelUrl: synthT, tune: false, maxSeqLen: 1024, stateCheckpoints: 4 })
+    const H = 256
+    const block = (v) => ({ at: 60, grid: [2, 2], rows: new Float32Array(4 * H).map((_, i) => Math.sin(i * v)) })
+    const P0 = synthIds.slice(0, 150)
+    await e.generate(P0, { maxTokens: 4, embeds: [block(0.1)] })
+    await e.generate(P0.slice(0, 100), { maxTokens: 2, reusePrefix: true, embeds: [block(0.1)] }) // a checkpoint at 100 (after the block)
+    const ckPos = e.debugReuse.checkpoints.map((c) => c.pos)
+    await reuseCase(e, 'synthetic ternary hybrid, the same picture', [...P0.slice(0, 120), ...synthIds.slice(200, 210)], (n) => n === 100, { embeds: [block(0.1)] })
+    await e.generate(P0.slice(0, 100), { maxTokens: 2, reusePrefix: true, embeds: [block(0.1)] })
+    await reuseCase(e, 'synthetic ternary hybrid, another picture at the same place', [...P0.slice(0, 120), ...synthIds.slice(200, 210)], (n) => n < 60, { embeds: [block(0.2)] })
+    check('synthetic ternary hybrid: the checkpoint after the picture was taken', ckPos.includes(100), JSON.stringify(ckPos))
+    e.dispose()
+  })
+  await section('reusePrefix: device loss', async () => {
+    // a device lost (not disposed): the checkpoint buffers are destroyed with it
+    const acct = ckAcct()
+    try {
+      const e = await createEngine({ modelUrl: synthT, tune: false, maxSeqLen: 1024, stateCheckpoints: 2 })
+      acct.setSize(e.debugReuse.ckBytes)
+      await e.prefill(synthIds.slice(0, 100))
+      await e.generate([...synthIds.slice(0, 100), ...synthIds.slice(120, 150)], { maxTokens: 2, reusePrefix: true })
+      const before = acct.live()
+      e.device.destroy()
+      await e.lost
+      check('synthetic ternary hybrid: a lost device takes its checkpoint buffers with it', before === 2 && acct.live() === 0, `${before} live before, ${acct.live()} after`)
+      const r = await settle(e.generate(synthIds.slice(0, 20), { reusePrefix: true }))
+      check('... and a reusePrefix call afterwards rejects with the DeviceLostError', !!r.error && r.error instanceof DeviceLostError, say(r))
+    } finally {
+      acct.done()
+    }
+  })
+  await section('reusePrefix: abort', async () => {
+    // aborted once its first segment is through (the segment log's first entry): the abort lands
+    // in the second segment (between two submissions, or at its start on WebKit), and the rows of
+    // the completed first segment stay exact
+    const e = await createEngine({ modelUrl: synthT, tune: false, maxSeqLen: 1024 })
+    const P = [...synthIds, ...synthIds.slice(0, 80)]
+    const ac = new AbortController()
+    const log = []
+    log.push = function (x) { ac.abort(); return Array.prototype.push.call(this, x) }
+    globalThis.__SEG_LOG = log
+    try { await e.generate(P, { maxTokens: 4, signal: ac.signal }) } finally { delete globalThis.__SEG_LOG }
+    const kept = e.debugReuse.rows
+    check('synthetic ternary hybrid: a prefill aborted after its first segment leaves that segment as exact rows', log.length > 0 && kept === log[0][0] && kept < P.length, `rows ${kept}, first segment ${log[0]?.[0]}`)
+    await reuseCase(e, 'synthetic ternary hybrid: then reusePrefix on the same prompt', P, (r) => r === 0)
+    e.dispose()
+  })
+
   if (!dense) return rows
   await section('1.7B: wake forced', () => wakeSame('/examples/model-1.7b-gguf', '1.7B', denseIds.concat(knownGood.slice(0, 4)), knownGood.slice(4, 10)))
 
@@ -542,6 +712,38 @@ const pageRun = async ({ synthIds, denseIds, knownGood, dense }) => {
   const url = '/examples/model-1.7b-gguf'
   const P = denseIds.concat(knownGood) // "The capital of France is Paris. ..." with its known-good continuation
   await section('1.7B: abort mid-prefill', () => abortMid(url, '1.7B', Array.from({ length: 300 }, (_, i) => P[i % P.length]), knownGood.slice(5, 25), 28))
+  await section('1.7B: reusePrefix', () => reuseSuite(url, '1.7B', Array.from({ length: 330 }, (_, i) => (P[i % P.length] + Math.floor(i / P.length) * 17) % 150000), knownGood.map((t) => (t + 11) % 150000).concat(denseIds.map((t) => (t + 5) % 150000), knownGood, knownGood, knownGood), true))
+  await section('1.7B: reusePrefix, q8 cache and rows written by decode', async () => {
+    const Q = Array.from({ length: 300 }, (_, i) => (P[i % P.length] + Math.floor(i / P.length) * 13) % 150000)
+    const e = await createEngine({ modelUrl: url, tune: false, maxSeqLen: 1024, kvCache: 'q8' })
+    const g = await e.generate(Q, { maxTokens: 16 })
+    const conv = [...Q, ...g.tokens]
+    await reuseCase(e, '1.7B, q8 cache: an edit inside the reply', [...conv.slice(0, 309), ...knownGood.slice(0, 5)], (n) => n === 309)
+    e.dispose()
+    // where prefill rows and decode steps are not equal bit for bit (the test hook), rows a decode step wrote are not kept
+    globalThis.__ROWS_INEXACT = true
+    const f = await createEngine({ modelUrl: url, tune: false, maxSeqLen: 1024 })
+    delete globalThis.__ROWS_INEXACT
+    const g2 = await f.generate(Q, { maxTokens: 16 })
+    const conv2 = [...Q, ...g2.tokens]
+    await reuseCase(f, '1.7B, decode rows not equal to prefill rows: an edit inside the reply keeps only the prompt', [...conv2.slice(0, 309), ...knownGood.slice(0, 5)], (n) => n === 300)
+    f.dispose()
+    // the float path: decode steps and prefill rows differ, the prompt rows are kept
+    const fl = await createEngine({ modelUrl: url, tune: false, maxSeqLen: 1024, activation: 'f32' })
+    const g3 = await fl.generate(Q, { maxTokens: 16 })
+    await reuseCase(fl, '1.7B, activation f32: float prefill rows depend on the segmentation, nothing is kept', [...Q, ...g3.tokens.slice(0, 9), ...knownGood.slice(0, 5)], (n) => n === 0)
+    fl.dispose()
+    // overflow 'sinks': reuse before the window rolls; after it rolls, nothing
+    const sk = await createEngine({ modelUrl: url, tune: false, maxSeqLen: 400, overflow: 'sinks' })
+    const g4 = await sk.generate(Q.slice(0, 200), { maxTokens: 16 })
+    await reuseCase(sk, '1.7B, sinks, before the window rolls', [...Q.slice(0, 200), ...g4.tokens, ...knownGood.slice(0, 5)], (n) => n === 199 + g4.tokens.length)
+    sk.resetCache()
+    await sk.generate(Q.slice(0, 300), { maxTokens: 8 })
+    await sk.generate(knownGood.slice(0, 30), { maxTokens: 120, reuseCache: true }) // rolls the window
+    const after = await sk.generate(Q.slice(0, 250), { maxTokens: 4, reusePrefix: true })
+    check('1.7B, sinks: once the window rolled, reusePrefix keeps nothing', after.reusedTokens === 0, `${after.reusedTokens}`)
+    sk.dispose()
+  })
   await section('1.7B: prompt lookup under a rolling window', async () => {
     // prompt lookup under a rolling window that evicts during the probation: 'auto' runs 24
     // tokens of prompt lookup, then continues (with or without it) from the last one, which is

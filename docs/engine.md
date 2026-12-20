@@ -249,6 +249,72 @@ engine keeps that map with the conversation (through `reuseCache`, snapshots, re
 aborted calls). A prompt without `embeds` runs exactly the code it ran before: the logits of
 text-only prompts are bit-identical to 0.26.
 
+<a id="reuse-prefix"></a>
+### Reusing a prefix of the cache (`reusePrefix`, `stateCheckpoints`)
+
+`generate(ids, { reuseCache: true })` appends: `ids` is the part after the cached conversation.
+`generate(ids, { reusePrefix: true })` (0.32) takes the WHOLE prompt, keeps what the KV cache
+already holds of it and prefills the rest: an earlier turn edited or dropped, a conversation
+compacted to its system prompt and a summary, a new conversation after `resetCache()` that starts
+with the same system prompt and tools. The result is the same as a fresh prefill of the whole
+prompt: the same tokens and logits, the same cache bytes (`saveCache()` reads back what a cold
+prefill leaves). `GenerateResult.reusedTokens` says how many prompt positions came from the
+cache (with `reuseCache`, the cached conversation the call extended; with neither, 0).
+
+What the engine keeps for this is a list of the leading cache rows known to hold exactly what a
+cold prefill of their tokens writes, with their embedding blocks:
+
+- rows a prefill wrote on top of such rows (a cold prompt, a `reuseCache` turn on an exact
+  conversation, the part a `reusePrefix` call prefilled, `prefill()`);
+- on the dense models, rows a decode step wrote too, where the load-time self-check found the
+  integer prefill's rows and the decode steps equal bit for bit (it compares the logits of a
+  five-token prompt both ways; the outcome is stored with the tuning record, and a record from
+  before 0.32 is checked again once);
+- only with the integer prefill kernels, whose rows do not depend on how the prompt is cut into
+  segments. The float prefill GEMMs round differently in their tiled and multi-row forms, so
+  with `activation: 'f32'` or `'f16'`, after integer decode turned itself off, and on the 1-bit
+  hybrid (Bonsai 27B: its decay and beta projections run the float kernels) nothing is kept and
+  `reusePrefix` prefills the whole prompt.
+
+The list survives `resetCache()` (the rows are untouched) and is cut wherever the rows are
+written again: by a call that starts writing below its end, an aborted prefill (its completed
+segments stay), `forward()` and the debug calls (everything), `restoreCache()` (a snapshot's rows
+may come from decode steps or from another engine, so none of them is kept; a delta snapshot
+keeps the prefix below its base), a rolling window's eviction (`overflow: 'sinks'`: reuse works
+until the window first rolls) and integer decode turning itself off. A prompt keeps the longest
+common prefix with the list, minus at least its last token (which is fed again for its logits);
+an embedding block before the cut must be the same block in both (position, grid and rows), and
+a block that crosses the cut moves it to the block's start.
+
+The hybrid (Qwen3.5) models also need the recurrent state at the position reuse starts from, and
+it cannot be rewound. So they keep copies of it, checkpoints, taken at the end of a prefill that
+started on exact rows, and a `reusePrefix` prompt starts from the latest checkpoint within its
+common prefix (the attention layers' K/V is simply cut there), else from position 0.
+`stateCheckpoints` (an `EngineOptions` member) sets how many:
+
+| `stateCheckpoints` | checkpoints kept |
+| --- | --- |
+| `1` (default) | the one at the end of `prefill()` (what `bitgpu/chat`'s `prewarm()` warms), replaced by the next `prefill()` |
+| `N > 1` | that one, plus up to N - 1 taken at the end of other prompts prefilled from exact rows (cold prompts, `reusePrefix` prompts); over N - 1, the one closest to its predecessor is dropped, so those left stay spread over the conversation, and the prefill one is never dropped |
+| `0` | none: `reusePrefix` prefills hybrid prompts whole |
+
+A checkpoint is one GPU buffer, allocated only when the checkpoint is taken (a dense model, or a
+hybrid that never takes one, allocates nothing), destroyed when the rows before it are written
+again, when it is dropped, and by `dispose()` (and with the device on a loss). Its size is every
+linear layer's recurrent and conv state; copying it in or out takes a few milliseconds:
+
+| model | per checkpoint | copy, M1 |
+| --- | --- | --- |
+| Ternary-Bonsai-2 2B | 19.3 MiB | 1.3 ms |
+| Ternary-Bonsai-2 4B, 9B | 50.3 MiB | 2.2 ms |
+| Bonsai 27B, Ternary-Bonsai-2.5 27B | 149.6 MiB | 5.9 ms |
+
+Decode-written rows of the hybrid models never count (a decode step's DeltaNet kernels differ
+from a segment's), and a `reuseCache` turn appends after the previous reply, so a conversation
+built by appending turns keeps exact rows and checkpoints only up to the end of its first prompt
+(and its prewarmed prefix). `prefill()` itself also keeps what the rows hold of its prefix: a
+`prewarm()` of the same system prompt again after a reset prefills nothing.
+
 ### KV cache modes (`kvCache`)
 
 The KV cache is what grows with conversation length (~224 KB per position at f32 on

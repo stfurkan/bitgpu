@@ -42,6 +42,9 @@ console.log('records')
   check('a failed check (checked false) is a record too', tuneRecord({ shapes: {}, checked: false })?.checked === false)
   check('extra top-level fields are dropped', JSON.stringify(tuneRecord({ ...good, when: 123, note: 'x' })) === JSON.stringify(good))
   check('fields are read whatever their order (v first)', JSON.stringify(tuneRecord({ v: 2, rows: true, checked: true, shapes: good.shapes })) === JSON.stringify(good))
+  // 0.32: whether integer prefill rows equal the decode steps bit for bit (absent before: the engine checks again once)
+  const withExact = { shapes: good.shapes, checked: true, rows: true, exact: true, v: 2 }
+  check('a record with exact (0.32) keeps it', JSON.stringify(tuneRecord(withExact)) === JSON.stringify(withExact) && tuneRecord({ ...withExact, exact: false })?.exact === false)
   for (const c of POP_CANDIDATES) check(`candidate ${c} for every mode`, [0, 1, 2].every((m) => tuneRecord({ shapes: { [`${m}:128`]: popNorm(m, c) }, checked: true }) !== null))
   const bad: Array<[string, unknown]> = [
     ['null', null],
@@ -51,6 +54,7 @@ console.log('records')
     ['no checked', { shapes: {} }],
     ['checked as a string', { shapes: {}, checked: 'true' }],
     ['rows as a number', { shapes: {}, checked: true, rows: 1 }],
+    ['exact as a string', { shapes: {}, checked: true, rows: true, exact: 'yes' }],
     ['v as a string', { shapes: {}, checked: false, v: '2' }],
     ['v NaN', { shapes: {}, checked: false, v: Number.NaN }],
     ['v as a fraction', { shapes: {}, checked: false, v: 2.5 }],
