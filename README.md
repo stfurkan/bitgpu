@@ -217,7 +217,9 @@ It also does:
 - JSON output that cannot violate a schema you pass (`format`)
 - tool calling, with the call held to the tool's declared name and parameter schema (`tools`);
   `maxToolCalls` with `stopAtMaxToolCalls` ends the reply right after the last call allowed
-- warming the system prompt and tools before the first turn, on every template (`prewarm`)
+- warming the system prompt and tools before the first turn, on every template (`prewarm`); a
+  turn that edits or drops earlier turns, a thinking turn and the first turn after `reset()`
+  reprefill only what the KV cache does not already hold (`reusedTokens`)
 - counting a prompt's tokens, pictures included before they are encoded (`countTokens`)
 - per-token log probabilities (`logprobs`)
 - saving a conversation with its KV cache and restoring it later without a prefill (`save` / `restore`)
@@ -259,8 +261,11 @@ Sizes, timings, the engine-level API and how the output is checked against llama
   treated as `modelUrl`.
 - `engine.generate(promptTokenIds, options?)` - generate tokens. Greedy by default; sampling, streaming
   (`onToken`), EOS (`stopTokens`), cancellation (`signal`) and cross-turn cache reuse (`reuseCache`) are
-  all supported. `maxTokens` is clamped to the KV window. See the published `EngineOptions` /
-  `GenerateOptions` types for the full option shapes.
+  all supported. `maxTokens` is clamped to the KV window. With `reusePrefix` the ids are the whole
+  prompt and the engine keeps what its cache still holds of it, exactly (on hybrid models from a
+  recurrent-state checkpoint, `stateCheckpoints`), and prefills the rest; `reusedTokens` in the
+  result says how much it kept ([engine](docs/engine.md#reuse-prefix)). See the published
+  `EngineOptions` / `GenerateOptions` types for the full option shapes.
 - `engine.prefill(promptTokenIds)` - prefill a prompt prefix into the KV cache without decoding, so a
   later `generate(delta, { reuseCache: true })` starts from a warm cache (e.g. a static system prompt).
 - `engine.forward(tokenIds)` - single forward pass (hidden states + logits) for correctness checks.

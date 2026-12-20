@@ -10,7 +10,9 @@ npm run build         # tsdown -> dist (ESM + .d.ts)
 npm run typecheck
 npm run test:sampler  # sampler parity vs transformers.js v4.2.0
 npm run test:pld      # prompt-lookup drafter unit checks
-npm run test:chat     # bitgpu/chat: stream logic, orchestration, template/encode parity vs transformers.js
+npm run test:chat     # bitgpu/chat: stream logic, orchestration, template/encode parity vs transformers.js;
+                      # turns that do not extend the cache (edits, prunes, thinking, other tools, reset after
+                      # prewarm) send the whole cold render with reusePrefix, reusedTokens passed through
 npm run test:gguf     # bitgpu/gguf: the header parser and the manifests it builds against the committed ones, and the
                       # engine's manifest check and weight plan on them (the manifest left unchanged, sizes from 2 GiB)
 npm run test:unpack   # the stream transforms that unpack GGUF weight blocks (Q1_0, Q2_0, PQ2_0, PTQ1_0, BF16)
@@ -135,7 +137,13 @@ npm run test:engine                          # engine calls at their edges (also
                                              #   check, pooled buffers
                                              #   released, WebKit's buffer wake forced on every call (__WAKE_MS=0: the
                                              #   same tokens, logits and snapshot bytes as without it, no buffer left
-                                             #   behind; the 1.7B too when staged), a prefill aborted between two of its
+                                             #   behind; the 1.7B too when staged), reusePrefix (0.32: on the ternary synthetic
+                                             #   hybrid and the 1.7B, the result and cache bytes of a cold prefill for edits at
+                                             #   0, past a segment, inside a reply, a strict prefix, sampled, promptLookup, after
+                                             #   resetCache, with pictures; nothing kept after forward() / restoreCache(), after
+                                             #   the window rolled, on float prefill or the 1-bit hybrid; q8 cache; checkpoint
+                                             #   buffers allocated when taken and destroyed on dispose, stateCheckpoints 0 and
+                                             #   3), a prefill aborted between two of its
                                              #   submissions (in its first and its second segment: it settles with no tokens,
                                              #   the conversation is dropped, the next call and a reuseCache call give a fresh
                                              #   engine's tokens) and per-layer submissions leaving the K/V and recurrent state
@@ -147,7 +155,7 @@ npm run test:engine                          # engine calls at their edges (also
 npm run test:worker                          # bitgpu/worker + bitgpu/worker/host (also in CI), not isolated and under COOP +
                                              #   COEP require-corp: the worker's tokens against bitgpu/chat on the main thread
                                              #   (synthetic model, and the 1.7B when staged; greedy, seeded, stream, tools,
-                                             #   format, save / restore, countTokens), pictures with eager and lazy vision,
+                                             #   format, save / restore, countTokens, contextTokens and reusedTokens), pictures with eager and lazy vision,
                                              #   a second load() frees the old device first, abort, device loss with and
                                              #   without recover, terminate / top-level throw / unhandled rejection / dispose
                                              #   reject every pending call, the cache in the worker. BROWSER=firefox / safari;

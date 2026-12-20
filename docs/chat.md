@@ -54,6 +54,25 @@ different conversation (a full prefill), never a silently reused one. A turn who
 `preserveThinking` or `reasoningEffort` renders the kept history differently from the turn that
 built the cache prefills afresh too.
 
+**A turn that does not extend the cache** (an earlier turn edited or dropped, a compaction, a
+thinking turn, other tools, the first turn after `reset()`, `reuseCache: false`) renders the
+whole conversation and, since 0.32.0, sends it with the engine's `reusePrefix`: the engine keeps
+what its KV cache still holds of that prompt exactly as a fresh prefill writes it and prefills
+the rest, so the reply is the one a full prefill gives, with less work. On the dense models it
+keeps everything up to the first token that differs; on the hybrid (Qwen3.5) models it keeps
+up to the latest state checkpoint within it, by default the prewarmed system prompt and tools
+(`stateCheckpoints`, see [the engine guide](engine.md#reuse-prefix)). So `reset()` after a
+`prewarm()` costs the next turn no system prompt, and a thinking conversation no longer prefills
+from token 0 every turn: it keeps what comes before the last assistant turn (whose reasoning
+the template drops when it renders the history). Only exact reuse is done: a template that
+renders an earlier turn differently from what the cache holds (the Qwen3 and Qwen3.5 templates
+drop the empty `<think>` block of assistant turns before the last user query, which a reply
+generated without thinking has in the cache) stops the reuse there. `result.reusedTokens` says
+how many prompt positions came from the cache, on this path and on a turn that extended it (the
+cached conversation before it, minus its last token, which is fed again); `reusedCache` still
+tells the two apart. An engine without `reusePrefix` (a hand-made one, or bitgpu before 0.32.0)
+prefills such a prompt whole, as before, and gives no `reusedTokens`.
+
 **Warming the system prompt.** `chat.prewarm([system], { tools })` prefills the system block (and
 the tools the template writes into it) before the first message arrives, so the first turn
 prefills only its own tokens. Pass the same `tools` the turns will use. This works on every
@@ -63,8 +82,8 @@ prefix with a stand-in user turn, twice with different text, and keeps the part 
 (when both renders agree and it ends at the turn terminator; otherwise the template's error is
 thrown as before). The prewarmed tokens plus the first turn's delta equal a cold render of that
 turn token for token, with and without tools, on the dense and the Qwen3.5 templates (checked
-with the real tokenizers in `npm run test:chat`). A first turn with `think: true` prefills afresh,
-as every thinking turn does; `reasoningEffort` and `preserveThinking` on a turn without thinking
+with the real tokenizers in `npm run test:chat`). A first turn with `think: true` renders afresh,
+as every thinking turn does (since 0.32.0 the engine still keeps the prewarmed prefix); `reasoningEffort` and `preserveThinking` on a turn without thinking
 do not change the system block, so it still extends the prewarm. On the dense templates the
 prewarmed tokens are those of 0.30.4.
 
@@ -411,7 +430,9 @@ What it guarantees:
 - **Snapshots**: a `ChatSnapshot` saved before the loss is plain data and `restore()`s into the
   new engine. `save()` right after a recovery returns `null` (the new engine holds no
   conversation until a turn runs); a prewarm is not replayed, so call `prewarm()` again if you
-  rely on it (for `save({ delta: true })`). `reset()` during a recovery does nothing (the new
+  rely on it (for `save({ delta: true })`). The new engine starts with an empty cache and no
+  state checkpoints, so the first turn after a recovery prefills its whole prompt (the reply is
+  the same). `reset()` during a recovery does nothing (the new
   chat starts empty).
 - `create()` failing for another reason (the network) rejects the waiting call with that error,
   and the next call tries `create()` again (also after an idle loss, whose failed recovery has

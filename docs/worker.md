@@ -125,6 +125,13 @@ The options added in 0.31.0 cross the same way: `stopAtMaxToolCalls` (send) and 
 own chat, which does not know them: the reply then goes on past the last call as before, and a
 picture not encoded yet makes `countTokens` reject as before.
 
+In 0.32.0 a result carries `reusedTokens` (the prompt positions the worker's engine took from
+its KV cache), which crosses back the same way; a 0.31 or older worker host sends results
+without it. `stateCheckpoints` is an engine option and crosses with the others in `load()`: a
+0.31 or older host passes it to an engine that does not know it and keeps no checkpoints. The
+turns the worker's chat sends with `reusePrefix` give the replies of a full prefill, so a page
+sees the same tokens from an older host, only with more prefill work.
+
 **`onOverflow`** runs on the page: when the prompt outgrows the KV window, the worker's error
 carries `{ promptTokenCount, maxSeqLen }`, the page calls `onOverflow` with it, and a trimmed list
 it returns is sent once more with `reuseCache: false` (a full prefill), as `Chat` does.
